@@ -1,0 +1,253 @@
+"""Local controls for discovering, verifying and selecting inference peers."""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import re
+import secrets
+import socket
+import ssl
+import threading
+import time
+from typing import TYPE_CHECKING
+
+import httpx
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
+
+from app.inference_pairing import atomic_write
+from app.runtime_config import default_data_dir
+
+
+if TYPE_CHECKING:
+    from agents.online_agent import OnlineAgent
+
+router = APIRouter()
+lock = threading.RLock()
+pending: dict[str, tuple[str, float]] = {}
+SERVICE = "_geist-infer._tcp.local."
+
+
+class Target(BaseModel):
+    host: str
+    port: int = Field(default=8443, ge=1, le=65535)
+
+
+class Confirm(Target):
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+def address(target):
+    try:
+        ip = ipaddress.ip_address(target.host)
+    except ValueError:
+        raise HTTPException(400, "Enter a local interface IP address") from None
+    if not ip.is_private or ip.is_multicast or ip.is_unspecified or ip.is_link_local:
+        raise HTTPException(400, "Choose a private LAN or VPN address")
+    return f"https://[{ip}]:{target.port}" if ip.version == 6 else f"https://{ip}:{target.port}"
+
+
+def probe(target):
+    address(target)
+    # The probe sends no application data; the operator checks the digest out of band.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        with (
+            socket.create_connection((target.host, target.port), timeout=4) as raw,
+            context.wrap_socket(raw, server_hostname="geist-inference.local") as channel,
+        ):
+            cert = channel.getpeercert(binary_form=True)
+    except OSError:
+        raise HTTPException(503, "Host offline or TLS unavailable") from None
+    if not cert:
+        raise HTTPException(503, "Host did not present a certificate")
+    return hashlib.sha256(cert).hexdigest(), ssl.DER_cert_to_PEM_cert(cert)
+
+
+def transport(cert):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.load_verify_locations(cadata=cert)
+
+    class PinnedTransport(httpx.HTTPTransport):
+        def handle_request(self, request):
+            try:
+                return super().handle_request(request)
+            except httpx.ConnectError as error:
+                cause: BaseException | None = error
+                while cause is not None:
+                    if isinstance(cause, ssl.SSLCertVerificationError):
+                        raise httpx.ConnectError(
+                            "Host identity changed or certificate expired; verify the fingerprint again"
+                        ) from error
+                    cause = cause.__cause__
+                raise httpx.ConnectError("Inference host offline or unreachable") from error
+
+    return httpx.Client(
+        transport=PinnedTransport(verify=context, trust_env=False),
+        trust_env=False,
+        follow_redirects=False,
+        timeout=httpx.Timeout(300, connect=5),
+    )
+
+
+def record_path(fingerprint):
+    if not re.fullmatch("[a-f0-9]{64}", fingerprint):
+        raise ValueError("Invalid inference host identity")
+    return default_data_dir() / "inference-clients" / (fingerprint + ".json")
+
+
+@router.get("/nearby")
+def nearby():
+    class Listener(ServiceListener):
+        def __init__(self):
+            self.services = set()
+            self.lock = threading.Lock()
+
+        def add_service(self, zc, kind, name):
+            with self.lock:
+                self.services.add(name)
+
+        update_service = add_service
+
+        def remove_service(self, zc, kind, name):
+            with self.lock:
+                self.services.discard(name)
+
+    result = []
+    with Zeroconf() as discovery:
+        listener = Listener()
+        browser = ServiceBrowser(discovery, SERVICE, listener)
+        try:
+            time.sleep(1)
+            with listener.lock:
+                names = sorted(listener.services)[:32]
+            for name in names:
+                info = discovery.get_service_info(SERVICE, name, timeout=200)
+                if info and info.properties.get(b"version") == b"1":
+                    for ip in info.parsed_addresses():
+                        result.append(
+                            {
+                                "name": (info.properties.get(b"name") or b"Geist").decode(
+                                    errors="replace"
+                                ),
+                                "host": ip,
+                                "port": info.port,
+                            }
+                        )
+        finally:
+            browser.cancel()
+    return result
+
+
+@router.post("/inspect")
+def inspect_target(target: Target):
+    fingerprint, _ = probe(target)
+    return {"fingerprint": fingerprint}
+
+
+@router.post("/pair")
+def pair(target: Confirm):
+    fingerprint, cert = probe(target)
+    if not secrets.compare_digest(fingerprint, target.fingerprint):
+        raise HTTPException(409, "Host identity changed; compare fingerprints again")
+    path = record_path(fingerprint)
+    with lock:
+        now = time.monotonic()
+        for key in list(pending):
+            if pending[key][1] <= now:
+                del pending[key]
+        if path.is_file():
+            token = json.loads(path.read_text())["token"]
+        else:
+            if fingerprint not in pending:
+                pending[fingerprint] = (secrets.token_urlsafe(32), now + 120)
+            token = pending[fingerprint][0]
+    base = address(target)
+    try:
+        with transport(cert) as client:
+            status = client.post(
+                base + "/pair",
+                headers={
+                    "x-geist-client": re.sub(r"[^A-Za-z0-9 ._-]", "-", socket.gethostname())[:64]
+                    or "Geist client",
+                    "x-geist-pairing": token,
+                },
+                timeout=5,
+            )
+            status.raise_for_status()
+            if status.json()["status"] != "paired":
+                return {
+                    "status": "pending",
+                    "code": hashlib.sha256(token.encode()).hexdigest()[:12],
+                }
+            response = client.get(
+                base + "/v1/models", headers={"Authorization": "Bearer " + token}, timeout=5
+            )
+            response.raise_for_status()
+            model = response.json()["data"][0]
+    except (httpx.HTTPError, ValueError, KeyError, IndexError):
+        raise HTTPException(503, "Could not verify the inference server") from None
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    atomic_write(
+        path,
+        json.dumps(
+            {
+                "base": base,
+                "cert": cert,
+                "token": token,
+                "model": model["id"],
+                "tools": model["capabilities"]["tools"],
+            }
+        ).encode(),
+    )
+    return {"status": "paired", "model": model["id"], "provider": "geist-host-" + fingerprint}
+
+
+def create_paired_agent(fingerprint, agent_context, model, generation_config) -> OnlineAgent:
+    from agents.online_agent import OnlineAgent
+
+    peer = json.loads(record_path(fingerprint).read_text())
+    if peer["model"] != model:
+        raise ValueError("Host model changed; select the model again")
+    agent = OnlineAgent(
+        agent_context,
+        base_url=peer["base"] + "/v1",
+        model=model,
+        api_key=peer["token"],
+        supports_native_tool_calling=peer["tools"],
+        generation_config=generation_config,
+        backup_providers=[],
+        max_retries=1,
+    )
+    agent.client.close()
+    agent.client = transport(peer["cert"])
+    return agent
+
+
+def paired_models():
+    directory = default_data_dir() / "inference-clients"
+    for path in sorted(directory.glob("*.json")):
+        if re.fullmatch("[a-f0-9]{64}", path.stem):
+            record = json.loads(path.read_text())
+            provider = "geist-host-" + path.stem
+            yield (
+                provider,
+                {
+                    "id": record["model"],
+                    "provider": provider,
+                    "name": record["model"] + " · " + record["base"].removeprefix("https://"),
+                    "context_window": None,
+                    "max_output_tokens": None,
+                    "supports_vision": False,
+                    "supports_function_calling": record["tools"],
+                    "supports_streaming": True,
+                    "recommended": False,
+                    "family": None,
+                },
+            )

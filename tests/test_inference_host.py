@@ -1,0 +1,191 @@
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agents.models.tool_calling import ModelEvent, ModelTurn, ToolCall
+from app.inference_host import create_inference_app
+from app.inference_pairing import Pairings, add_pairing, ensure_identity
+
+
+class Model:
+    model_id = "test-model"
+    supports_tools = True
+
+    def __init__(self):
+        self.finished = 0
+
+    def events(self, messages, tools, config):
+        try:
+            text = "|".join(m.content or "" for m in messages)
+            if text == "FAIL":
+                raise ValueError("private runner diagnostics")
+            yield ModelEvent.text_delta(text)
+            calls = [ToolCall("one", tools[0].name, {"q": "hello"})] if tools else []
+            yield ModelEvent.turn_complete(ModelTurn(text=text, tool_calls=calls))
+        finally:
+            self.finished += 1
+
+    def close(self):
+        pass
+
+
+def payload(text, **extra):
+    return {"model": "test-model", "messages": [{"role": "user", "content": text}], **extra}
+
+
+def test_isolated_turns_and_routes(caplog):
+    model = Model()
+    app = create_inference_app(model, lambda token: token in ("alice", "bob"))
+    with TestClient(app) as client:
+        assert client.get("/v1/models").status_code == 401
+        client.headers["Authorization"] = "Bearer alice"
+        for path in ("/agent/chat_sessions", "/api/v1/memory", "/openapi.json", "/docs"):
+            assert client.get(path).status_code == 404
+        request = payload("private client memory")
+        result = client.post("/v1/chat/completions", json=request).json()
+        assert result["choices"][0]["message"]["content"] == "private client memory"
+        client.headers["Authorization"] = "Bearer bob"
+        chunks = client.post("/v1/chat/completions", json=payload("fresh", stream=True)).text
+        assert "fresh" in chunks and "private client memory" not in chunks
+        assert chunks.endswith("data: [DONE]\n\n")
+        assert "private client memory" not in caplog.text
+        response = client.post("/v1/chat/completions", json=payload("FAIL"))
+        assert response.status_code == 503
+        assert "private runner diagnostics" not in response.text
+        assert client.post("/v1/chat/completions", json=payload("again")).status_code == 200
+        assert model.finished == 4
+
+
+def test_tools_and_result():
+    app = create_inference_app(Model(), lambda token: True)
+    tool = {"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}
+    with TestClient(app, headers={"Authorization": "Bearer test"}) as client:
+        first = client.post("/v1/chat/completions", json=payload("call", tools=[tool]))
+        choice = first.json()["choices"][0]
+        assert choice["finish_reason"] == "tool_calls"
+        assert json.loads(choice["message"]["tool_calls"][0]["function"]["arguments"]) == {
+            "q": "hello"
+        }
+        messages = [
+            choice["message"],
+            {"role": "tool", "tool_call_id": "one", "content": "client result"},
+        ]
+        result = client.post("/v1/chat/completions", json=payload("", messages=messages))
+        assert "client result" in result.json()["choices"][0]["message"]["content"]
+
+
+def test_host_busy():
+    entered, resume = threading.Event(), threading.Event()
+
+    class Slow(Model):
+        def events(self, *args):
+            entered.set()
+            assert resume.wait(5)
+            yield from super().events(*args)
+
+    with (
+        TestClient(
+            create_inference_app(Slow(), bool), headers={"Authorization": "Bearer test"}
+        ) as client,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        pending = pool.submit(client.post, "/v1/chat/completions", json=payload("one"))
+        try:
+            assert entered.wait(5)
+            assert client.post("/v1/chat/completions", json=payload("two")).status_code == 429
+        finally:
+            resume.set()
+        assert pending.result().status_code == 200
+
+
+def test_host_identity_and_revocation(tmp_path):
+    identity, fingerprint = ensure_identity(tmp_path)
+    assert len(fingerprint) == 64
+    assert ensure_identity(tmp_path) == (identity, fingerprint)
+    pairings = Pairings(tmp_path)
+    app = create_inference_app(Model(), pairings.authorized)
+    add_pairing(app, pairings)
+    token = secrets.token_urlsafe(32)
+    headers = {"x-geist-client": "laptop", "x-geist-pairing": token}
+    with TestClient(app) as client:
+        assert client.post("/pair", headers=headers).json()["status"] == "pending"
+        assert not pairings.authorized(token)
+        code = hashlib.sha256(token.encode()).hexdigest()[:12]
+        assert pairings.decide("approve", code)
+        assert client.post("/pair", headers=headers).json()["status"] == "paired"
+        assert Pairings(tmp_path).authorized(token)
+        assert token not in pairings.path.read_text()
+        assert pairings.decide("revoke", code)
+        assert not Pairings(tmp_path).authorized(token)
+
+
+def test_inference_imports_without_database(tmp_path):
+    env = dict(
+        os.environ,
+        GEIST_DATA_DIR=str(tmp_path),
+        SQLITE_DATABASE_PATH=str(tmp_path / "unusable" / "db"),
+    )
+    script = """
+import sys
+class Guard:
+    def find_spec(self, fullname, path, target=None):
+        if fullname.startswith(('sqlalchemy', 'app.main', 'app.models.database', 'app.services.chat_orchestrator', 'adapters.')):
+            raise AssertionError(fullname)
+sys.meta_path.insert(0, Guard())
+from app.cli import build_parser
+from app.inference_console import run_host
+from app.inference_host import create_inference_app
+from app.services.local_models import LocalModelManager
+from agents.architectures.llama_server_runner import LlamaServerRunner
+assert build_parser().parse_args(['inference-server', '--model', 'test', '--host', '127.0.0.1']).model == 'test'
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, env=env)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_stream_disconnect_releases_generation():
+    import asyncio
+
+    model = Model()
+    app = create_inference_app(model, bool)
+    request = payload("first", stream=True)
+    initial = {"type": "http.request", "body": json.dumps(request).encode(), "more_body": False}
+    disconnect = asyncio.Event()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/v1/chat/completions",
+        "query_string": b"",
+        "headers": [(b"authorization", b"Bearer client")],
+    }
+
+    async def receive():
+        nonlocal initial
+        if initial:
+            message, initial = initial, None
+            return message
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(event):
+        if event.get("body"):
+            disconnect.set()
+            await asyncio.sleep(1)
+
+    await asyncio.wait_for(app(scope, receive, send), timeout=5)
+    assert model.finished == 1
+    assert not app.state.generating()
+    with TestClient(app, headers={"Authorization": "Bearer another-client"}) as client:
+        assert client.post("/v1/chat/completions", json=payload("new")).status_code == 200

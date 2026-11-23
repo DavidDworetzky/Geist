@@ -100,6 +100,11 @@ async def get_available_models():
                 _model_response(model) for model in models
             ]
 
+        from app.inference_client import paired_models
+
+        for provider_id, entry in paired_models():
+            providers_dict[provider_id] = [ModelResponse(**entry)]
+
         return ModelsListResponse(providers=providers_dict, last_updated=get_last_model_sync_time())
     except Exception as e:
         logger.error(f"Error getting available models: {e}")
@@ -118,6 +123,10 @@ async def get_models_by_provider(provider: str):
         List[ModelResponse]: Models for the specified provider
     """
     try:
+        if provider.startswith("geist-host-"):
+            from app.inference_client import paired_models
+
+            return [ModelResponse(**entry) for key, entry in paired_models() if key == provider]
         provider_enum = provider_from_string(provider)
         if provider_enum is None or not is_user_selectable_provider(provider_enum):
             raise HTTPException(
@@ -184,7 +193,9 @@ async def get_providers():
     Returns:
         List[str]: List of provider names
     """
-    return get_provider_ids()
+    from app.inference_client import paired_models
+
+    return [*get_provider_ids(), *(key for key, _ in paired_models())]
 
 
 @router.get("/local/artifacts")

@@ -6,6 +6,7 @@ import useLocalArtifacts, {
   LocalArtifact,
 } from './Hooks/useLocalArtifacts';
 import useUserSettings from './Hooks/useUserSettings';
+import useAvailableModels from './Hooks/useAvailableModels';
 import { useBranding } from './branding';
 import BrandMark from './Components/BrandMark';
 
@@ -80,6 +81,25 @@ function pageTitle(pathname: string): string {
   if (pathname.startsWith('/tools')) return 'Tools';
   if (pathname.startsWith('/settings')) return 'Settings';
   return 'Chat';
+}
+
+function PairedModelPicker({ provider, model }: { provider: string; model: string }) {
+  const { models } = useAvailableModels();
+  const { updateSettings } = useUserSettings();
+  const [error, setError] = useState('');
+  const peers = Object.entries(models?.providers || {}).filter(([id]) => id.startsWith('geist-host-'));
+  return <><select aria-label="Inference host and model" value={provider} onChange={async event => {
+    const target = peers.find(([id]) => id === event.target.value);
+    if (!target?.[1][0]) return;
+    try {
+      await updateSettings({ default_agent_type: 'online', default_online_provider: target[0],
+                             default_online_model: target[1][0].id });
+      setError('');
+    } catch { setError('Could not select inference host.'); }
+  }}>
+    {!peers.some(([id]) => id === provider) && <option value={provider}>{model} · Paired host</option>}
+    {peers.map(([id, entries]) => <option key={id} value={id}>{entries[0]?.name}</option>)}
+  </select>{error && <span role="alert">{error}</span>}</>;
 }
 
 function RuntimeSummary(): JSX.Element {
@@ -168,7 +188,7 @@ function RuntimeSummary(): JSX.Element {
   return (
     <div className="runtime-summary" aria-label="Current runtime">
       <span className="runtime-chip">{mode}</span>
-      {mode === 'online' && (
+      {mode === 'online' && !settings.default_online_provider?.startsWith('geist-host-') && (
         <span className="runtime-chip">{settings.default_online_provider}</span>
       )}
       {mode === 'local' ? (
@@ -217,7 +237,9 @@ function RuntimeSummary(): JSX.Element {
           )}
         </div>
       ) : (
-        <span className="runtime-model" title={model}>{model || 'No model selected'}</span>
+        settings.default_online_provider?.startsWith('geist-host-')
+          ? <PairedModelPicker provider={settings.default_online_provider} model={model || ''} />
+          : <span className="runtime-model" title={model}>{model || 'No model selected'}</span>
       )}
       {mode === 'local' && !modelControlBusy && selectedArtifact
         && !installingArtifact && selectedArtifact.status !== 'installed' && (
