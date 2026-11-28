@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import uuid
 from collections.abc import Callable, Iterator
@@ -97,12 +98,30 @@ class RunAlreadyActiveError(RuntimeError):
     pass
 
 
+DEFAULT_MAX_CONCURRENT_CHAT_RUNS = 8
+
+
+def _default_max_concurrent_chat_runs() -> int:
+    raw = os.getenv("GEIST_MAX_CONCURRENT_CHAT_RUNS")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_CONCURRENT_CHAT_RUNS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_CHAT_RUNS
+
+
 class RunControlRegistry:
     """Tracks cooperative cancellation and durable terminal callbacks."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_concurrent_runs: int | None = None) -> None:
         self._lock = threading.Lock()
         self._runs: dict[str, _RunControl] = {}
+        self._max_concurrent_runs = (
+            max(1, max_concurrent_runs)
+            if max_concurrent_runs is not None
+            else _default_max_concurrent_chat_runs()
+        )
 
     def start(
         self,
@@ -121,6 +140,10 @@ class RunControlRegistry:
             ):
                 raise RunAlreadyActiveError(
                     "This chat already has an active run; send instructions to that run."
+                )
+            if len(self._runs) >= self._max_concurrent_runs:
+                raise RunAlreadyActiveError(
+                    "Maximum concurrent chat runs reached; wait for an active run to finish."
                 )
             self._runs[run_id] = _RunControl(
                 workspace_id=workspace_id,

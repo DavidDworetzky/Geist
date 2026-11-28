@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import os
+import threading
 from typing import Any, Literal
 
 from fastapi import (
@@ -44,6 +45,35 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 DEFAULT_PROMPT = AGENT_PROMPTS.get("default", "You are a helpful assistant.")
+DEFAULT_MAX_VOICE_STREAM_SESSIONS = 2
+
+_voice_stream_lock = threading.Lock()
+_active_voice_stream_sessions = 0
+
+
+def _max_voice_stream_sessions() -> int:
+    raw = os.getenv("GEIST_MAX_VOICE_STREAM_SESSIONS")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_VOICE_STREAM_SESSIONS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_VOICE_STREAM_SESSIONS
+
+
+def _acquire_voice_stream_slot() -> bool:
+    global _active_voice_stream_sessions
+    with _voice_stream_lock:
+        if _active_voice_stream_sessions >= _max_voice_stream_sessions():
+            return False
+        _active_voice_stream_sessions += 1
+        return True
+
+
+def _release_voice_stream_slot() -> None:
+    global _active_voice_stream_sessions
+    with _voice_stream_lock:
+        _active_voice_stream_sessions = max(0, _active_voice_stream_sessions - 1)
 
 
 async def get_agent_for_session(
@@ -75,7 +105,9 @@ async def get_agent_for_session(
     )
 
     # Create the agent from workspace-owned settings.
-    agent = UserSettingsService.create_agent_from_default_workspace(agent_context, overrides)
+    agent = await run_in_threadpool(
+        UserSettingsService.create_agent_from_default_workspace, agent_context, overrides
+    )
     return agent
 
 
@@ -212,12 +244,22 @@ async def voice_stream_websocket(
     await websocket.accept()
     logger.info(f"Voice WebSocket accepted: session_id={session_id}, agent_type={agent_type}")
 
+    if not _acquire_voice_stream_slot():
+        await websocket.send_json(
+            {
+                "type": "error",
+                "message": "Maximum concurrent voice sessions reached. End an active voice session and retry.",
+            }
+        )
+        await websocket.close(code=1013)
+        return
+
     voice_service: VoiceSessionService | None = None
     stop_requested: bool = False
 
     try:
         # Get agent context and create agent
-        agent_context = get_default_agent_context()
+        agent_context = await run_in_threadpool(get_default_agent_context)
         agent = await get_agent_for_session(agent_type=agent_type, agent_context=agent_context)
 
         # Create voice service with provider-specific kwargs
@@ -230,8 +272,13 @@ async def voice_stream_websocket(
             tts_instruct=tts_instruct,
             tts_speed=tts_speed,
         )
-        voice_service = VoiceSessionService(
-            agent=agent, stt_provider=stt_provider, tts_provider=tts_provider, **provider_kwargs
+        voice_service = await run_in_threadpool(
+            lambda: VoiceSessionService(
+                agent=agent,
+                stt_provider=stt_provider,
+                tts_provider=tts_provider,
+                **provider_kwargs,
+            )
         )
 
         # Send ready message
@@ -258,8 +305,10 @@ async def voice_stream_websocket(
                 if "bytes" in data:
                     audio_chunk = data["bytes"]
 
-                    # Add to buffer and get partial transcript
-                    partial_transcript = voice_service.add_audio_chunk(audio_chunk)
+                    # Add to buffer and get partial transcript off the event loop
+                    partial_transcript = await run_in_threadpool(
+                        voice_service.add_audio_chunk, audio_chunk
+                    )
 
                     if partial_transcript:
                         await websocket.send_json(
@@ -268,8 +317,10 @@ async def voice_stream_websocket(
 
                     # Check for phrase boundary
                     if voice_service.check_phrase_boundary():
-                        # Get final transcript
-                        final_transcript = voice_service.get_final_transcript()
+                        # Get final transcript off the event loop
+                        final_transcript = await run_in_threadpool(
+                            voice_service.get_final_transcript
+                        )
 
                         if final_transcript:
                             await websocket.send_json(
@@ -308,6 +359,7 @@ async def voice_stream_websocket(
         except Exception as send_error:
             logger.debug(f"Failed to send error message to WebSocket: {send_error}")
     finally:
+        _release_voice_stream_slot()
         if voice_service:
             voice_service.reset()
         try:
@@ -340,7 +392,7 @@ async def voice_upload(
         from app.services.voice_session import VoiceSessionService
 
         # Get agent context and create agent
-        agent_context = get_default_agent_context()
+        agent_context = await run_in_threadpool(get_default_agent_context)
         agent = await get_agent_for_session(agent_type, agent_context)
 
         # Setup provider kwargs
@@ -354,16 +406,21 @@ async def voice_upload(
             tts_speed=tts_speed,
         )
 
-        # Create voice service
-        voice_service = VoiceSessionService(
-            agent=agent, stt_provider=stt_provider, tts_provider=tts_provider, **provider_kwargs
+        # Create voice service off the event loop
+        voice_service = await run_in_threadpool(
+            lambda: VoiceSessionService(
+                agent=agent,
+                stt_provider=stt_provider,
+                tts_provider=tts_provider,
+                **provider_kwargs,
+            )
         )
 
         # Add audio and get transcript
         audio_np = np.frombuffer(audio_file, dtype=np.int16).astype(np.float32) / 32768.0
 
-        # Transcribe
-        transcript = voice_service.stt.transcribe(audio_np, language="en")
+        # Transcribe off the event loop
+        transcript = await run_in_threadpool(voice_service.stt.transcribe, audio_np, language="en")
 
         # Get agent response (non-streaming for HTTP)
         full_text = ""

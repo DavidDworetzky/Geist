@@ -164,3 +164,36 @@ def test_invalid_local_configuration_does_not_hide_online_models(client, monkeyp
     assert any(provider["provider"] == "openai_live" for provider in providers)
     local = next(provider for provider in providers if provider["provider"] == "local_live")
     assert "invalid" in local["description"]
+
+
+def test_voice_stream_websocket_caps_concurrent_sessions(client, monkeypatch):
+    import sys
+    import types
+    from unittest.mock import Mock
+
+    from app.api.v1.endpoints import voice as voice_endpoint
+
+    monkeypatch.setenv("GEIST_MAX_VOICE_STREAM_SESSIONS", "1")
+    monkeypatch.setattr(voice_endpoint, "get_default_agent_context", lambda: Mock())
+
+    async def fake_agent(**kwargs):
+        return Mock()
+
+    monkeypatch.setattr(voice_endpoint, "get_agent_for_session", fake_agent)
+
+    fake_service = Mock()
+    fake_service.reset = Mock()
+    fake_module = types.ModuleType("app.services.voice_session")
+    fake_module.VoiceSessionService = lambda **kwargs: fake_service
+    monkeypatch.setitem(sys.modules, "app.services.voice_session", fake_module)
+
+    with client.websocket_connect("/voice/stream?session_id=1") as first:
+        assert first.receive_json() == {"type": "ready"}
+        with client.websocket_connect("/voice/stream?session_id=2") as second:
+            payload = second.receive_json()
+            assert payload["type"] == "error"
+            assert "Maximum concurrent voice sessions" in payload["message"]
+
+    # Slot is released after the first session disconnects.
+    with client.websocket_connect("/voice/stream?session_id=3") as third:
+        assert third.receive_json() == {"type": "ready"}

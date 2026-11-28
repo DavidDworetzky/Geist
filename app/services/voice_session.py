@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import numpy as np
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from adapters.mms_adapter import MMSAdapter
 from adapters.whisper_adapter import WhisperAdapter
@@ -192,16 +193,22 @@ class VoiceSessionService:
                     yield {"type": "text_start"}
 
                     full_text = ""
-                    for chunk in self.agent.stream_complete_text(
-                        prompt=transcript, chat_id=chat_id, system_prompt=system_prompt
-                    ):
+                    stream_iter = await run_in_threadpool(
+                        lambda: self.agent.stream_complete_text(
+                            prompt=transcript, chat_id=chat_id, system_prompt=system_prompt
+                        )
+                    )
+                    async for chunk in iterate_in_threadpool(stream_iter):
                         full_text += chunk
                         yield {"type": "text_chunk", "text": chunk}
 
                     yield {"type": "text_complete", "text": full_text}
 
                     # Generate TTS from complete text
-                    for audio_chunk in self.tts.synthesize_streaming(full_text):
+                    tts_iter = await run_in_threadpool(
+                        lambda: self.tts.synthesize_streaming(full_text)
+                    )
+                    async for audio_chunk in iterate_in_threadpool(tts_iter):
                         yield {"type": "audio_chunk", "audio": audio_chunk}
 
                     yield {"type": "audio_complete"}
@@ -213,8 +220,10 @@ class VoiceSessionService:
 
             if not use_streaming:
                 # Non-streaming path
-                completion = self.agent.complete_text(
-                    prompt=transcript, chat_id=chat_id, system_prompt=system_prompt
+                completion = await run_in_threadpool(
+                    lambda: self.agent.complete_text(
+                        prompt=transcript, chat_id=chat_id, system_prompt=system_prompt
+                    )
                 )
 
                 # Extract text from completion
@@ -232,7 +241,10 @@ class VoiceSessionService:
                 yield {"type": "text_complete", "text": response_text}
 
                 # Generate TTS
-                for audio_chunk in self.tts.synthesize_streaming(response_text):
+                tts_iter = await run_in_threadpool(
+                    lambda: self.tts.synthesize_streaming(response_text)
+                )
+                async for audio_chunk in iterate_in_threadpool(tts_iter):
                     yield {"type": "audio_chunk", "audio": audio_chunk}
 
                 yield {"type": "audio_complete"}

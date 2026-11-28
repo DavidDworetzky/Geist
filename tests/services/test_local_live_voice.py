@@ -302,3 +302,32 @@ def test_unicode_caption_fits_bounded_message_limit(client, monkeypatch):
     with upstream(monkeypatch, handler), client.websocket_connect("/live/local") as socket:
         assert socket.receive_json()["type"] == "ready"
         assert socket.receive_json()["text"] == text
+
+
+def test_relay_rejects_excess_concurrent_sessions(client, monkeypatch):
+    monkeypatch.setenv("GEIST_MAX_LOCAL_LIVE_VOICE_SESSIONS", "1")
+
+    def handler(socket):
+        socket.send(
+            json.dumps(
+                {
+                    "type": "ready",
+                    "protocol": "geist-pcm-v1",
+                    "sample_rate": 24000,
+                    "frame_samples": 1920,
+                }
+            )
+        )
+        list(socket)
+
+    with upstream(monkeypatch, handler):
+        with client.websocket_connect("/live/local") as first:
+            assert first.receive_json()["type"] == "ready"
+            with client.websocket_connect("/live/local") as second:
+                payload = second.receive_json()
+                assert payload["type"] == "error"
+                assert "already active" in payload["message"]
+
+        # Slot is released after disconnect
+        with client.websocket_connect("/live/local") as third:
+            assert third.receive_json()["type"] == "ready"

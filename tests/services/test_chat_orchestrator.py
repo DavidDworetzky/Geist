@@ -2784,3 +2784,19 @@ def test_resumed_goal_state_never_splits_tool_call_and_result_under_trimming():
                 following = messages[index + 1 : index + 1 + len(expected_ids)]
                 assert [item["role"] for item in following] == ["tool"] * len(expected_ids)
                 assert [item["tool_call_id"] for item in following] == expected_ids
+
+
+def test_run_control_registry_enforces_global_concurrent_run_limit():
+    from app.services.chat_orchestrator import RunAlreadyActiveError, RunControlRegistry
+
+    registry = RunControlRegistry(max_concurrent_runs=2)
+    registry.start("run-1", workspace_id=1, chat_id=10)
+    registry.start("run-2", workspace_id=1, chat_id=20)
+
+    with pytest.raises(RunAlreadyActiveError, match="Maximum concurrent chat runs"):
+        registry.start("run-3", workspace_id=1, chat_id=30)
+
+    registry.finish("run-1")
+    registry.start("run-3", workspace_id=1, chat_id=30)
+    registry.finish("run-2")
+    registry.finish("run-3")
