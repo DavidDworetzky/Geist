@@ -21,6 +21,7 @@ export type AgentPermissionMode = 'default' | 'auto_approve' | 'require_approval
 export interface AgentPermissions {
   mode: AgentPermissionMode;
   always_allow: string[];
+  disabled_tools?: string[];
 }
 
 export interface UserSettings {
@@ -106,7 +107,7 @@ const useUserSettingsState = (): UseUserSettingsReturn => {
     try {
       setLoading(true);
       setError(null);
-      
+
       const response = await fetch('/api/v1/user-settings/', {
         method: 'GET',
         headers: {
@@ -132,7 +133,7 @@ const useUserSettingsState = (): UseUserSettingsReturn => {
   const updateSettings = useCallback(async (updates: UserSettingsUpdate) => {
     try {
       setError(null);
-      
+
       const response = await fetch('/api/v1/user-settings/', {
         method: 'PUT',
         headers: {
@@ -161,7 +162,7 @@ const useUserSettingsState = (): UseUserSettingsReturn => {
   const resetSettings = useCallback(async () => {
     try {
       setError(null);
-      
+
       const response = await fetch('/api/v1/user-settings/reset', {
         method: 'POST',
         headers: {

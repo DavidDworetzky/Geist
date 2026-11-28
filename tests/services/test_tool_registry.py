@@ -48,6 +48,7 @@ def _definition(
 
 
 def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.delenv("GEIST_ENABLED_CHAT_TOOLS", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -149,6 +150,7 @@ def test_markdown_list_paths_can_be_passed_directly_to_read(monkeypatch, tmp_pat
 
 
 def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv(
         "GEIST_ENABLED_CHAT_TOOLS",

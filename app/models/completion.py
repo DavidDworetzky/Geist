@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agents.agent_type import AgentType
 
@@ -38,6 +38,12 @@ class InitializeAgentParams(BaseModel):
 class ToolApprovalParams(BaseModel):
     call_id: str
     decision: Literal["approve", "session", "always", "deny"]
+
+
+class ToolToggleParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
 
 
 class RunInstructionParams(BaseModel):

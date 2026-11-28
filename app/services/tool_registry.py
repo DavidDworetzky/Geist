@@ -324,6 +324,8 @@ class ToolRegistry:
     def definitions_for_context(self, context: ToolContext) -> list[ToolDefinition]:
         definitions = []
         for definition in self.catalog(context):
+            if not definition.approval_exempt and definition.name in context.disabled_tools:
+                continue
             enabled = self.is_enabled(definition)
             available = definition.availability is None or definition.availability(context)
             if enabled and available:
@@ -379,6 +381,13 @@ class ToolRegistry:
                 status="failed",
                 content=f"Unknown tool: {call.name}",
                 error="unknown_tool",
+            )
+        if not definition.approval_exempt and definition.name in context.disabled_tools:
+            return ToolResult(
+                call=call,
+                status="failed",
+                content=f"Tool '{call.name}' is disabled in user settings.",
+                error="tool_disabled",
             )
         if (
             expected_approval_fingerprint is not None

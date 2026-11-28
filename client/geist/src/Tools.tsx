@@ -11,6 +11,8 @@ interface ToolDefinition {
   description: string;
   input_schema: Record<string, unknown>;
   enabled: boolean;
+  available?: boolean;
+  user_disabled?: boolean;
   enabled_by_default: boolean;
   requires_approval: boolean;
   side_effect: string;
@@ -41,6 +43,13 @@ const toolCategory = (tool: ToolDefinition): string => {
 };
 
 const toolStatus = (tool: ToolDefinition): { label: string; className: string; note: string } => {
+  if (tool.user_disabled) {
+    return {
+      label: 'Disabled',
+      className: 'tool-status-disabled',
+      note: 'Turned off in your tool settings.',
+    };
+  }
   if (tool.enabled) {
     return { label: 'Available', className: 'tool-status-ready', note: 'Callable now.' };
   }
@@ -66,6 +75,7 @@ const Tools: React.FC = () => {
   const [tools, setTools] = useState<ToolDefinition[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [togglingTool, setTogglingTool] = useState<string | null>(null);
   const [configurationTool, setConfigurationTool] = useState<ToolDefinition | null>(null);
   const closeConfigurationButton = useRef<HTMLButtonElement>(null);
   const configurationDialog = useRef<HTMLDivElement>(null);
@@ -89,6 +99,44 @@ const Tools: React.FC = () => {
       );
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleToggleTool = async (tool: ToolDefinition) => {
+    const nextEnabled = Boolean(tool.user_disabled);
+    try {
+      setTogglingTool(tool.name);
+      setError(null);
+      const response = await fetch(`/agent/tools/${encodeURIComponent(tool.name)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      if (!response.ok) {
+        throw new Error(`Could not update ${tool.name} (status ${response.status})`);
+      }
+      const updated = await response.json();
+      setTools((current) =>
+        current.map((item) =>
+          item.name === tool.name
+            ? {
+                ...item,
+                enabled: Boolean(updated?.enabled),
+                available:
+                  typeof updated?.available === 'boolean' ? updated.available : item.available,
+                user_disabled: Boolean(updated?.user_disabled),
+              }
+            : item,
+        ),
+      );
+    } catch (toggleError) {
+      setError(
+        toggleError instanceof Error
+          ? toggleError.message
+          : `Could not update ${tool.name}.`,
+      );
+    } finally {
+      setTogglingTool(null);
     }
   };
 
@@ -181,12 +229,16 @@ const Tools: React.FC = () => {
               <>
                 <div className="tool-status-legend" aria-label="Tool status guide">
                   <span><strong>Available</strong> callable now</span>
+                  <span><strong>Disabled</strong> turned off by you</span>
                   <span><strong>Opt-in</strong> disabled by default</span>
                   <span><strong>Unavailable</strong> missing a provider or prerequisite</span>
                 </div>
                 <div className="tool-card-grid" data-testid="tool-catalogue">
                   {tools.map((tool) => {
                     const status = toolStatus(tool);
+                    const canToggle = !tool.name.startsWith('mcp.')
+                      && Boolean((tool.available ?? tool.enabled) || tool.user_disabled);
+                    const isTurnedOn = !tool.user_disabled;
                     return (
                       <article className="tool-card" key={tool.name}>
                         <div className="tool-card-title-row">
@@ -194,9 +246,24 @@ const Tools: React.FC = () => {
                             <span className="tool-category">{toolCategory(tool)}</span>
                             <h3>{tool.name}</h3>
                           </div>
-                          <span className={`tool-status ${status.className}`} title={status.note}>
-                            {status.label}
-                          </span>
+                          <div className="tool-card-controls">
+                            <span className={`tool-status ${status.className}`} title={status.note}>
+                              {status.label}
+                            </span>
+                            {canToggle && (
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={isTurnedOn}
+                                aria-label={isTurnedOn ? `Disable ${tool.name}` : `Enable ${tool.name}`}
+                                className={`tool-toggle-switch ${isTurnedOn ? 'active' : ''}`}
+                                disabled={togglingTool === tool.name}
+                                onClick={() => void handleToggleTool(tool)}
+                              >
+                                <span className="tool-toggle-knob" />
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <p>{tool.description}</p>
                         {!tool.enabled && <p className="tool-status-note">{status.note}</p>}

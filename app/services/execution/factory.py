@@ -1,11 +1,15 @@
 """Config-driven selection of the tool execution backend.
 
-Environment variables (all optional; unset backend disables execution):
+Environment variables (all optional):
 
-- ``GEIST_EXEC_BACKEND``: ``docker`` | ``podman`` | ``local``. Anything else
-  (or unset) means no execution backend, and the terminal tool is not
-  registered. ``podman`` is the docker backend pinned to the podman CLI —
-  same sandbox hardening, daemonless runtime.
+- ``GEIST_EXEC_BACKEND``: ``auto`` (default when unset) | ``docker`` |
+  ``podman`` | ``local`` | ``off``. When unset or ``auto``, Geist probes for a
+  local Docker or Podman runtime and enables the hardened container sandbox if
+  one is available; otherwise execution stays disabled (never silently falling
+  back to unsandboxed ``local``). Set ``off``/``none``/``disabled``/``false``/``0``
+  to disable execution even when a container runtime is installed. ``podman`` is
+  the docker backend pinned to the podman CLI — same sandbox hardening,
+  daemonless runtime.
 - ``GEIST_EXEC_RUNTIME``: pin the container runtime CLI (a PATH name like
   ``podman`` or an absolute binary path), mirroring Hermes-agent's
   ``HERMES_DOCKER_BINARY``. When the pinned runtime is missing, sandbox
@@ -31,11 +35,16 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess  # nosec B404 - argv-only readiness probe for container runtime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from app.services.execution.base import ExecutionEnvironment
-from app.services.execution.docker import DEFAULT_IMAGE, DockerExecutionEnvironment
+from app.services.execution.docker import (
+    DEFAULT_IMAGE,
+    DockerExecutionEnvironment,
+    find_container_runtime,
+)
 from app.services.execution.local import LocalExecutionEnvironment
 
 
@@ -46,10 +55,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
+_DISABLED_BACKENDS = {"0", "false", "no", "off", "none", "disabled"}
 
 
 def _env_flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in _TRUE_VALUES
+
+
+def is_container_runtime_ready(runtime_preference: str | None = None) -> bool:
+    """Return True when a Docker/Podman CLI is installed and its daemon responds."""
+    runtime = find_container_runtime(runtime_preference)
+    if runtime is None:
+        return False
+    try:
+        completed = subprocess.run(  # nosec B603 - argv-only readiness probe
+            [runtime, "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return completed.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def configured_workspace_root() -> str | None:
@@ -68,10 +96,22 @@ def configured_workspace_root() -> str | None:
 
 
 def create_execution_environment() -> ExecutionEnvironment | None:
-    """Build the configured execution backend, or None when disabled."""
+    """Build the configured execution backend, or auto-detect a container sandbox."""
     backend = os.getenv("GEIST_EXEC_BACKEND", "").strip().lower()
     workspace = configured_workspace_root()
 
+    if backend in _DISABLED_BACKENDS:
+        return None
+    if backend in ("", "auto"):
+        runtime_preference = os.getenv("GEIST_EXEC_RUNTIME", "").strip() or None
+        if not is_container_runtime_ready(runtime_preference):
+            return None
+        return DockerExecutionEnvironment(
+            image=os.getenv("GEIST_EXEC_DOCKER_IMAGE", "").strip() or DEFAULT_IMAGE,
+            network=_env_flag("GEIST_EXEC_DOCKER_NETWORK"),
+            workspace=workspace,
+            runtime_preference=runtime_preference,
+        )
     if backend in ("docker", "podman"):
         runtime_preference = os.getenv("GEIST_EXEC_RUNTIME", "").strip() or None
         if backend == "podman" and runtime_preference is None:
@@ -84,12 +124,11 @@ def create_execution_environment() -> ExecutionEnvironment | None:
         )
     if backend == "local":
         return LocalExecutionEnvironment(workdir=workspace)
-    if backend:
-        logger.warning(
-            "Unknown GEIST_EXEC_BACKEND %r; tool execution disabled "
-            "(valid: docker, podman, local)",
-            backend,
-        )
+    logger.warning(
+        "Unknown GEIST_EXEC_BACKEND %r; tool execution disabled "
+        "(valid: auto, docker, podman, local, off)",
+        backend,
+    )
     return None
 
 

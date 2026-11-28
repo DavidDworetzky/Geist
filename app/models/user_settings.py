@@ -37,6 +37,15 @@ class AgentPermissionsSettings(BaseModel):
         max_length=MAX_ALWAYS_ALLOWED_TOOLS,
         description="Eligible static built-in tool names that skip approval; runtime-discovered tools and mandatory fresh-approval tools cannot redeem these grants",
     )
+    disabled_tools: list[
+        Annotated[
+            str, Field(min_length=1, max_length=MAX_PERMISSION_TOOL_NAME_LENGTH, pattern=r"\S")
+        ]
+    ] = Field(
+        default=[],
+        max_length=MAX_ALWAYS_ALLOWED_TOOLS,
+        description="User-facing tool names explicitly disabled in the Tools catalogue",
+    )
 
 
 def _installed_local_artifact_id(model_id: str) -> str | None:

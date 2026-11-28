@@ -607,6 +607,7 @@ class ChatOrchestrator:
             run_id=run.run_id,
             permission_mode=permissions.mode,
             always_allow_tools=frozenset(permissions.always_allow),
+            disabled_tools=frozenset(permissions.disabled_tools),
             agentic_mode=goal_loop_enabled,
         )
         runtime: GoalRuntime | None = None

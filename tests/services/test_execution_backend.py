@@ -244,9 +244,38 @@ def test_docker_inner_timeout_maps_to_timed_out():
 # factory
 
 
-def test_factory_disabled_by_default(monkeypatch):
+def test_factory_auto_detects_container_runtime_by_default(monkeypatch):
     monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
-    assert create_execution_environment() is None
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_RUNTIME", raising=False)
+    with patch(
+        "app.services.execution.factory.is_container_runtime_ready",
+        return_value=True,
+    ) as mock_ready:
+        env = create_execution_environment()
+    mock_ready.assert_called_once_with(None)
+    assert isinstance(env, DockerExecutionEnvironment)
+    assert env.is_sandboxed is True
+    assert env.workspace is None
+
+
+def test_factory_stays_disabled_when_no_container_runtime_found(monkeypatch):
+    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_RUNTIME", raising=False)
+    with patch("app.services.execution.factory.is_container_runtime_ready", return_value=False):
+        assert create_execution_environment() is None
+
+
+@pytest.mark.parametrize("disabled_value", ["off", "none", "disabled", "false", "0"])
+def test_factory_explicit_off_disables_even_with_container_runtime(monkeypatch, disabled_value):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", disabled_value)
+    with patch(
+        "app.services.execution.factory.is_container_runtime_ready",
+        return_value=True,
+    ) as mock_ready:
+        assert create_execution_environment() is None
+    mock_ready.assert_not_called()
 
 
 def test_factory_unknown_backend_disables(monkeypatch):
@@ -279,9 +308,17 @@ def test_factory_builds_local(monkeypatch):
 
 
 def test_registry_omits_terminal_tool_when_backend_disabled(monkeypatch, tmp_path):
-    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_MARKDOWN_ROOT", str(tmp_path))
     registry = build_default_tool_registry()
+    assert registry.get("terminal.run") is None
+
+
+def test_registry_omits_terminal_tool_when_no_container_runtime(monkeypatch, tmp_path):
+    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    monkeypatch.setenv("GEIST_MARKDOWN_ROOT", str(tmp_path))
+    with patch("app.services.execution.factory.is_container_runtime_ready", return_value=False):
+        registry = build_default_tool_registry()
     assert registry.get("terminal.run") is None
 
 

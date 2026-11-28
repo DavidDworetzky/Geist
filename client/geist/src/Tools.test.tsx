@@ -144,6 +144,62 @@ describe('Tools', () => {
     expect(screen.getByTestId('mcp-catalogue')).toHaveTextContent('Gmail');
     expect(screen.getByTestId('mcp-catalogue')).toHaveTextContent('Proton Mail');
   });
+
+  it('toggles a built-in tool off and back on from the catalogue', async () => {
+    const fetchMock = jest.fn((url: string, init?: RequestInit) => {
+      if (url === '/agent/tools') {
+        return jsonResponse({
+          tools: [
+            {
+              name: 'terminal.run',
+              description: 'Run commands in an isolated sandbox.',
+              input_schema: { type: 'object', properties: {} },
+              enabled: true,
+              available: true,
+              user_disabled: false,
+              enabled_by_default: true,
+              requires_approval: false,
+              side_effect: 'process',
+            },
+          ],
+        });
+      }
+      if (url === '/agent/tools/terminal.run' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body));
+        return jsonResponse({
+          name: 'terminal.run',
+          enabled: Boolean(body.enabled),
+          available: true,
+          user_disabled: !body.enabled,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+    global.fetch = fetchMock as any;
+
+    render(<Tools />);
+
+    const disableSwitch = await screen.findByRole('switch', { name: 'Disable terminal.run' });
+    expect(disableSwitch).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(disableSwitch);
+
+    const enableSwitch = await screen.findByRole('switch', { name: 'Enable terminal.run' });
+    expect(enableSwitch).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getAllByText('Disabled')).not.toHaveLength(0);
+    expect(screen.getByText(/Turned off in your tool settings/i)).toBeInTheDocument();
+
+    fireEvent.click(enableSwitch);
+    const reenabledSwitch = await screen.findByRole('switch', { name: 'Disable terminal.run' });
+    expect(reenabledSwitch).toHaveAttribute('aria-checked', 'true');
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/agent/tools/terminal.run',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: false }) }),
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/agent/tools/terminal.run',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
+    );
+  });
 });
 
 it('returns from OAuth directly to the MCP servers tab', async () => {

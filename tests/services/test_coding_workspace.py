@@ -42,21 +42,50 @@ def test_explicit_file_root_also_controls_docker_mount_and_approval(monkeypatch,
     workspace = CodingWorkspace(environment)
     assert environment.workspace == str(tmp_path)
     assert environment.requires_per_call_approval
-    first = ToolContext(workspace_id=1, chat_id=None, run_id="first", coding_workspace_id="goal-workspace")
-    resumed = ToolContext(workspace_id=1, chat_id=7, run_id="second", coding_workspace_id="goal-workspace")
+    first = ToolContext(
+        workspace_id=1, chat_id=None, run_id="first", coding_workspace_id="goal-workspace"
+    )
+    resumed = ToolContext(
+        workspace_id=1, chat_id=7, run_id="second", coding_workspace_id="goal-workspace"
+    )
     assert workspace.scope(first) == workspace.scope(resumed)
 
 
 def test_default_host_workspace_is_unavailable(monkeypatch):
     monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
     monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
-    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     registry = build_default_tool_registry()
     context = ToolContext(workspace_id=1, chat_id=None, run_id="test")
     assert not any(
-        t.name in {"workspace.list_files", "workspace.read_file", "workspace.search", "workspace.write_file", "workspace.edit_file"}
+        t.name
+        in {
+            "workspace.list_files",
+            "workspace.read_file",
+            "workspace.search",
+            "workspace.write_file",
+            "workspace.edit_file",
+        }
         for t in registry.definitions_for_context(context)
     )
+
+
+def test_auto_detected_sandbox_never_exposes_host_workspace(monkeypatch):
+    from unittest.mock import patch
+
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    with patch(
+        "app.services.execution.factory.is_container_runtime_ready",
+        return_value=True,
+    ):
+        environment = create_execution_environment()
+    workspace = CodingWorkspace(environment)
+    assert isinstance(environment, DockerExecutionEnvironment)
+    assert environment.is_sandboxed is True
+    assert workspace.files is None
+    assert workspace.sessions is not None
 
 
 @pytest.mark.parametrize("invalid", ["conflict", "missing"])
