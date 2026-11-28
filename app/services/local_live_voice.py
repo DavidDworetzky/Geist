@@ -235,13 +235,15 @@ async def relay_local_voice(websocket: WebSocket, selected: LocalVoiceBackend) -
                 }
             )
     finally:
-        _release_relay_slot()
-        with anyio.CancelScope(shield=True):
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            with contextlib.suppress(RuntimeError):
-                await websocket.close()
+        try:
+            with anyio.CancelScope(shield=True):
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                with contextlib.suppress(RuntimeError):
+                    await websocket.close()
+        finally:
+            _release_relay_slot()
 
 
 async def serve_local_voice(websocket: WebSocket) -> None:

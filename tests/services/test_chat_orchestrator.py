@@ -2787,16 +2787,65 @@ def test_resumed_goal_state_never_splits_tool_call_and_result_under_trimming():
 
 
 def test_run_control_registry_enforces_global_concurrent_run_limit():
-    from app.services.chat_orchestrator import RunAlreadyActiveError, RunControlRegistry
+    from app.services.chat_orchestrator import RunCapacityError, RunControlRegistry
 
     registry = RunControlRegistry(max_concurrent_runs=2)
     registry.start("run-1", workspace_id=1, chat_id=10)
     registry.start("run-2", workspace_id=1, chat_id=20)
 
-    with pytest.raises(RunAlreadyActiveError, match="Maximum concurrent chat runs"):
+    with pytest.raises(RunCapacityError, match="Maximum concurrent chat runs"):
         registry.start("run-3", workspace_id=1, chat_id=30)
+
+    # Non-interactive (scheduled routine) runs are exempt from the interactive cap.
+    registry.start("routine-1", workspace_id=1, chat_id=40, count_toward_capacity=False)
+    registry.finish("routine-1")
 
     registry.finish("run-1")
     registry.start("run-3", workspace_id=1, chat_id=30)
     registry.finish("run-2")
     registry.finish("run-3")
+
+
+def test_orchestrator_stream_emits_capacity_code_and_allows_non_interactive_runs():
+    from app.services.chat_orchestrator import RunControlRegistry
+
+    controls = RunControlRegistry(max_concurrent_runs=1)
+    controls.start("busy-run", workspace_id=7, chat_id=101)
+    orchestrator = ChatOrchestrator(
+        build_default_tool_registry(),
+        run_controls=controls,
+        history_writer=lambda **kwargs: SimpleNamespace(chat_session_id=102),
+    )
+
+    try:
+        interactive_events = list(
+            orchestrator.stream(
+                backend=ScriptedBackend([ModelTurn(text="blocked")]),
+                prompt="hello",
+                workspace_id=7,
+                chat_id=102,
+                config=ModelRequestConfig(),
+                system_prompt="You are Geist.",
+                enable_tools=False,
+                interactive=True,
+            )
+        )
+        error_event = next(event for event in interactive_events if event.event == "error")
+        assert error_event.payload["code"] == "run_capacity_reached"
+
+        routine_events = list(
+            orchestrator.stream(
+                backend=ScriptedBackend([ModelTurn(text="routine ok")]),
+                prompt="scheduled check",
+                workspace_id=7,
+                chat_id=103,
+                config=ModelRequestConfig(),
+                system_prompt="You are Geist.",
+                enable_tools=False,
+                interactive=False,
+            )
+        )
+        final_event = next(event for event in routine_events if event.event == "final")
+        assert final_event.payload.message == ["routine ok"]
+    finally:
+        controls.finish("busy-run")

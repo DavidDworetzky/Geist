@@ -327,6 +327,9 @@ def test_relay_rejects_excess_concurrent_sessions(client, monkeypatch):
                 payload = second.receive_json()
                 assert payload["type"] == "error"
                 assert "already active" in payload["message"]
+                with pytest.raises(Exception) as closed:
+                    second.receive_json()
+                assert getattr(closed.value, "code", None) == 1013
 
         # Slot is released after disconnect
         with client.websocket_connect("/live/local") as third:

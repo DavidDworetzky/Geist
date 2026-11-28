@@ -90,12 +90,17 @@ class _RunControl:
     input_pending: threading.Event = field(default_factory=threading.Event)
     received: dict[str, dict[str, str]] = field(default_factory=dict)
     on_instruction: Callable[[dict[str, str]], None] | None = None
+    count_toward_capacity: bool = True
     enqueue_lock: threading.Lock = field(default_factory=threading.Lock)
     pending_accepts: int = 0
 
 
 class RunAlreadyActiveError(RuntimeError):
     pass
+
+
+class RunCapacityError(RunAlreadyActiveError):
+    """Raised when the global interactive chat concurrency cap is reached."""
 
 
 DEFAULT_MAX_CONCURRENT_CHAT_RUNS = 8
@@ -132,6 +137,7 @@ class RunControlRegistry:
         on_cancel: Callable[[], bool] | None = None,
         chat_id: int | None = None,
         on_instruction: Callable[[dict[str, str]], None] | None = None,
+        count_toward_capacity: bool = True,
     ) -> threading.Event:
         cancellation = cancellation or threading.Event()
         with self._lock:
@@ -141,16 +147,19 @@ class RunControlRegistry:
                 raise RunAlreadyActiveError(
                     "This chat already has an active run; send instructions to that run."
                 )
-            if len(self._runs) >= self._max_concurrent_runs:
-                raise RunAlreadyActiveError(
-                    "Maximum concurrent chat runs reached; wait for an active run to finish."
-                )
+            if count_toward_capacity:
+                counted = sum(1 for c in self._runs.values() if c.count_toward_capacity)
+                if counted >= self._max_concurrent_runs:
+                    raise RunCapacityError(
+                        "Maximum concurrent chat runs reached; wait for an active run to finish."
+                    )
             self._runs[run_id] = _RunControl(
                 workspace_id=workspace_id,
                 cancellation=cancellation,
                 on_cancel=on_cancel,
                 chat_id=chat_id,
                 on_instruction=on_instruction,
+                count_toward_capacity=count_toward_capacity,
             )
         return cancellation
 
@@ -725,7 +734,19 @@ class ChatOrchestrator:
                 on_cancel=persist_cancelled_state,
                 chat_id=chat_id,
                 on_instruction=receive_instruction,
+                count_toward_capacity=interactive,
             )
+        except RunCapacityError as error:
+            yield ChatStreamEvent(
+                "error",
+                {
+                    "code": "run_capacity_reached",
+                    "message": str(error),
+                    "chat_id": chat_id,
+                },
+            )
+            yield ChatStreamEvent("done", {"run_id": None, "chat_id": chat_id})
+            return
         except RunAlreadyActiveError as error:
             yield ChatStreamEvent(
                 "error",

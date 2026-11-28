@@ -171,6 +171,8 @@ def test_voice_stream_websocket_caps_concurrent_sessions(client, monkeypatch):
     import types
     from unittest.mock import Mock
 
+    from starlette.websockets import WebSocketDisconnect
+
     from app.api.v1.endpoints import voice as voice_endpoint
 
     monkeypatch.setenv("GEIST_MAX_VOICE_STREAM_SESSIONS", "1")
@@ -193,6 +195,9 @@ def test_voice_stream_websocket_caps_concurrent_sessions(client, monkeypatch):
             payload = second.receive_json()
             assert payload["type"] == "error"
             assert "Maximum concurrent voice sessions" in payload["message"]
+            with pytest.raises(WebSocketDisconnect) as closed:
+                second.receive_json()
+            assert closed.value.code == 1013
 
     # Slot is released after the first session disconnects.
     with client.websocket_connect("/voice/stream?session_id=3") as third:

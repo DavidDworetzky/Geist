@@ -359,13 +359,15 @@ async def voice_stream_websocket(
         except Exception as send_error:
             logger.debug(f"Failed to send error message to WebSocket: {send_error}")
     finally:
-        _release_voice_stream_slot()
-        if voice_service:
-            voice_service.reset()
         try:
-            await websocket.close()
-        except Exception as close_error:
-            logger.debug(f"Failed to close WebSocket: {close_error}")
+            if voice_service:
+                voice_service.reset()
+            try:
+                await websocket.close()
+            except Exception as close_error:
+                logger.debug(f"Failed to close WebSocket: {close_error}")
+        finally:
+            _release_voice_stream_slot()
 
 
 @router.post("/upload")
@@ -386,6 +388,12 @@ async def voice_upload(
 
     Upload an audio clip, get back transcript, text response, and audio response.
     """
+    if not _acquire_voice_stream_slot():
+        raise HTTPException(
+            status_code=503,
+            detail="Maximum concurrent voice sessions reached. Retry after an active session ends.",
+        )
+
     try:
         import numpy as np
 
@@ -451,3 +459,5 @@ async def voice_upload(
     except Exception as e:
         logger.error(f"Voice upload error: {e}", exc_info=True)
         return {"error": str(e)}
+    finally:
+        _release_voice_stream_slot()
