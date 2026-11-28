@@ -171,6 +171,24 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "thinkingmachines/Inkling-2-Mini",
+        "Inkling 2 Mini (Local, MLX)",
+        "inkling",
+        backend="mlx_llama",
+        context_window=1048576,
+        max_output_tokens=16384,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        recommended=True,
+        parameter_count="26.4B",
+        activated_parameters="3.4B",
+        performance_note=(
+            "Looped 24-layer (48-visit) MoE for Apple Silicon (32 GB+ unified memory). "
+            "Runs the official NVFP4/MXFP8 checkpoint or mlx-community/Inkling-2-Mini-4bit "
+            "through Geist's in-repo MLX implementation."
+        ),
+    ),
+    ModelSpec(
         "Qwen/Qwen3-1.7B",
         "Qwen 3 1.7B (Local)",
         "qwen",
@@ -437,6 +455,28 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "zero-retention route; enforce OpenRouter ZDR before confidential workloads."
         ),
     ),
+    ModelSpec(
+        "particle-ai/particle-1",
+        "Particle-1",
+        "particle",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=131072,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        unsupported_parameters=("n",),
+        aliases=("particle-ai/particle-1-20261027",),
+        local=False,
+        performance_note=(
+            "Low-cost coding and data-analysis specialization with optional reasoning, "
+            "native tools, and best-effort schema-guided output. The current single "
+            "Particle route is ZDR-listed; enforce OpenRouter ZDR and re-check endpoint "
+            "policy before confidential workloads."
+        ),
+    ),
     # Heavyweight models are deliberately server-backed.
     ModelSpec(
         "zai-org/GLM-4.7-Flash",
@@ -617,6 +657,28 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "Fireworks-hosted Kimi K3 specialization with optional reasoning, native "
             "tools, and shorter reasoning traces. The current Fireworks route is zero "
             "retention; re-check endpoint policy before confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "inclusionai/ling-3.1-flash",
+        "Ling 3.1 Flash",
+        "ling",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=262144,
+        max_output_tokens=32768,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=False,
+        parameter_count="560B",
+        activated_parameters="25B",
+        unsupported_parameters=("n",),
+        local=False,
+        performance_note=(
+            "Stable text-only OpenRouter route with optional reasoning and native tools. "
+            "The current single-provider Novita route is free and zero retention; "
+            "re-check pricing, availability, and endpoint policy before production use."
         ),
     ),
     ModelSpec(
@@ -809,6 +871,27 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "meta/muse-spark-1.3-contributor",
+        "Muse Spark 1.3 Contributor",
+        "muse",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=943718,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        unsupported_parameters=("n", "frequency_penalty", "presence_penalty", "stop"),
+        mandatory_reasoning_effort="medium",
+        local=False,
+        performance_note=(
+            "Low-cost Meta contributor tier with mandatory reasoning. Prompts and "
+            "outputs may be used to improve Meta products, and Meta retains requests "
+            "for 30 days; do not use for confidential workloads."
+        ),
+    ),
+    ModelSpec(
         "muse-spark-1.1",
         "Muse Spark 1.1",
         "muse",
@@ -936,6 +1019,7 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
         )
     prefix_map = (
         (("qwen/", "qwen", "deepseek-r1-distill-qwen"), "Qwen/Qwen3-4B"),
+        (("thinkingmachines/inkling", "inkling-2", "inkling2"), "thinkingmachines/Inkling-2-Mini"),
         (("mistralai/", "mistral", "mixtral"), "mistralai/Mistral-7B-Instruct-v0.3"),
         (("microsoft/phi", "phi-"), "microsoft/Phi-4-mini-instruct"),
         (("huggingfacetb/smollm", "smollm"), "HuggingFaceTB/SmolLM3-3B"),

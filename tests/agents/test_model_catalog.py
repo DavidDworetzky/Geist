@@ -209,6 +209,28 @@ def test_heavyweight_models_are_server_backed():
     assert "Enforce OpenRouter ZDR" in muse_open.performance_note
     assert get_provider_endpoint(muse_open.provider) == "https://openrouter.ai/api/v1"
 
+    muse_13 = get_model_spec("meta/muse-spark-1.3-contributor")
+    assert muse_13.backend == "openai_compatible"
+    assert muse_13.provider == "openrouter"
+    assert muse_13.local is False
+    assert muse_13.context_window == 1048576
+    assert muse_13.max_output_tokens == 943718
+    assert muse_13.parameter_count is None
+    assert muse_13.activated_parameters is None
+    assert muse_13.supports_vision is True
+    assert muse_13.supports_function_calling is True
+    assert muse_13.supports_reasoning is True
+    assert muse_13.supports_streaming is True
+    assert muse_13.recommended is False
+    assert muse_13.mandatory_reasoning_effort == "medium"
+    assert muse_13.unsupported_parameters == (
+        "n",
+        "frequency_penalty",
+        "presence_penalty",
+        "stop",
+    )
+    assert get_provider_endpoint(muse_13.provider) == "https://openrouter.ai/api/v1"
+
 
 def test_qwen_max_id_variants_route_to_openrouter_not_local_qwen():
     from agents.architectures.registry import get_all_models, provider_from_string
@@ -350,6 +372,56 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert "Azure provides a zero-retention route" in terra.performance_note
     assert "enforce OpenRouter ZDR" in terra.performance_note
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
+
+
+def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
+    particle = get_model_spec("particle-ai/particle-1")
+
+    assert particle.provider == "openrouter"
+    assert particle.backend == "openai_compatible"
+    assert particle.local is False
+    assert particle.family == "particle"
+    assert particle.context_window == 1048576
+    assert particle.max_output_tokens == 131072
+    assert particle.parameter_count is None
+    assert particle.activated_parameters is None
+    assert particle.supports_vision is True
+    assert particle.supports_function_calling is True
+    assert particle.supports_reasoning is True
+    assert particle.supports_streaming is True
+    assert particle.recommended is False
+    assert particle.mandatory_reasoning_effort is None
+    assert particle.unsupported_parameters == ("n",)
+    assert particle.aliases == ("particle-ai/particle-1-20261027",)
+    assert resolve_request_spec(particle.aliases[0]) is particle
+    assert particle.performance_note is not None
+    assert "single Particle route is ZDR-listed" in particle.performance_note
+    assert "enforce OpenRouter ZDR" in particle.performance_note
+    assert get_provider_endpoint(particle.provider) == "https://openrouter.ai/api/v1"
+
+
+def test_openrouter_ling31_flash_metadata_is_explicit_and_server_backed():
+    ling = get_model_spec("inclusionai/ling-3.1-flash")
+
+    assert ling.provider == "openrouter"
+    assert ling.backend == "openai_compatible"
+    assert ling.local is False
+    assert ling.family == "ling"
+    assert ling.context_window == 262144
+    assert ling.max_output_tokens == 32768
+    assert ling.parameter_count == "560B"
+    assert ling.activated_parameters == "25B"
+    assert ling.supports_vision is False
+    assert ling.supports_function_calling is True
+    assert ling.supports_reasoning is True
+    assert ling.supports_streaming is True
+    assert ling.recommended is False
+    assert ling.mandatory_reasoning_effort is None
+    assert ling.unsupported_parameters == ("n",)
+    assert ling.performance_note is not None
+    assert "Novita" in ling.performance_note
+    assert "zero retention" in ling.performance_note
+    assert get_provider_endpoint(ling.provider) == "https://openrouter.ai/api/v1"
 
 
 def test_openrouter_deepseek_v41_flash_1017_metadata_is_explicit_and_server_backed():
@@ -732,7 +804,10 @@ def test_existing_llama_id_preserves_optimized_runner():
         "anthropic/claude-haiku-5.5",
         "openai/gpt-6.1-terra",
         "openai/gpt-6.1-terra-20261026",
+        "particle-ai/particle-1",
+        "particle-ai/particle-1-20261027",
         "fireworks/ember-1",
+        "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
         "qwen3.8-max",
         "qwen/qwen3.8-flash",
@@ -743,6 +818,7 @@ def test_existing_llama_id_preserves_optimized_runner():
         "meta/muse-spark-1.2-contributor",
         "meta/muse-wonder",
         "meta/muse-spark-open",
+        "meta/muse-spark-1.3-contributor",
         "stealth/union-alpha",
         "muse-spark-1.1",
         "muse-spark-1.2",
@@ -809,7 +885,10 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "anthropic/claude-opus-5.5",
         "anthropic/claude-sonnet-5.5",
         "anthropic/claude-haiku-5.5",
+        "particle-ai/particle-1",
+        "particle-ai/particle-1-20261027",
         "fireworks/ember-1",
+        "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
         "qwen3.8-max",
         "qwen/qwen3.8-flash",
@@ -820,6 +899,7 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "meta/muse-spark-1.2-contributor",
         "meta/muse-wonder",
         "meta/muse-spark-open",
+        "meta/muse-spark-1.3-contributor",
         "stealth/union-alpha",
     ],
 )
@@ -978,7 +1058,11 @@ def test_model_routes_serialize_string_backed_providers():
     assert any(
         model.id == "anthropic/claude-haiku-5.5" for model in response.providers["openrouter"]
     )
+    assert any(model.id == "particle-ai/particle-1" for model in response.providers["openrouter"])
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])
+    assert any(
+        model.id == "inclusionai/ling-3.1-flash" for model in response.providers["openrouter"]
+    )
     assert any(model.id == "qwen/qwen3.8-flash" for model in response.providers["openrouter"])
     assert any(
         model.id == "deepseek/deepseek-v4.1-flash-1017"
@@ -993,6 +1077,9 @@ def test_model_routes_serialize_string_backed_providers():
     assert any(model.id == "meta/muse-wonder" for model in response.providers["openrouter"])
 
     assert any(model.id == "meta/muse-spark-open" for model in response.providers["openrouter"])
+    assert any(
+        model.id == "meta/muse-spark-1.3-contributor" for model in response.providers["openrouter"]
+    )
     assert {
         "muse-spark-1.1",
         "muse-spark-1.2",
