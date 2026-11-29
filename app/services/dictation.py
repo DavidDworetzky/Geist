@@ -1,14 +1,35 @@
+"""Dictation transcription helper supporting local and API STT providers."""
+
 import io
 import os
 import wave
 
 from fastapi import HTTPException
 
+from app.services.stt import create_stt_adapter
+
 
 MAX_DICTATION_BYTES = 16000 * 2 * 120 + 44
 
 
-def transcribe_dictation(audio: bytes, provider: str) -> str:
+def transcribe_dictation(
+    audio: bytes,
+    provider: str,
+    *,
+    stt_model: str | None = None,
+    stt_language: str = "auto",
+) -> str:
+    """Validate and transcribe a mono 16 kHz WAV dictation recording.
+
+    Args:
+        audio: Raw WAV file bytes.
+        provider: STT provider identifier (e.g. ``"mms"``, ``"local_whisper"``, ``"whisper"``).
+        stt_model: Optional allowlisted model identifier for the chosen STT provider.
+        stt_language: Language code or ``"auto"`` for automatic detection.
+
+    Returns:
+        Transcribed text string.
+    """
     try:
         with wave.open(io.BytesIO(audio), "rb") as recording:
             if (
@@ -32,11 +53,10 @@ def transcribe_dictation(audio: bytes, provider: str) -> str:
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
             raise HTTPException(503, "Set OPENAI_API_KEY on the server to use Whisper dictation.")
-        return WhisperAdapter(api_key=api_key).transcribe(audio)
+        return WhisperAdapter(api_key=api_key).transcribe(audio, language=stt_language)
 
     import numpy as np
 
-    from adapters.mms_adapter import MMSAdapter
-
     samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
-    return MMSAdapter().transcribe(samples, language="en")
+    adapter = create_stt_adapter(provider_type=provider, stt_model=stt_model)
+    return adapter.transcribe(samples, language=stt_language)

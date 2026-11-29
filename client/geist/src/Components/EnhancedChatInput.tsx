@@ -5,6 +5,9 @@ import VoiceSettings, { usesVoicePipeline } from './VoiceSettings';
 import useVoiceSelection from '../Hooks/useVoiceSelection';
 import useVoiceChat from '../Hooks/useVoiceChat';
 import LiveCallPanel from './LiveCallPanel';
+import ChatTextArea from './ChatTextArea';
+import useLiveTools, { submitVoiceToolApproval } from '../Hooks/useLiveTools';
+import { UserSettings } from '../Hooks/useUserSettings';
 
 interface EnhancedChatInputProps {
   value: string;
@@ -22,6 +25,7 @@ interface EnhancedChatInputProps {
   secondaryAction?: React.ReactNode;
   modelLoading?: boolean;
   onShowModelError?: () => void;
+  voiceAgentSettings?: UserSettings | null;
 }
 
 interface FileSuggestion extends FileItem {
@@ -44,6 +48,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   secondaryAction,
   modelLoading = false,
   onShowModelError,
+  voiceAgentSettings = null,
 }) => {
   const inputStatusId = useId();
   const hasInputStatus = modelLoading || Boolean(onShowModelError);
@@ -56,6 +61,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   const { selection: voiceSelection, setSelection: setVoiceSelection, catalog, ready: voiceReady }
     = useVoiceSelection(enableVoice);
   const [voiceError, setVoiceError] = useState('');
+  const liveTools = useLiveTools(voiceAgentSettings);
 
   const {
     isRecording,
@@ -64,16 +70,23 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
     assistantText,
     status,
     audioLevel,
+    pipelineTools,
+    delegateLocalLive,
     toggleRecording
   } = useVoiceChat({
     sessionId,
     mode: voiceSelection.mode,
     agentType,
     sttProvider: voiceSelection.sttProvider,
+    sttModel: voiceSelection.sttModel,
+    sttLanguage: voiceSelection.sttLanguage,
+    bargeInEnabled: voiceSelection.bargeInEnabled,
     ttsProvider: voiceSelection.ttsProvider,
     ttsModel: voiceSelection.ttsModel,
     ttsVoice: voiceSelection.ttsVoice,
     ttsLanguage: voiceSelection.ttsLanguage,
+    onLiveStart: liveTools.reset,
+    onLiveDelegate: voiceAgentSettings ? liveTools.delegate : undefined,
     onTranscriptFinal: (text) => {
       if (text) onChange(value + (value && !/\s$/.test(value) ? ' ' : '') + text);
     },
@@ -198,9 +211,40 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
 
   return (
     <div className="enhanced-input">
-      {live && <LiveCallPanel active={isRecording}
-        status={status || voiceUnavailable} audioLevel={audioLevel} userText={partialTranscript} assistantText={assistantText}
-        interruptible={!pipeline} />}
+      {live && (
+        <LiveCallPanel
+          active={isRecording}
+          status={status || voiceUnavailable}
+          audioLevel={audioLevel}
+          userText={partialTranscript}
+          assistantText={assistantText}
+          interruptible={!pipeline || Boolean(voiceSelection.bargeInEnabled)}
+          runId={pipelineTools?.runId}
+          toolCalls={pipelineTools?.toolCalls}
+          onToolApproval={submitVoiceToolApproval}
+          onDelegateLocalTools={
+            voiceSelection.ttsProvider === 'local_live' && voiceAgentSettings
+              ? () => void delegateLocalLive()
+              : undefined
+          }
+        />
+      )}
+      {live && liveTools.turn && (
+        <section className="live-tool-activity" aria-label="Voice tool activity">
+          <strong>Tool activity</strong>
+          <ChatTextArea
+            chatHistory={[{ ...liveTools.turn, user: 'Live voice request', ai: liveTools.turn.message }]}
+            isLoading={liveTools.loading}
+            onToolApproval={liveTools.approve}
+          />
+          {liveTools.error && <p role="alert">{liveTools.error}</p>}
+          {liveTools.loading && (
+            <button type="button" className="button button-secondary" onClick={() => void liveTools.cancel()}>
+              Stop tool task
+            </button>
+          )}
+        </section>
+      )}
       {voiceError && <div className="input-banner input-banner-warning" role="alert">{voiceError}</div>}
       {voiceSelection.mode === 'dictation' && status && <div className="input-banner" role="status">{status}</div>}
 
