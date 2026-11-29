@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
 
 from app.models.database.database import Base, SessionLocal
+from app.models.database.encrypted_types import EncryptedString
 
 
 # Create logger for this module
@@ -17,8 +18,8 @@ class ChatSession(Base):
     __tablename__ = "chat_session"
     chat_session_id = Column(Integer, primary_key=True, autoincrement=True)
 
-    # chat history stored as JSON string of message arrays
-    chat_history = Column(String)
+    # chat history stored as JSON string of message arrays (encrypted at rest when key is active)
+    chat_history = Column(EncryptedString(aad="chat_session.chat_history"))
     create_date = Column(DateTime)
     update_date = Column(DateTime)
     user_id = Column(Integer, ForeignKey("geist_user.user_id"))

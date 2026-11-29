@@ -279,7 +279,13 @@ class UserSettingsService:
         # Create agent factory config
         factory_config = AgentFactoryConfig.from_user_settings(settings, overrides)
 
-        logger.info(f"Creating agent with config: {factory_config}")
+        logger.info(
+            "Creating agent: agent_type=%s model=%s endpoint=%s runner_type=%s",
+            factory_config.agent_type,
+            factory_config.model,
+            factory_config.endpoint,
+            factory_config.runner_type,
+        )
 
         factory_kwargs: dict[str, Any] = {
             "agent_type": factory_config.agent_type,
