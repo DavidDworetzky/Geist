@@ -42,6 +42,7 @@ from app.api.v1.endpoints.routines import router as routines_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
 from app.api.v1.endpoints.voice import router as voice_router
 from app.api.v1.endpoints.workflows import router as workflow_router
+from app.api.v1.endpoints.workspace import router as workspace_router
 from app.environment import load_environment_dictionary
 from app.loopback_security import install_loopback_security
 from app.models.completion import (
@@ -81,6 +82,10 @@ from app.services.tool_approvals import approval_registry as tool_approval_regis
 from app.services.tool_intent_router import ToolIntentRouter
 from app.services.tool_registry import build_default_tool_registry
 from app.services.user_settings_service import UserSettingsService
+from app.services.workspace_root_service import (
+    validate_workspace_root,
+    workspace_root_registry,
+)
 from app.static_web import install_spa
 
 
@@ -475,6 +480,25 @@ def resolved_agentic_mode(params: CompleteTextParams, user_id: int) -> bool:
     return bool(settings.agentic_mode_enabled)
 
 
+def resolved_workspace_root(
+    params: CompleteTextParams,
+    chat_id: int | None,
+    workspace_id: int,
+) -> str | None:
+    if params.workspace_root is not None and params.workspace_root.strip():
+        try:
+            validated = validate_workspace_root(params.workspace_root)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if chat_id is not None:
+            workspace_root_registry.set_workspace_root(workspace_id, validated, chat_id=chat_id)
+        return validated
+    active_root, _source = workspace_root_registry.resolve_workspace_root(
+        workspace_id, chat_id=chat_id
+    )
+    return active_root
+
+
 def run_chat_completion(
     params: CompleteTextParams,
     chat_id: int | None = None,
@@ -484,6 +508,7 @@ def run_chat_completion(
     workspace_id = get_default_workspace().workspace_id
     agentic_mode = resolved_agentic_mode(params, workspace_id)
     memory_enabled, memory_mode, folder_id = resolved_memory_settings(params, chat_id, workspace_id)
+    workspace_root = resolved_workspace_root(params, chat_id, workspace_id)
     memory_context = build_memory_context(
         workspace_id,
         params.prompt,
@@ -526,6 +551,7 @@ def run_chat_completion(
         memory_enabled=memory_enabled,
         memory_mode=memory_mode,
         folder_id=folder_id,
+        workspace_root=workspace_root,
     )
 
 
@@ -540,6 +566,7 @@ def stream_chat_events(
             memory_enabled, memory_mode, folder_id = resolved_memory_settings(
                 params, chat_id, workspace_id
             )
+            workspace_root = resolved_workspace_root(params, chat_id, workspace_id)
             memory_context = build_memory_context(
                 workspace_id,
                 params.prompt,
@@ -564,6 +591,7 @@ def stream_chat_events(
                 memory_enabled=memory_enabled,
                 memory_mode=memory_mode,
                 folder_id=folder_id,
+                workspace_root=workspace_root,
                 yield_approval_wait=yield_approval_wait,
             )
             return
@@ -855,12 +883,17 @@ def create_app(
 
     @agent_router.get("/tools")
     async def get_chat_tool_catalog(
+        chat_id: int | None = None,
         operator: OperatorPrincipal = Depends(_require_tool_operator),
     ):
+        active_workspace_root, _source = workspace_root_registry.resolve_workspace_root(
+            operator.workspace_id, chat_id=chat_id
+        )
         context = ToolContext(
             workspace_id=operator.workspace_id,
-            chat_id=None,
+            chat_id=chat_id,
             run_id="catalog",
+            workspace_root=active_workspace_root,
         )
         catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
         image_configuration = ImageGenerationAdapter()
@@ -948,6 +981,7 @@ def create_app(
 
     app.include_router(mcp_oauth_router, prefix="/api/v1/mcp", tags=["mcp"])
     app.include_router(plugins_router, prefix="/api/v1/plugins", tags=["plugins"])
+    app.include_router(workspace_router, prefix="/api/v1/workspace", tags=["workspace"])
 
     @app.get("/health", include_in_schema=False)
     def health():

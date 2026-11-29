@@ -787,7 +787,8 @@ def build_default_tool_registry(
             arguments_model=WorkspaceListArguments,
             handler=workspace_list,
             source_adapter="WorkspaceFileAdapter.list_files",
-            availability=lambda _: workspace is not None and workspace.available,
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
         )
     )
     registry.register(
@@ -800,7 +801,8 @@ def build_default_tool_registry(
             arguments_model=WorkspaceReadArguments,
             handler=workspace_read,
             source_adapter="WorkspaceFileAdapter.read_file",
-            availability=lambda _: workspace is not None and workspace.available,
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
         )
     )
     registry.register(
@@ -813,7 +815,8 @@ def build_default_tool_registry(
             arguments_model=WorkspaceSearchArguments,
             handler=workspace_search,
             source_adapter="WorkspaceFileAdapter.search_text",
-            availability=lambda _: workspace is not None and workspace.available,
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
         )
     )
     registry.register(
@@ -828,7 +831,8 @@ def build_default_tool_registry(
             side_effect="filesystem_write",
             requires_approval=True,
             source_adapter="WorkspaceFileAdapter.write_file",
-            availability=lambda _: workspace is not None and workspace.available,
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
             requires_per_call_approval=workspace.requires_per_call_approval if workspace else True,
         )
     )
@@ -845,7 +849,8 @@ def build_default_tool_registry(
             side_effect="filesystem_write",
             requires_approval=True,
             source_adapter="WorkspaceFileAdapter.edit_file",
-            availability=lambda _: workspace is not None and workspace.available,
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
             requires_per_call_approval=workspace.requires_per_call_approval if workspace else True,
         )
     )
@@ -872,40 +877,43 @@ def build_default_tool_registry(
             semantic_tags=frozenset({"local_retrieval"}),
         )
     )
+
     # Native tool execution backend (GEIST_EXEC_BACKEND). Sandboxed Docker
     # runs approval-free; local or host-mounted Docker requires approval —
     # isolation and approval are two implementations of the same safety
     # budget, so a backend must hold at least one of them.
+    def _terminal_run_handler(
+        context: ToolContext, arguments: TerminalRunArguments
+    ) -> ToolExecutionOutput:
+        assert workspace is not None
+        result = workspace.run(context, arguments.command, arguments.timeout_seconds)
+        summary = (
+            ("blocked by policy; " if result.blocked else "")
+            + f"exit {result.exit_code}"
+            + (" (timed out)" if result.timed_out else "")
+            + f" in {result.duration_seconds:.1f}s"
+        )
+        return ToolExecutionOutput(
+            content=json.dumps(
+                {
+                    "exit_code": result.exit_code,
+                    "stdout": result.stdout,
+                    "stderr": result.stderr,
+                    "timed_out": result.timed_out,
+                    "truncated": result.truncated,
+                    "blocked": result.blocked,
+                },
+                ensure_ascii=False,
+            ),
+            summary=summary,
+            error="policy_blocked" if result.blocked else None,
+        )
+
     if execution_environment is not None and workspace is not None and workspace.available:
 
-        def terminal_run(
-            context: ToolContext, arguments: TerminalRunArguments
-        ) -> ToolExecutionOutput:
-            assert workspace is not None
-            result = workspace.run(context, arguments.command, arguments.timeout_seconds)
-            summary = (
-                ("blocked by policy; " if result.blocked else "")
-                + f"exit {result.exit_code}"
-                + (" (timed out)" if result.timed_out else "")
-                + f" in {result.duration_seconds:.1f}s"
-            )
-            return ToolExecutionOutput(
-                content=json.dumps(
-                    {
-                        "exit_code": result.exit_code,
-                        "stdout": result.stdout,
-                        "stderr": result.stderr,
-                        "timed_out": result.timed_out,
-                        "truncated": result.truncated,
-                        "blocked": result.blocked,
-                    },
-                    ensure_ascii=False,
-                ),
-                summary=summary,
-                error="policy_blocked" if result.blocked else None,
-            )
-
         def _execution_available(context: ToolContext) -> bool:
+            if context.workspace_root:
+                return True
             if isinstance(execution_environment, DockerExecutionEnvironment):
                 return execution_environment.is_available()
             return True
@@ -919,7 +927,7 @@ def build_default_tool_registry(
                     "stdout, and stderr."
                 ),
                 arguments_model=TerminalRunArguments,
-                handler=terminal_run,
+                handler=_terminal_run_handler,
                 side_effect="process",
                 requires_approval=execution_environment.requires_per_call_approval,
                 requires_per_call_approval=execution_environment.requires_per_call_approval,
@@ -931,6 +939,35 @@ def build_default_tool_registry(
                 availability=_execution_available,
             )
         )
+    elif workspace is not None:
+
+        class _NativeWorkspaceTerminalSource:
+            name = "native_workspace_terminal"
+
+            def definitions(self, context: ToolContext | None = None) -> list[ToolDefinition]:
+                if context is None or not context.workspace_root:
+                    return []
+                return [
+                    ToolDefinition(
+                        name="terminal.run",
+                        description=(
+                            "Run a shell command confined to the chat's selected workspace "
+                            "directory using native OS sandboxing. Requires per-call approval."
+                        ),
+                        arguments_model=TerminalRunArguments,
+                        handler=_terminal_run_handler,
+                        side_effect="process",
+                        requires_approval=True,
+                        requires_per_call_approval=True,
+                        allows_standing_grant=False,
+                        enabled_by_default=True,
+                        timeout_seconds=MAX_COMMAND_TIMEOUT_SECONDS + 30,
+                        source_adapter="execution.native_sandbox",
+                        source_revision=f"native_sandbox:{context.workspace_root}",
+                    )
+                ]
+
+        registry.add_source(_NativeWorkspaceTerminalSource())
 
     # Reflected adapter actions ride through the same registry as the curated
     # tools above (one registry, several sources) but stay disabled until an
