@@ -1,12 +1,16 @@
 """
-Voice chat WebSocket endpoint for real-time audio streaming.
+Voice chat WebSocket and HTTP endpoints for real-time audio streaming,
+multilingual STT, tool-orchestrated turns, barge-in, and concurrency caps.
 """
+
+from __future__ import annotations
 
 import asyncio
 import base64
 import json
 import logging
 import os
+import threading
 from contextlib import aclosing, suppress
 from typing import Any, Literal
 
@@ -46,6 +50,49 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 DEFAULT_PROMPT = AGENT_PROMPTS.get("default", "You are a helpful assistant.")
+DEFAULT_MAX_VOICE_STREAM_SESSIONS = 2
+
+_voice_stream_lock = threading.Lock()
+_active_voice_stream_sessions = 0
+
+
+def _max_voice_stream_sessions() -> int:
+    """Return the configured maximum concurrent pipeline voice sessions."""
+    raw = os.getenv("GEIST_MAX_VOICE_STREAM_SESSIONS")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_VOICE_STREAM_SESSIONS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_VOICE_STREAM_SESSIONS
+
+
+def _acquire_voice_stream_slot() -> bool:
+    """Reserve a pipeline voice concurrency slot if capacity remains."""
+    global _active_voice_stream_sessions
+    with _voice_stream_lock:
+        if _active_voice_stream_sessions >= _max_voice_stream_sessions():
+            return False
+        _active_voice_stream_sessions += 1
+        return True
+
+
+def _release_voice_stream_slot() -> None:
+    """Release a previously reserved pipeline voice concurrency slot."""
+    global _active_voice_stream_sessions
+    with _voice_stream_lock:
+        _active_voice_stream_sessions = max(0, _active_voice_stream_sessions - 1)
+
+
+def _get_voice_orchestrator() -> Any | None:
+    """Return the shared ChatOrchestrator when available without circular import."""
+    try:
+        import app.main as main_module
+
+        return getattr(main_module, "chat_orchestrator", None)
+    except Exception:
+        logger.debug("ChatOrchestrator unavailable for voice session", exc_info=True)
+        return None
 
 
 async def get_agent_for_session(
@@ -55,20 +102,18 @@ async def get_agent_for_session(
     temperature: float | None = None,
     top_p: float | None = None,
 ) -> BaseAgent:
-    """
-    Get or create an agent for the voice session.
+    """Get or create an agent for the voice session.
 
     Args:
-        agent_type: Type of agent ("online" or "local")
-        agent_context: Agent context
-        max_tokens: Max tokens override
-        temperature: Temperature override
-        top_p: Top-p override
+        agent_type: Type of agent (``"online"`` or ``"local"``).
+        agent_context: Agent context.
+        max_tokens: Optional max tokens override.
+        temperature: Optional temperature override.
+        top_p: Optional top-p override.
 
     Returns:
-        BaseAgent: Configured agent
+        Configured ``BaseAgent`` instance.
     """
-    # Create config overrides
     overrides = AgentConfigRequest(
         agent_type=agent_type.lower() if agent_type else None,
         max_tokens=max_tokens,
@@ -76,8 +121,7 @@ async def get_agent_for_session(
         top_p=top_p,
     )
 
-    # Create the agent from workspace-owned settings.
-    agent = await asyncio.to_thread(
+    agent = await run_in_threadpool(
         UserSettingsService.create_agent_from_default_workspace, agent_context, overrides
     )
     return agent
@@ -86,31 +130,34 @@ async def get_agent_for_session(
 def _build_provider_kwargs(
     stt_provider: str,
     tts_provider: str,
+    stt_model: str | None = None,
     tts_model: str | None = None,
     tts_voice: str | None = None,
     tts_language: str | None = None,
     tts_instruct: str | None = None,
     tts_speed: float | None = None,
 ) -> dict[str, Any]:
-    """
-    Build provider-specific keyword arguments for STT and TTS providers.
+    """Build provider-specific keyword arguments for STT and TTS providers.
 
     Args:
         stt_provider: Selected STT provider name.
         tts_provider: Selected TTS provider name.
+        stt_model: Optional STT model override.
         tts_model: Optional TTS model override.
         tts_voice: Optional TTS voice override.
-        tts_language: Optional language code override.
+        tts_language: Optional TTS language code override.
         tts_instruct: Optional style/instruction prompt for capable providers.
         tts_speed: Optional speech speed multiplier.
 
     Returns:
-        Dict[str, Any]: Keyword arguments to pass into `VoiceSessionService`.
+        Keyword arguments to pass into ``VoiceSessionService``.
     """
     provider_kwargs: dict[str, Any] = {}
 
     if stt_provider == "whisper":
         provider_kwargs["whisper_api_key"] = os.getenv("OPENAI_API_KEY")
+    if stt_model:
+        provider_kwargs["stt_model"] = stt_model
 
     if tts_provider == "openai":
         provider_kwargs["api_key"] = os.getenv("OPENAI_API_KEY")
@@ -130,11 +177,13 @@ def _build_provider_kwargs(
 
 
 @router.get("/models")
-async def list_voice_models():
-    """Return supported voice/TTS providers and model options for frontend selection."""
+async def list_voice_models() -> dict[str, Any]:
+    """Return supported voice TTS and STT providers and model readiness metadata."""
+    from app.services.stt import default_stt_provider, get_supported_stt_providers
     from app.services.voice_catalog import get_supported_tts_providers
 
     providers = get_supported_tts_providers()
+    stt_providers = get_supported_stt_providers()
     local_ready = next(
         (
             provider["provider"]
@@ -151,34 +200,50 @@ async def list_voice_models():
     return {
         "default_provider": local_ready or "sesame",
         "providers": [*providers, LIVE_PROVIDER, local_voice_provider()],
+        "default_stt_provider": default_stt_provider(stt_providers),
+        "stt_providers": stt_providers,
     }
 
 
 @router.post("/live/session", response_model=LiveSessionResponse, status_code=201)
 async def live_session(offer: LiveSessionRequest) -> LiveSessionResponse:
+    """Create a hosted GPT-Live WebRTC session."""
     return await create_live_session(offer)
 
 
 @router.get("/live/local", response_model=LocalLiveVoiceConfig)
 async def local_voice_config() -> LocalLiveVoiceConfig:
+    """Return transport configuration for local live voice."""
     return local_voice_backend().transport
 
 
 @router.websocket("/live/local")
 async def local_live_voice(websocket: WebSocket) -> None:
+    """Serve a local live voice WebSocket session."""
     await serve_local_voice(websocket)
 
 
 @router.post("/transcribe")
 async def transcribe_voice(
     audio_file: UploadFile = File(...),
-    provider: Literal["mms", "whisper"] = Query("mms"),
+    provider: Literal["mms", "whisper", "local_whisper", "faster_whisper", "parakeet"] = Query(
+        "mms"
+    ),
+    stt_model: str | None = Query(None),
+    stt_language: str = Query("auto"),
 ) -> dict[str, str]:
+    """Transcribe a short mono 16 kHz WAV dictation clip."""
     try:
         audio = await audio_file.read(MAX_DICTATION_BYTES + 1)
         if len(audio) > MAX_DICTATION_BYTES:
             raise HTTPException(413, "Dictation is limited to two minutes.")
-        text = await run_in_threadpool(transcribe_dictation, audio, provider)
+        text = await run_in_threadpool(
+            transcribe_dictation,
+            audio,
+            provider,
+            stt_model=stt_model,
+            stt_language=stt_language,
+        )
         return {"text": text}
     except HTTPException:
         raise
@@ -196,7 +261,14 @@ async def voice_stream_websocket(
     websocket: WebSocket,
     session_id: int = Query(..., description="Chat session ID"),
     agent_type: str = Query("online", description="Agent type (online or local)"),
-    stt_provider: str = Query("mms", description="STT provider (mms or whisper)"),
+    stt_provider: str = Query(
+        "mms",
+        description="STT provider (local_whisper, mms, whisper, faster_whisper, or parakeet)",
+    ),
+    stt_model: str | None = Query(None, description="STT model ID override"),
+    stt_language: str = Query("auto", description="STT language code or 'auto'"),
+    vad_provider: str = Query("auto", description="VAD provider (auto, silero, or rms)"),
+    enable_tools: bool = Query(True, description="Enable tool orchestration for voice turns"),
     tts_provider: str = Query(
         "sesame",
         description="TTS provider (sesame, openai, kokoro, qwen3, or magpie)",
@@ -206,24 +278,16 @@ async def voice_stream_websocket(
     tts_language: str | None = Query(None, description="TTS language code override"),
     tts_instruct: str | None = Query(None, description="TTS style/instruction prompt"),
     tts_speed: float | None = Query(None, description="TTS speed multiplier"),
-):
-    """
-    WebSocket endpoint for real-time voice streaming.
+) -> None:
+    """WebSocket endpoint for real-time voice streaming.
 
     Protocol:
     - Client sends binary audio frames (PCM 16-bit signed int, mono, 16kHz)
-    - Server sends JSON messages:
-      - {"type": "transcript_partial", "text": "..."}
-      - {"type": "transcript_final", "text": "..."}
-      - {"type": "text_start"}
-      - {"type": "text_chunk", "text": "..."}
-      - {"type": "text_complete", "text": "..."}
-      - {"type": "audio_start", "encoding": "pcm_s16le", "sample_rate": 24000, "channels": 1}
-      - Raw binary PCM frames follow audio_start (no per-chunk JSON preamble)
-      - {"type": "audio_complete"}
-      - {"type": "done"}
-      - {"type": "processing"} / {"type": "reset_complete"}
-      - {"type": "error", "message": "...", "fatal": false}
+    - Client may send JSON control messages:
+      - ``{"type": "barge_in"}`` to cancel the active turn and begin a new utterance
+      - ``{"type": "reset"}`` to cancel and clear buffers
+      - ``{"type": "stop"}`` / ``"close"`` / ``"end"`` to close the session
+    - Server sends JSON lifecycle, tool, and transcript events plus binary PCM audio.
     """
     import numpy as np
 
@@ -231,20 +295,44 @@ async def voice_stream_websocket(
 
     logger.info(
         "Voice WebSocket connection attempt: "
-        f"session_id={session_id}, agent_type={agent_type}, stt={stt_provider}, "
-        f"tts={tts_provider}, tts_model={tts_model}, tts_voice={tts_voice}"
+        "session_id=%s, agent_type=%s, stt=%s, stt_model=%s, stt_lang=%s, "
+        "tts=%s, tts_model=%s, tts_voice=%s, enable_tools=%s",
+        session_id,
+        agent_type,
+        stt_provider,
+        stt_model,
+        stt_language,
+        tts_provider,
+        tts_model,
+        tts_voice,
+        enable_tools,
     )
     await websocket.accept()
-    logger.info(f"Voice WebSocket accepted: session_id={session_id}, agent_type={agent_type}")
+    logger.info("Voice WebSocket accepted: session_id=%s, agent_type=%s", session_id, agent_type)
+
+    if not _acquire_voice_stream_slot():
+        await websocket.send_json(
+            {
+                "type": "error",
+                "message": (
+                    "Maximum concurrent voice sessions reached. "
+                    "End an active voice session and retry."
+                ),
+            }
+        )
+        await websocket.close(code=1013)
+        return
 
     voice_service: VoiceSessionService | None = None
     stop_requested: bool = False
-    response_task: asyncio.Task | None = None
-    partial_task: asyncio.Task | None = None
+    response_task: asyncio.Task[Any] | None = None
+    partial_task: asyncio.Task[Any] | None = None
     last_partial_samples = 0
 
     async def cancel_turn() -> None:
         nonlocal response_task, partial_task
+        if voice_service is not None:
+            voice_service.cancel_active_turn()
         for task in (response_task, partial_task):
             if task is not None:
                 task.cancel()
@@ -255,7 +343,7 @@ async def voice_stream_websocket(
                     logger.debug("Voice task ended after connection failure", exc_info=True)
         response_task = partial_task = None
 
-    async def respond(audio) -> None:
+    async def respond(audio: np.ndarray) -> None:
         assert voice_service is not None
         try:
             transcript = await voice_service.transcribe(audio)
@@ -272,43 +360,54 @@ async def voice_stream_websocket(
                         else:
                             await websocket.send_json(response)
             await websocket.send_json({"type": "done"})
+        except asyncio.CancelledError:
+            raise
         except Exception as error:
             await websocket.send_json({"type": "error", "message": str(error)})
             await websocket.send_json({"type": "done"})
 
-    async def transcribe_partial(audio) -> None:
+    async def transcribe_partial(audio: np.ndarray) -> None:
         assert voice_service is not None
         try:
             transcript = await voice_service.transcribe(audio)
             if transcript:
                 await websocket.send_json({"type": "transcript_partial", "text": transcript})
+        except asyncio.CancelledError:
+            raise
         except Exception:
             logger.debug("Partial STT unavailable", exc_info=True)
 
     try:
-        # Get agent context and create agent
-        agent_context = get_default_agent_context()
+        agent_context = await run_in_threadpool(get_default_agent_context)
         agent = await get_agent_for_session(agent_type=agent_type, agent_context=agent_context)
 
-        # Create voice service with provider-specific kwargs
         provider_kwargs = _build_provider_kwargs(
             stt_provider=stt_provider,
             tts_provider=tts_provider,
+            stt_model=stt_model,
             tts_model=tts_model,
             tts_voice=tts_voice,
             tts_language=tts_language,
             tts_instruct=tts_instruct,
             tts_speed=tts_speed,
         )
-        voice_service = VoiceSessionService(
-            agent=agent, stt_provider=stt_provider, tts_provider=tts_provider, **provider_kwargs
+        orchestrator = _get_voice_orchestrator() if enable_tools else None
+        voice_service = await run_in_threadpool(
+            lambda: VoiceSessionService(
+                agent=agent,
+                stt_provider=stt_provider,
+                tts_provider=tts_provider,
+                stt_language=stt_language,
+                vad_provider=vad_provider,
+                orchestrator=orchestrator,
+                enable_tools=enable_tools,
+                **provider_kwargs,
+            )
         )
 
-        # Send ready message
         await websocket.send_json({"type": "ready"})
 
         while websocket.client_state == WebSocketState.CONNECTED and not stop_requested:
-            # Receive audio chunk
             try:
                 data = await websocket.receive()
                 if data["type"] == "websocket.disconnect":
@@ -317,21 +416,29 @@ async def voice_stream_websocket(
                 # Handle text messages (control)
                 if "text" in data:
                     message = json.loads(data["text"])
-                    if message.get("type") == "reset":
+                    msg_type = message.get("type")
+                    if msg_type == "barge_in":
+                        await cancel_turn()
+                        voice_service.reset()
+                        last_partial_samples = 0
+                        await websocket.send_json({"type": "barge_in_ack"})
+                        continue
+                    if msg_type == "reset":
                         await cancel_turn()
                         voice_service.reset()
                         last_partial_samples = 0
                         await websocket.send_json({"type": "reset_complete"})
                         continue
-                    if message.get("type") in {"stop", "close", "end"}:
+                    if msg_type in {"stop", "close", "end"}:
                         stop_requested = True
+                        await cancel_turn()
                         await websocket.send_json({"type": "stopped"})
                         break
 
                 # Handle binary audio
                 if "bytes" in data:
-                    # Half-duplex: do not accumulate the assistant's speech as
-                    # another user turn while inference is active.
+                    # Half-duplex guard: ignore audio while a turn is active
+                    # unless the client first sent an explicit barge_in control frame.
                     if response_task is not None and not response_task.done():
                         continue
                     audio_chunk = data["bytes"]
@@ -353,26 +460,29 @@ async def voice_stream_websocket(
                         )
 
             except WebSocketDisconnect:
-                logger.info(f"Voice WebSocket disconnected: session_id={session_id}")
+                logger.info("Voice WebSocket disconnected: session_id=%s", session_id)
                 break
-            except Exception as e:
-                logger.error(f"Error processing voice data: {e}", exc_info=True)
-                await websocket.send_json({"type": "error", "message": str(e)})
+            except Exception as error:
+                logger.error("Error processing voice data: %s", error, exc_info=True)
+                await websocket.send_json({"type": "error", "message": str(error)})
 
-    except Exception as e:
-        logger.error(f"Voice WebSocket error: {e}", exc_info=True)
+    except Exception as error:
+        logger.error("Voice WebSocket error: %s", error, exc_info=True)
         try:
-            await websocket.send_json({"type": "error", "message": str(e), "fatal": True})
+            await websocket.send_json({"type": "error", "message": str(error), "fatal": True})
         except Exception as send_error:
-            logger.debug(f"Failed to send error message to WebSocket: {send_error}")
+            logger.debug("Failed to send error message to WebSocket: %s", send_error)
     finally:
-        await cancel_turn()
-        if voice_service:
-            voice_service.close()
         try:
-            await websocket.close()
-        except Exception as close_error:
-            logger.debug(f"Failed to close WebSocket: {close_error}")
+            await cancel_turn()
+            if voice_service:
+                voice_service.close()
+            try:
+                await websocket.close()
+            except Exception as close_error:
+                logger.debug("Failed to close WebSocket: %s", close_error)
+        finally:
+            _release_voice_stream_slot()
 
 
 @router.post("/upload")
@@ -381,34 +491,36 @@ async def voice_upload(
     session_id: int = Query(...),
     agent_type: str = Query("online"),
     stt_provider: str = Query("mms"),
+    stt_model: str | None = Query(None),
+    stt_language: str = Query("auto"),
+    vad_provider: str = Query("auto"),
     tts_provider: str = Query("sesame"),
     tts_model: str | None = Query(None),
     tts_voice: str | None = Query(None),
     tts_language: str | None = Query(None),
     tts_instruct: str | None = Query(None),
     tts_speed: float | None = Query(None),
-):
-    """
-    HTTP fallback endpoint for voice interaction.
+) -> dict[str, Any]:
+    """HTTP fallback endpoint for voice interaction."""
+    if not _acquire_voice_stream_slot():
+        raise HTTPException(
+            status_code=503,
+            detail="Maximum concurrent voice sessions reached. Retry after an active session ends.",
+        )
 
-    Upload an audio clip, get back transcript, text response, and audio response.
-    This stateless fallback releases TTS after each request; use the WebSocket
-    endpoint to retain a warm TTS engine across conversational turns.
-    """
     voice_service = None
     try:
         import numpy as np
 
         from app.services.voice_session import VoiceSessionService
 
-        # Get agent context and create agent
-        agent_context = get_default_agent_context()
+        agent_context = await run_in_threadpool(get_default_agent_context)
         agent = await get_agent_for_session(agent_type, agent_context)
 
-        # Setup provider kwargs
         provider_kwargs = _build_provider_kwargs(
             stt_provider=stt_provider,
             tts_provider=tts_provider,
+            stt_model=stt_model,
             tts_model=tts_model,
             tts_voice=tts_voice,
             tts_language=tts_language,
@@ -416,18 +528,21 @@ async def voice_upload(
             tts_speed=tts_speed,
         )
 
-        # Create voice service
-        voice_service = VoiceSessionService(
-            agent=agent, stt_provider=stt_provider, tts_provider=tts_provider, **provider_kwargs
+        voice_service = await run_in_threadpool(
+            lambda: VoiceSessionService(
+                agent=agent,
+                stt_provider=stt_provider,
+                tts_provider=tts_provider,
+                stt_language=stt_language,
+                vad_provider=vad_provider,
+                enable_tools=False,
+                **provider_kwargs,
+            )
         )
 
-        # Add audio and get transcript
         audio_np = np.frombuffer(audio_file, dtype=np.int16).astype(np.float32) / 32768.0
-
-        # Transcribe
         transcript = await voice_service.transcribe(audio_np)
 
-        # Get agent response (non-streaming for HTTP)
         full_text = ""
         audio_chunks = []
 
@@ -442,7 +557,6 @@ async def voice_upload(
             elif response["type"] == "audio_chunk":
                 audio_chunks.append(response["audio"])
 
-        # Combine audio chunks
         combined_audio = b"".join(audio_chunks)
         audio_base64 = base64.b64encode(combined_audio).decode()
 
@@ -453,9 +567,14 @@ async def voice_upload(
             "sample_rate": voice_service.tts.sample_rate,
         }
 
-    except Exception as e:
-        logger.error(f"Voice upload error: {e}", exc_info=True)
-        return {"error": str(e)}
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.error("Voice upload error: %s", error, exc_info=True)
+        return {"error": str(error)}
     finally:
-        if voice_service is not None:
-            voice_service.close()
+        try:
+            if voice_service is not None:
+                voice_service.close()
+        finally:
+            _release_voice_stream_slot()

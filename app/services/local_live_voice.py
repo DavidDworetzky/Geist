@@ -3,6 +3,7 @@ import contextlib
 import json
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,6 +20,38 @@ logger = logging.getLogger(__name__)
 READY_TIMEOUT = 120
 IDLE_TIMEOUT = 20
 CALL_TIMEOUT = 300
+DEFAULT_MAX_LOCAL_LIVE_VOICE_SESSIONS = 1
+
+_relay_lock = threading.Lock()
+_active_relay_sessions = 0
+
+
+def _max_local_live_voice_sessions() -> int:
+    """Return the configured maximum concurrent local live voice relay sessions."""
+    raw = os.environ.get("GEIST_MAX_LOCAL_LIVE_VOICE_SESSIONS")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_LOCAL_LIVE_VOICE_SESSIONS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_LOCAL_LIVE_VOICE_SESSIONS
+
+
+def _acquire_relay_slot() -> bool:
+    """Reserve a local live voice relay concurrency slot if available."""
+    global _active_relay_sessions
+    with _relay_lock:
+        if _active_relay_sessions >= _max_local_live_voice_sessions():
+            return False
+        _active_relay_sessions += 1
+        return True
+
+
+def _release_relay_slot() -> None:
+    """Release a previously reserved local live voice relay slot."""
+    global _active_relay_sessions
+    with _relay_lock:
+        _active_relay_sessions = max(0, _active_relay_sessions - 1)
 
 
 @dataclass(frozen=True)
@@ -110,6 +143,15 @@ def local_voice_provider() -> dict:
 
 async def relay_local_voice(websocket: WebSocket, selected: LocalVoiceBackend) -> None:
     await websocket.accept()
+    if not _acquire_relay_slot():
+        await websocket.send_json(
+            {
+                "type": "error",
+                "message": "A local live voice call is already active. End it before starting another.",
+            }
+        )
+        await websocket.close(code=1013)
+        return
     frame_bytes = selected.transport.frame_samples * 4
     ready = False
     upstream = None
@@ -196,12 +238,15 @@ async def relay_local_voice(websocket: WebSocket, selected: LocalVoiceBackend) -
                 }
             )
     finally:
-        with anyio.CancelScope(shield=True):
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            with contextlib.suppress(RuntimeError):
-                await websocket.close()
+        try:
+            with anyio.CancelScope(shield=True):
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                with contextlib.suppress(RuntimeError):
+                    await websocket.close()
+        finally:
+            _release_relay_slot()
 
 
 async def serve_local_voice(websocket: WebSocket) -> None:
