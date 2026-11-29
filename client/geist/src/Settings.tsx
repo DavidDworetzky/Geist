@@ -8,6 +8,7 @@ import { LLAMA_COMPUTE_VALIDATION_MESSAGE_ID } from './Components/LlamaComputeSe
 import GenerationParamsSection from './Components/GenerationParamsSection';
 import RAGSettingsSection from './Components/RAGSettingsSection';
 import AgentPermissionsSection from './Components/AgentPermissionsSection';
+import PrivacySettingsSection from './Components/PrivacySettingsSection';
 import RoutinesSection from './Components/RoutinesSection';
 import UIPreferencesSection from './Components/UIPreferencesSection';
 import SettingsSelect from './Components/SettingsSelect';
@@ -19,7 +20,7 @@ import {
   useHostDevelopmentEnabled,
 } from './plugins/runtime';
 
-type Tab = 'general' | 'models' | 'generation' | 'rag' | 'permissions' | 'routines' | 'ui' | 'developer' | 'about';
+type Tab = 'general' | 'models' | 'generation' | 'rag' | 'permissions' | 'privacy' | 'routines' | 'ui' | 'developer' | 'about';
 
 const agentTypeOptions = [
   { value: 'local', label: 'Local' },
@@ -241,6 +242,9 @@ const Settings: React.FC = () => {
         ui_preferences: localSettings.ui_preferences,
         ...(dirtyKeys.has('agent_permissions')
           ? { agent_permissions: localSettings.agent_permissions }
+          : {}),
+        ...(dirtyKeys.has('privacy_mode')
+          ? { privacy_mode: localSettings.privacy_mode }
           : {})
       };
 
@@ -300,6 +304,7 @@ const Settings: React.FC = () => {
     { id: 'generation' as Tab, label: 'Generation' },
     { id: 'rag' as Tab, label: 'Files and RAG' },
     { id: 'permissions' as Tab, label: 'Permissions' },
+    { id: 'privacy' as Tab, label: 'Privacy & Data Protection' },
     { id: 'routines' as Tab, label: 'Routines' },
     { id: 'ui' as Tab, label: 'Appearance' },
     ...(hostDevelopmentEnabled
@@ -464,6 +469,18 @@ const Settings: React.FC = () => {
             <AgentPermissionsSection
               agentPermissions={localSettings.agent_permissions}
               onChange={(value) => updateLocalSetting('agent_permissions', value)}
+            />
+          )}
+
+          {activeTab === 'privacy' && (
+            <PrivacySettingsSection
+              privacyMode={localSettings.privacy_mode || 'standard'}
+              onChange={(mode) => {
+                updateLocalSetting('privacy_mode', mode);
+                if (mode === 'local_only' && localSettings.default_agent_type !== 'local') {
+                  updateLocalSetting('default_agent_type', 'local');
+                }
+              }}
             />
           )}
 

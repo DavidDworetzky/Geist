@@ -229,6 +229,24 @@ class UserSettingsService:
                 update_dict["default_agent_type"] = "local"
                 logger.info("Auto-inferred agent_type='local' based on local model update")
 
+        from app.services.privacy_policy import PrivacyPolicyError, normalize_privacy_mode
+
+        if "privacy_mode" in update_dict:
+            update_dict["privacy_mode"] = normalize_privacy_mode(update_dict["privacy_mode"])
+        next_privacy_mode = update_dict.get(
+            "privacy_mode", getattr(current_settings, "privacy_mode", "standard")
+        )
+        next_agent_type = update_dict.get("default_agent_type", current_settings.default_agent_type)
+        if next_privacy_mode == "local_only":
+            if update_dict.get("default_agent_type") == "online":
+                raise PrivacyPolicyError(
+                    "Cannot switch to an online cloud model while Local-Only privacy mode is enabled.",
+                    code="local_only_blocks_cloud_inference",
+                    privacy_mode="local_only",
+                )
+            if next_agent_type != "local":
+                update_dict["default_agent_type"] = "local"
+
         settings_model = update_user_settings(workspace_id, update_dict)
         if settings_model:
             return _to_user_settings_response(settings_model)
@@ -278,6 +296,14 @@ class UserSettingsService:
 
         # Create agent factory config
         factory_config = AgentFactoryConfig.from_user_settings(settings, overrides)
+        if factory_config.agent_type == "online":
+            from app.services.privacy_policy import enforce_online_inference_policy
+
+            enforce_online_inference_policy(
+                factory_config.endpoint or "",
+                privacy_mode=settings.privacy_mode,
+                provider_id=settings.default_online_provider,
+            )
 
         logger.info(
             "Creating agent: agent_type=%s model=%s endpoint=%s runner_type=%s",

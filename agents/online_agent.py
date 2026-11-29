@@ -208,6 +208,9 @@ class OnlineAgent(BaseAgent):
             payload["model"] = current_model
 
         request_payload = self._apply_model_request_requirements(payload)
+        from app.services.privacy_policy import apply_zdr_payload_policy
+
+        request_payload = apply_zdr_payload_policy(request_payload, base_url=current_url)
 
         # Ensure endpoint includes chat/completions
         if not current_url.endswith("/chat/completions"):
@@ -366,6 +369,9 @@ class OnlineAgent(BaseAgent):
         )
         payload["stream"] = True
         payload = self._apply_model_request_requirements(payload)
+        from app.services.privacy_policy import apply_zdr_payload_policy
+
+        payload = apply_zdr_payload_policy(payload, base_url=self.base_url)
         # Ensure endpoint includes chat/completions
         current_url = self.base_url
         if not current_url.endswith("/chat/completions"):
@@ -659,6 +665,9 @@ class OnlineAgent(BaseAgent):
             payload["tools"] = [tool.to_openai(internal_to_provider[tool.name]) for tool in tools]
             payload["tool_choice"] = "auto"
         payload = self._apply_model_request_requirements(payload)
+        from app.services.privacy_policy import apply_zdr_payload_policy
+
+        payload = apply_zdr_payload_policy(payload, base_url=self.base_url)
 
         text_parts: list[str] = []
         call_parts: dict[int, dict[str, str]] = {}
@@ -822,6 +831,9 @@ class OnlineAgent(BaseAgent):
             ]
             payload["tool_choice"] = {"type": "auto"}
 
+        from app.services.privacy_policy import enforce_online_inference_policy
+
+        enforce_online_inference_policy(self.base_url)
         headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
         if self.api_key:
             headers["x-api-key"] = self.api_key
@@ -959,6 +971,9 @@ class OnlineAgent(BaseAgent):
         chat_id: int | None = None,
     ):
         """Audio completion for online providers (OpenAI Whisper API)."""
+        from app.services.privacy_policy import enforce_online_inference_policy
+
+        enforce_online_inference_policy(self.base_url)
         if "openai.com" not in self.base_url:
             raise NotImplementedError("Audio completion only supported for OpenAI endpoints")
 

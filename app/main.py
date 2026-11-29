@@ -957,6 +957,19 @@ def create_app(
         tags=["credentials"],
     )
 
+    from app.services.privacy_policy import PrivacyPolicyError
+
+    @app.exception_handler(PrivacyPolicyError)
+    async def privacy_policy_error_handler(_request, exc: PrivacyPolicyError):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": str(exc),
+                "code": exc.code,
+                "privacy_mode": exc.privacy_mode,
+            },
+        )
+
     @app.get("/health", include_in_schema=False)
     def health():
         payload, status_code = _readiness_payload(app, ready_status="ok")
