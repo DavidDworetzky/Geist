@@ -319,3 +319,48 @@ it('still shows the agentic progress card when a zero-task goal needs attention'
   expect(progress).toHaveTextContent('waiting for user');
   expect(progress).not.toHaveTextContent('Steps 0/0');
 });
+
+describe('ChatTextArea unified diff cards and revert', () => {
+  it('renders a unified diff card instead of raw JSON for file edits and triggers revert', async () => {
+    const onRevertToolCall = jest.fn().mockResolvedValue(undefined);
+    render(
+      <ChatTextArea
+        chatHistory={[
+          {
+            run_id: 'run_diff_1',
+            user: 'Update app.py',
+            ai: 'Updated app.py',
+            tool_calls: [
+              {
+                id: 'call_edit_1',
+                name: 'workspace.edit_file',
+                arguments: { path: 'src/app.py', old_text: 'x = 1', new_text: 'x = 2' },
+                status: 'succeeded',
+                result_summary: 'Edited src/app.py (1 replacement(s))',
+                preview: {
+                  path: 'src/app.py',
+                  before_sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                  after_sha256: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                  diff: '--- a/src/app.py\n+++ b/src/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2',
+                  revertible: true,
+                },
+              },
+            ],
+          },
+        ]}
+        onRevertToolCall={onRevertToolCall}
+      />,
+    );
+
+    const diffCard = screen.getByTestId('tool-diff-call_edit_1');
+    expect(diffCard).toHaveTextContent('src/app.py');
+    expect(diffCard).toHaveTextContent('-x = 1');
+    expect(diffCard).toHaveTextContent('+x = 2');
+    expect(diffCard).toHaveTextContent('pre aaaaaaaa');
+
+    const revertButton = screen.getByRole('button', { name: 'Revert edit' });
+    fireEvent.click(revertButton);
+    expect(onRevertToolCall).toHaveBeenCalledWith('run_diff_1', 'call_edit_1', false);
+    expect(await screen.findByRole('button', { name: 'Reverted' })).toBeDisabled();
+  });
+});

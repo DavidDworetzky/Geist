@@ -756,6 +756,110 @@ const Chat = () => {
     }
   }, []);
 
+  const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
+  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
+  const activeWorkspaceChatId = routeChatId ?? state_chat_id ?? null;
+
+  const refreshWorkspaceFiles = useCallback(async (chatId: number | null) => {
+    try {
+      const query = chatId ? `?chat_id=${encodeURIComponent(String(chatId))}&limit=300` : '?limit=300';
+      const response = await fetch(`/api/v1/workspace/files${query}`);
+      if (!response || !response.ok) return;
+      const data = await response.json();
+      if (Array.isArray(data?.files)) {
+        setWorkspaceFiles(data.files);
+      }
+    } catch {
+      // Non-fatal: autocomplete degrades gracefully when workspace files are unavailable.
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadWorkspace = async () => {
+      try {
+        const query = activeWorkspaceChatId
+          ? `?chat_id=${encodeURIComponent(String(activeWorkspaceChatId))}`
+          : '';
+        const response = await fetch(`/api/v1/workspace${query}`);
+        if (!response || !response.ok || cancelled) return;
+        const data = await response.json();
+        if (cancelled) return;
+        const nextRoot = typeof data?.workspace_root === 'string' ? data.workspace_root : null;
+        setWorkspaceRoot(nextRoot);
+        if (nextRoot) {
+          void refreshWorkspaceFiles(activeWorkspaceChatId);
+        } else {
+          setWorkspaceFiles([]);
+        }
+      } catch {
+        // Non-fatal in standalone/mocked environments.
+      }
+    };
+    void loadWorkspace();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspaceChatId, refreshWorkspaceFiles]);
+
+  const handleWorkspaceRootChange = useCallback(async (nextRoot: string | null) => {
+    const response = nextRoot
+      ? await fetch('/api/v1/workspace', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workspace_root: nextRoot,
+            ...(activeWorkspaceChatId ? { chat_id: activeWorkspaceChatId } : {}),
+          }),
+        })
+      : await fetch(
+          activeWorkspaceChatId
+            ? `/api/v1/workspace?chat_id=${encodeURIComponent(String(activeWorkspaceChatId))}`
+            : '/api/v1/workspace',
+          { method: 'DELETE' },
+        );
+    if (!response.ok) {
+      let detail = `Workspace update failed (${response.status})`;
+      try {
+        const body = await response.json();
+        if (typeof body?.detail === 'string') detail = body.detail;
+      } catch {
+        // Use fallback status text.
+      }
+      throw new Error(detail);
+    }
+    const data = await response.json();
+    const updatedRoot = typeof data?.workspace_root === 'string' ? data.workspace_root : null;
+    setWorkspaceRoot(updatedRoot);
+    if (updatedRoot) {
+      await refreshWorkspaceFiles(activeWorkspaceChatId);
+    } else {
+      setWorkspaceFiles([]);
+    }
+  }, [activeWorkspaceChatId, refreshWorkspaceFiles]);
+
+  const handleRevertToolCall = useCallback(async (
+    runId: string,
+    callId: string,
+    force = false,
+  ) => {
+    const response = await fetch(`/agent/runs/${encodeURIComponent(runId)}/revert`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ call_id: callId, force }),
+    });
+    if (!response.ok) {
+      let detail = `Revert failed (${response.status})`;
+      try {
+        const body = await response.json();
+        if (typeof body?.detail === 'string') detail = body.detail;
+      } catch {
+        // Use fallback status text.
+      }
+      throw new Error(detail);
+    }
+  }, []);
+
   return (
     <div className={`ChatContainer chat-drawer-${chatDrawerState}${hasChatScrollbar ? ' chat-scrollbar-visible' : ''}`}>
       {failureKey && dismissedFailure !== failureKey && modelFailureStatus && (
@@ -774,6 +878,7 @@ const Chat = () => {
                 chatHistory={displayedHistory}
                 isLoading={isLoading}
                 onToolApproval={handleToolApproval}
+                onRevertToolCall={handleRevertToolCall}
               />
             </div>
             {showJumpToLatest && chatDrawerState !== 'expanded' && (
@@ -1203,6 +1308,9 @@ const Chat = () => {
                 rows={3}
                 sessionId={routeChatId ?? state_chat_id ?? 1}
                 enableVoice={!isLoading}
+                workspaceRoot={workspaceRoot}
+                onWorkspaceRootChange={handleWorkspaceRootChange}
+                workspaceFiles={workspaceFiles}
                 secondaryAction={isLoading && (
                   <button
                     className="button chat-stop-button"

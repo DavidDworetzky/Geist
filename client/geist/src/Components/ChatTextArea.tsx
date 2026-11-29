@@ -41,15 +41,54 @@ interface ChatTextAreaProps extends ChatHistory {
     callId: string,
     decision: ToolApprovalDecision,
   ) => void | Promise<void>;
+  onRevertToolCall?: (
+    runId: string,
+    callId: string,
+    force?: boolean,
+  ) => void | Promise<void>;
 }
 
-const ChatTurn = memo(({ element, onToolApproval }: {
+const isFileMutationTool = (name: string): boolean =>
+  name === 'workspace.write_file' || name === 'workspace.edit_file';
+
+const diffLineClassName = (line: string): string => {
+  if (line.startsWith('@@')) return 'tool-diff-line tool-diff-hunk';
+  if (line.startsWith('+++') || line.startsWith('---')) return 'tool-diff-line tool-diff-meta';
+  if (line.startsWith('+')) return 'tool-diff-line tool-diff-add';
+  if (line.startsWith('-')) return 'tool-diff-line tool-diff-del';
+  return 'tool-diff-line tool-diff-ctx';
+};
+
+const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
   element: ChatPair;
   onToolApproval: ChatTextAreaProps['onToolApproval'];
+  onRevertToolCall: ChatTextAreaProps['onRevertToolCall'];
 }) => {
   const [answeredCallIds, setAnsweredCallIds] = useState<Set<string>>(new Set());
   const [standingGrantUnavailable, setStandingGrantUnavailable] = useState<Set<string>>(new Set());
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
+  const [revertedCallIds, setRevertedCallIds] = useState<Set<string>>(new Set());
+  const [revertingCallIds, setRevertingCallIds] = useState<Set<string>>(new Set());
+  const [revertErrors, setRevertErrors] = useState<Record<string, string>>({});
+
+  const revertToolCall = async (runId: string, callId: string, force = false) => {
+    const key = `${runId}:${callId}`;
+    setRevertingCallIds((prev) => new Set(prev).add(key));
+    setRevertErrors((prev) => ({ ...prev, [key]: '' }));
+    try {
+      await onRevertToolCall?.(runId, callId, force);
+      setRevertedCallIds((prev) => new Set(prev).add(key));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Revert failed.';
+      setRevertErrors((prev) => ({ ...prev, [key]: message }));
+    } finally {
+      setRevertingCallIds((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
 
   const answerApproval = async (runId: string, callId: string, decision: ToolApprovalDecision) => {
     const key = `${runId}:${callId}`;
@@ -172,13 +211,44 @@ const ChatTurn = memo(({ element, onToolApproval }: {
                   </span>
                 </div>
 
-                {Object.keys(toolCall.arguments ?? {}).length > 0 && (
-                  <details aria-label={`${toolCall.name} arguments`} open={needsApproval} style={{ marginTop: 8 }}>
-                    <summary>Arguments</summary>
-                    <pre style={{ marginBottom: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                      {JSON.stringify(toolCall.arguments ?? {}, null, 2)}
-                    </pre>
-                  </details>
+                {isFileMutationTool(toolCall.name) && toolCall.preview && (toolCall.preview.diff || toolCall.preview.error) ? (
+                  <div className="tool-diff-card" data-testid={`tool-diff-${toolCall.id}`}>
+                    <div className="tool-diff-header">
+                      <span className="tool-diff-path">
+                        {toolCall.preview.path || String(toolCall.arguments?.path ?? '')}
+                      </span>
+                      {toolCall.preview.before_sha256 && (
+                        <span className="tool-diff-sha" title={`Preimage SHA-256: ${toolCall.preview.before_sha256}`}>
+                          pre {toolCall.preview.before_sha256.slice(0, 8)}
+                        </span>
+                      )}
+                      {toolCall.preview.after_sha256 && (
+                        <span className="tool-diff-sha" title={`Postimage SHA-256: ${toolCall.preview.after_sha256}`}>
+                          post {toolCall.preview.after_sha256.slice(0, 8)}
+                        </span>
+                      )}
+                    </div>
+                    {toolCall.preview.error ? (
+                      <div className="ErrorMessage" style={{ marginTop: 4 }}>{toolCall.preview.error}</div>
+                    ) : (
+                      <pre className="tool-diff-lines" aria-label={`Diff preview for ${toolCall.preview.path || 'file'}`}>
+                        {(toolCall.preview.diff ?? '').split('\n').map((line, lineIndex) => (
+                          <div key={lineIndex} className={diffLineClassName(line)}>
+                            {line || ' '}
+                          </div>
+                        ))}
+                      </pre>
+                    )}
+                  </div>
+                ) : (
+                  Object.keys(toolCall.arguments ?? {}).length > 0 && (
+                    <details aria-label={`${toolCall.name} arguments`} open={needsApproval} style={{ marginTop: 8 }}>
+                      <summary>Arguments</summary>
+                      <pre style={{ marginBottom: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                        {JSON.stringify(toolCall.arguments ?? {}, null, 2)}
+                      </pre>
+                    </details>
+                  )
                 )}
 
                 {needsApproval && (
@@ -213,6 +283,31 @@ const ChatTurn = memo(({ element, onToolApproval }: {
                   </div>
                 )}
                 {toolCall.result_summary && <div style={{ marginTop: 8 }}>{toolCall.result_summary}</div>}
+                {toolCall.status === 'succeeded'
+                  && toolCall.preview?.revertible
+                  && element.run_id
+                  && onRevertToolCall
+                  && (() => {
+                    const revertKey = `${element.run_id}:${toolCall.id}`;
+                    const isReverted = revertedCallIds.has(revertKey);
+                    const isReverting = revertingCallIds.has(revertKey);
+                    const revertError = revertErrors[revertKey];
+                    return (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="button button-small button-secondary"
+                          disabled={isReverted || isReverting}
+                          onClick={() => { void revertToolCall(element.run_id as string, toolCall.id); }}
+                        >
+                          {isReverted ? 'Reverted' : isReverting ? 'Reverting…' : 'Revert edit'}
+                        </button>
+                        {revertError && (
+                          <div role="alert" className="ErrorMessage">{revertError}</div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 {toolCall.error && (
                   <div className="ErrorMessage" style={{ marginTop: 8 }}>{toolCall.error}</div>
                 )}
@@ -273,7 +368,12 @@ const ChatTextArea = forwardRef<HTMLDivElement, ChatTextAreaProps>((props, ref) 
         <div className="chat-empty-state">Chat with {productName?.trim() || 'Geist'}</div>
       )}
       {props.chatHistory.map((element, index) => (
-        <ChatTurn key={element.run_id ?? index} element={element} onToolApproval={props.onToolApproval} />
+        <ChatTurn
+          key={element.run_id ?? index}
+          element={element}
+          onToolApproval={props.onToolApproval}
+          onRevertToolCall={props.onRevertToolCall}
+        />
       ))}
       {props.isLoading && (
         <div

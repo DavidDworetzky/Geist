@@ -51,3 +51,39 @@ test('places the badge beside unavailable text and preserves the draft through r
   expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Keep my draft');
   expect(screen.queryByRole('button', { name: 'See more…' })).not.toBeInTheDocument();
 });
+
+test('supports workspace folder selection fallback and @file workspace autocomplete', async () => {
+  const onChange = jest.fn();
+  const onWorkspaceRootChange = jest.fn().mockResolvedValue(undefined);
+  const Wrapper: React.FC = () => {
+    const [draft, setDraft] = React.useState('');
+    return (
+      <EnhancedChatInput
+        value={draft}
+        onChange={(next) => {
+          setDraft(next);
+          onChange(next);
+        }}
+        onSubmit={jest.fn()}
+        enableVoice={false}
+        workspaceRoot="/Users/dev/project"
+        onWorkspaceRootChange={onWorkspaceRootChange}
+        workspaceFiles={['src/main.py', 'README.md']}
+      />
+    );
+  };
+  render(<Wrapper />);
+
+  expect(screen.getByText(/Workspace: dev\/project/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Change folder' }));
+  const pathInput = screen.getByRole('textbox', { name: 'Workspace directory path' });
+  fireEvent.change(pathInput, { target: { value: '/Users/dev/other' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+  expect(onWorkspaceRootChange).toHaveBeenCalledWith('/Users/dev/other');
+
+  const textarea = screen.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement;
+  fireEvent.change(textarea, { target: { value: '@src', selectionStart: 4 } });
+  const suggestion = await screen.findByRole('button', { name: /@src\/main\.py/ });
+  fireEvent.click(suggestion);
+  expect(onChange).toHaveBeenLastCalledWith('@src/main.py ');
+});
