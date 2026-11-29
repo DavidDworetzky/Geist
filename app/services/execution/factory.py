@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import logging
 import os
-import subprocess  # nosec B404 - argv-only readiness probe for container runtime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -44,6 +43,7 @@ from app.services.execution.docker import (
     DEFAULT_IMAGE,
     DockerExecutionEnvironment,
     find_container_runtime,
+    is_container_daemon_responsive,
 )
 from app.services.execution.local import LocalExecutionEnvironment
 
@@ -67,17 +67,7 @@ def is_container_runtime_ready(runtime_preference: str | None = None) -> bool:
     runtime = find_container_runtime(runtime_preference)
     if runtime is None:
         return False
-    try:
-        completed = subprocess.run(  # nosec B603 - argv-only readiness probe
-            [runtime, "info"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2.0,
-            check=False,
-        )
-        return completed.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    return is_container_daemon_responsive(runtime)
 
 
 def configured_workspace_root() -> str | None:
@@ -98,20 +88,31 @@ def configured_workspace_root() -> str | None:
 def create_execution_environment() -> ExecutionEnvironment | None:
     """Build the configured execution backend, or auto-detect a container sandbox."""
     backend = os.getenv("GEIST_EXEC_BACKEND", "").strip().lower()
-    workspace = configured_workspace_root()
-
     if backend in _DISABLED_BACKENDS:
         return None
+
     if backend in ("", "auto"):
         runtime_preference = os.getenv("GEIST_EXEC_RUNTIME", "").strip() or None
-        if not is_container_runtime_ready(runtime_preference):
+        runtime_path = find_container_runtime(runtime_preference)
+        if runtime_path is None:
+            logger.info(
+                "No container runtime (docker/podman) found on PATH; "
+                "default sandboxed tool execution is disabled"
+            )
             return None
-        return DockerExecutionEnvironment(
+        workspace = configured_workspace_root()
+        env = DockerExecutionEnvironment(
             image=os.getenv("GEIST_EXEC_DOCKER_IMAGE", "").strip() or DEFAULT_IMAGE,
             network=_env_flag("GEIST_EXEC_DOCKER_NETWORK"),
             workspace=workspace,
+            runtime_path=runtime_path,
             runtime_preference=runtime_preference,
+            require_running_daemon=True,
         )
+        logger.info("Auto-detected container execution backend (%s)", env.describe())
+        return env
+
+    workspace = configured_workspace_root()
     if backend in ("docker", "podman"):
         runtime_preference = os.getenv("GEIST_EXEC_RUNTIME", "").strip() or None
         if backend == "podman" and runtime_preference is None:

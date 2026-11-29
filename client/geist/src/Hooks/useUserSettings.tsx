@@ -207,6 +207,10 @@ export function UserSettingsProvider({ children }: { children: ReactNode }): JSX
   );
 }
 
+export const useOptionalUserSettings = (): UseUserSettingsReturn | null => {
+  return useContext(UserSettingsContext);
+};
+
 export const useUserSettings = (): UseUserSettingsReturn => {
   const context = useContext(UserSettingsContext);
   if (!context) {

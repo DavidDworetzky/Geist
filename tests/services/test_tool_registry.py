@@ -234,6 +234,7 @@ def test_unfinished_side_effect_mappings_are_not_registered(monkeypatch, tmp_pat
 
 
 def test_workspace_write_and_edit_tools_use_existing_approval_flow(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_WORKSPACE_ROOT", str(tmp_path))
     registry = build_default_tool_registry()
 

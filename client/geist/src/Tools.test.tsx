@@ -200,19 +200,22 @@ describe('Tools', () => {
       expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
     );
   });
-});
 
-it('returns from OAuth directly to the MCP servers tab', async () => {
-  const originalFetch = global.fetch;
-  window.history.replaceState(null, '', '/tools?mcp_oauth=connected');
-  global.fetch = jest.fn((url: string) => jsonResponse(url === '/agent/tools' ? { tools: [] } : [])) as any;
-  try {
-    render(<Tools />);
-    expect(await screen.findByText('No MCP servers configured yet.')).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'MCP servers' })).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getByRole('status')).toHaveTextContent('Account authorization completed');
-  } finally {
-    window.history.replaceState(null, '', '/tools');
-    global.fetch = originalFetch;
-  }
+  it('returns from OAuth directly to the MCP servers tab', async () => {
+    window.history.replaceState(null, '', '/tools?mcp_oauth=connected');
+    global.fetch = jest.fn((url: string) =>
+      jsonResponse(url === '/agent/tools' ? { tools: [] } : []),
+    ) as any;
+    try {
+      render(<Tools />);
+      expect(await screen.findByText('No MCP servers configured yet.')).toBeInTheDocument();
+      expect(screen.getByRole('tab', { name: 'MCP servers' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(screen.getByRole('status')).toHaveTextContent('Account authorization completed');
+    } finally {
+      window.history.replaceState(null, '', '/tools');
+    }
+  });
 });

@@ -172,11 +172,11 @@ class ToolContext:
     run_id: str
     permission_mode: PermissionMode = PERMISSION_MODE_DEFAULT
     always_allow_tools: frozenset[str] = frozenset()
-    disabled_tools: frozenset[str] = frozenset()
     agentic_mode: bool = False
     coding_workspace_id: str | None = None
     cancellation: threading.Event | None = None
     invocation_approval: InvocationApproval | None = None
+    disabled_tools: frozenset[str] = frozenset()
 
 
 class InvocationApproval:

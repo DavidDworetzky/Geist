@@ -11,7 +11,7 @@ Tools catalogue.
 
 import logging
 from dataclasses import dataclass, field
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 from agents.models.tool_calling import (
     MAX_ALWAYS_ALLOWED_TOOLS,
@@ -19,6 +19,7 @@ from agents.models.tool_calling import (
     PERMISSION_MODE_DEFAULT,
     VALID_PERMISSION_MODES,
     PermissionMode,
+    ToolContext,
 )
 
 
@@ -35,7 +36,7 @@ class AgentPermissions:
 class NormalizedPermissions(TypedDict):
     mode: PermissionMode
     always_allow: list[str]
-    disabled_tools: list[str]
+    disabled_tools: NotRequired[list[str]]
 
 
 def _normalize_tool_name_list(raw_list: object, field_name: str) -> list[str]:
@@ -69,11 +70,13 @@ def normalize_agent_permissions(raw: object) -> NormalizedPermissions:
 
     always_allow = _normalize_tool_name_list(raw.get("always_allow", []), "always_allow")
     disabled_tools = _normalize_tool_name_list(raw.get("disabled_tools", []), "disabled_tools")
-    return {
+    normalized: NormalizedPermissions = {
         "mode": cast(PermissionMode, mode),
         "always_allow": always_allow,
-        "disabled_tools": disabled_tools,
     }
+    if disabled_tools:
+        normalized["disabled_tools"] = disabled_tools
+    return normalized
 
 
 def load_agent_permissions(user_id: int) -> AgentPermissions:
@@ -92,7 +95,7 @@ def load_agent_permissions(user_id: int) -> AgentPermissions:
         return AgentPermissions(
             mode=normalized["mode"],
             always_allow=frozenset(normalized["always_allow"]),
-            disabled_tools=frozenset(normalized["disabled_tools"]),
+            disabled_tools=frozenset(normalized.get("disabled_tools", ())),
         )
     except Exception:
         logger.warning(
@@ -124,12 +127,15 @@ def set_tool_disabled(workspace_id: int, tool_name: str, *, disabled: bool) -> A
                 raise ValueError("Workspace settings are unavailable")
             settings, original_json = row
             current = normalize_agent_permissions(settings.agent_permissions)
-            disabled_set = set(current["disabled_tools"])
+            disabled_set = set(current.get("disabled_tools", []))
             if disabled:
                 disabled_set.add(normalized_name)
             else:
                 disabled_set.discard(normalized_name)
-            current["disabled_tools"] = sorted(disabled_set)
+            if disabled_set:
+                current["disabled_tools"] = sorted(disabled_set)
+            else:
+                current.pop("disabled_tools", None)
             updated = normalize_agent_permissions(current)
             changed = (
                 session.query(UserSettings)
@@ -144,7 +150,28 @@ def set_tool_disabled(workspace_id: int, tool_name: str, *, disabled: bool) -> A
                 return AgentPermissions(
                     mode=updated["mode"],
                     always_allow=frozenset(updated["always_allow"]),
-                    disabled_tools=frozenset(updated["disabled_tools"]),
+                    disabled_tools=frozenset(updated.get("disabled_tools", ())),
                 )
             session.rollback()
     raise RuntimeError("Permissions changed concurrently; retry toggling the tool")
+
+
+def build_tool_context(
+    workspace_id: int,
+    *,
+    chat_id: int | None,
+    run_id: str,
+    permissions: AgentPermissions | None = None,
+    **kwargs,
+) -> ToolContext:
+    """Construct a ToolContext populated with workspace permissions and disabled tools."""
+    resolved = permissions if permissions is not None else load_agent_permissions(workspace_id)
+    return ToolContext(
+        workspace_id=workspace_id,
+        chat_id=chat_id,
+        run_id=run_id,
+        permission_mode=resolved.mode,
+        always_allow_tools=frozenset(resolved.always_allow),
+        disabled_tools=frozenset(resolved.disabled_tools),
+        **kwargs,
+    )

@@ -155,7 +155,6 @@ def test_normalize_agent_permissions_canonicalizes():
     assert normalized == {
         "mode": "require_approval",
         "always_allow": ["a.tool", "b.tool"],
-        "disabled_tools": [],
     }
 
 
@@ -163,12 +162,10 @@ def test_normalize_agent_permissions_defaults_and_errors():
     assert normalize_agent_permissions(None) == {
         "mode": "default",
         "always_allow": [],
-        "disabled_tools": [],
     }
     assert normalize_agent_permissions({}) == {
         "mode": "default",
         "always_allow": [],
-        "disabled_tools": [],
     }
     with pytest.raises(ValueError):
         normalize_agent_permissions({"mode": "yolo"})
@@ -211,7 +208,16 @@ def test_normalizer_bounds_stored_and_submitted_allowlists(names):
 
 
 @pytest.mark.parametrize(
-    "raw", [None, {"mode": "unknown"}, {"always_allow": [" "]}, {"always_allow": ["x" * 257]}]
+    "raw",
+    [
+        None,
+        {"mode": "unknown"},
+        {"always_allow": [" "]},
+        {"always_allow": ["x" * 257]},
+        {"disabled_tools": "terminal.run"},
+        {"disabled_tools": [" "]},
+        {"disabled_tools": ["x" * 257]},
+    ],
 )
 def test_settings_response_permissions_fall_back_safely(raw):
     from app.services.user_settings_service import _permissions_from_stored
@@ -219,6 +225,7 @@ def test_settings_response_permissions_fall_back_safely(raw):
     result = _permissions_from_stored(raw)
     assert result.mode == "default"
     assert result.always_allow == []
+    assert result.disabled_tools == []
 
 
 def test_settings_response_canonicalizes_saved_grants():

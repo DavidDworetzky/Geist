@@ -169,10 +169,21 @@ class UserSettingsService:
 
         if "agent_permissions" in update_dict:
             # Canonicalize (dedupe/sort/strip tool names) before hitting the
-            # JSON column; raises ValueError -> 422 on malformed payloads.
-            update_dict["agent_permissions"] = normalize_agent_permissions(
-                update_dict["agent_permissions"]
-            )
+            # JSON column while preserving stored disabled_tools managed by the
+            # Tools catalogue endpoint; raises ValueError -> 422 on malformed payloads.
+            submitted_permissions = normalize_agent_permissions(update_dict["agent_permissions"])
+            try:
+                existing_permissions = normalize_agent_permissions(
+                    current_settings.agent_permissions or {}
+                )
+            except ValueError:
+                existing_permissions = normalize_agent_permissions({})
+            preserved_disabled = existing_permissions.get("disabled_tools", [])
+            if preserved_disabled:
+                submitted_permissions["disabled_tools"] = preserved_disabled
+            else:
+                submitted_permissions.pop("disabled_tools", None)
+            update_dict["agent_permissions"] = submitted_permissions
         if (
             "default_local_model" in update_dict
             and "default_local_artifact_id" not in update_dict

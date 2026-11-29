@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import McpServersSection from './Components/McpServersSection';
+import { useOptionalUserSettings } from './Hooks/useUserSettings';
 import { acknowledgeModalBackdrop } from './Utils/modalFeedback';
 import { createPortal } from 'react-dom';
 import './Tools.css';
@@ -68,6 +69,7 @@ const toolStatus = (tool: ToolDefinition): { label: string; className: string; n
 };
 
 const Tools: React.FC = () => {
+  const userSettings = useOptionalUserSettings();
   const [activeTab, setActiveTab] = useState<ToolsTab>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.has('mcp_oauth') || params.get('tab') === 'mcp' ? 'mcp' : 'catalogue';
@@ -129,6 +131,9 @@ const Tools: React.FC = () => {
             : item,
         ),
       );
+      if (userSettings?.refetch) {
+        void userSettings.refetch();
+      }
     } catch (toggleError) {
       setError(
         toggleError instanceof Error
