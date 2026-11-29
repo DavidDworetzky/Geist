@@ -142,6 +142,21 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note="Use non-thinking mode for lower latency when reasoning is unnecessary.",
     ),
     ModelSpec(
+        "mlabonne/Qwen3-4B-abliterated",
+        "Qwen 3 4B Abliterated (Local)",
+        "qwen",
+        context_window=40960,
+        max_output_tokens=8192,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="4.51.0",
+        parameter_count="4B",
+        performance_note=(
+            "Abliterated Qwen 3 4B with refusal directions removed (Apache-2.0). "
+            "Use non-thinking mode for lower latency when reasoning is unnecessary."
+        ),
+    ),
+    ModelSpec(
         "Qwen/Qwen3-8B",
         "Qwen 3 8B (Local)",
         "qwen",
@@ -152,6 +167,21 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         min_transformers_version="4.51.0",
         parameter_count="8B",
         performance_note="Use 4-bit weights and non-thinking mode for lower local latency.",
+    ),
+    ModelSpec(
+        "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        "Qwen 3 8B Abliterated v2 (Local)",
+        "qwen",
+        context_window=40960,
+        max_output_tokens=8192,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="4.51.0",
+        parameter_count="8B",
+        performance_note=(
+            "Abliterated Qwen 3 8B with refusal directions removed (Apache-2.0). "
+            "Use 4-bit MLX MXFP4 or Q4_K_M GGUF weights and non-thinking mode for lower local latency."
+        ),
     ),
     ModelSpec(
         "Qwen/Qwen3.8-27B",
@@ -171,6 +201,23 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+        "Qwen 3.8 27B Abliterated (Local, MLX 4-bit)",
+        "qwen",
+        backend="mlx_llama",
+        context_window=262144,
+        max_output_tokens=131072,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="5.8.0",
+        parameter_count="27B",
+        performance_note=(
+            "Abliterated Qwen 3.8 27B with refusal directions removed (Apache-2.0). "
+            "Text-only local inference on Apple Silicon using the curated 4-bit MLX "
+            "snapshot, or Q4_K_M GGUF via llama.cpp."
+        ),
+    ),
+    ModelSpec(
         "thinkingmachines/Inkling-2-Mini",
         "Inkling 2 Mini (Local, MLX)",
         "inkling",
@@ -186,6 +233,23 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "Looped 24-layer (48-visit) MoE for Apple Silicon (32 GB+ unified memory). "
             "Runs the official NVFP4/MXFP8 checkpoint or mlx-community/Inkling-2-Mini-4bit "
             "through Geist's in-repo MLX implementation."
+        ),
+    ),
+    ModelSpec(
+        "OpenUncensored/Inkling-2-Mini-Uncensored",
+        "Inkling 2 Mini Uncensored (Local)",
+        "inkling",
+        backend="mlx_llama",
+        context_window=1048576,
+        max_output_tokens=16384,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        parameter_count="26.4B",
+        activated_parameters="3.4B",
+        performance_note=(
+            "Abliterated Inkling 2 Mini with refusal directions removed (Apache-2.0). "
+            "Looped 24-layer (48-visit) MoE for Apple Silicon (32 GB+ unified memory) "
+            "through Geist's in-repo MLX implementation, or Q4_K_M GGUF via llama.cpp."
         ),
     ),
     ModelSpec(
@@ -1017,6 +1081,16 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
                 "at least 32B total parameters."
             ),
         )
+    if ("inkling-2" in value or "inkling2" in value) and (
+        "abliterated" in value or "uncensored" in value
+    ):
+        return get_model_spec("OpenUncensored/Inkling-2-Mini-Uncensored")
+    if "qwen3.8-27b" in value and ("abliterated" in value or "uncensored" in value):
+        return get_model_spec("huihui-ai/Huihui-Qwen3.8-27B-abliterated")
+    if "qwen3-8b" in value and ("abliterated" in value or "uncensored" in value):
+        return get_model_spec("huihui-ai/Huihui-Qwen3-8B-abliterated-v2")
+    if "qwen3-4b" in value and ("abliterated" in value or "uncensored" in value):
+        return get_model_spec("mlabonne/Qwen3-4B-abliterated")
     prefix_map = (
         (("qwen/", "qwen", "deepseek-r1-distill-qwen"), "Qwen/Qwen3-4B"),
         (("thinkingmachines/inkling", "inkling-2", "inkling2"), "thinkingmachines/Inkling-2-Mini"),
