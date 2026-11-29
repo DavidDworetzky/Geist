@@ -509,6 +509,7 @@ class ChatOrchestrator:
         requires_approval: bool = False,
         requires_per_call_approval: bool = False,
         can_grant: bool = False,
+        preview: dict[str, Any] | None = None,
     ) -> ToolCallResult:
         return ToolCallResult.create(
             id=call.id,
@@ -521,7 +522,23 @@ class ChatOrchestrator:
             requires_approval=requires_approval,
             requires_per_call_approval=requires_per_call_approval,
             can_grant=can_grant,
+            preview=preview,
         )
+
+    def _build_tool_preview(self, call: ToolCall, context: ToolContext) -> dict[str, Any] | None:
+        if call.name not in {"workspace.write_file", "workspace.edit_file"}:
+            return None
+        coding_workspace = getattr(self.registry, "coding_workspace", None)
+        if coding_workspace is None or not coding_workspace.is_available_for(context):
+            return None
+        operation = "preview_write" if call.name == "workspace.write_file" else "preview_edit"
+        try:
+            preview = coding_workspace.file_operation(context, operation, dict(call.arguments))
+            if isinstance(preview, dict):
+                return preview
+        except Exception as error:
+            return {"error": str(error), "path": call.arguments.get("path")}
+        return None
 
     @staticmethod
     def _artifact_for_history(artifact: WorkArtifact) -> dict[str, Any]:
@@ -1031,11 +1048,13 @@ class ChatOrchestrator:
                         and tool_requires_approval(definition, context)
                         and not session_approved
                     )
+                    tool_preview = self._build_tool_preview(call, context)
                     proposed = self._tool_state(
                         call,
                         "proposed",
                         requires_approval=requires_approval,
                         requires_per_call_approval=requires_per_call_approval,
+                        preview=tool_preview,
                     )
                     yield ChatStreamEvent("tool_call", proposed)
 
@@ -1082,6 +1101,7 @@ class ChatOrchestrator:
                                 requires_approval=True,
                                 can_grant=can_grant,
                                 requires_per_call_approval=requires_per_call_approval,
+                                preview=tool_preview,
                             )
                             run.record_tool_call(awaiting)
                             yield ChatStreamEvent("tool_call", awaiting)
@@ -1203,6 +1223,7 @@ class ChatOrchestrator:
                         error=result.error,
                         requires_approval=requires_approval,
                         requires_per_call_approval=requires_per_call_approval,
+                        preview=result.preview or tool_preview,
                     )
                     run.record_tool_call(state)
                     run.record_artifacts(result.artifacts)
