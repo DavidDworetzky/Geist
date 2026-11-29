@@ -269,6 +269,38 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
         ),
     ),
     LocalModelArtifact(
+        id="whisper-large-v3-turbo-transformers",
+        model_id="openai/whisper-large-v3-turbo",
+        display_name="Whisper Large v3 Turbo (Local STT)",
+        format="snapshot",
+        backend="transformers_whisper",
+        runtime="transformers_whisper",
+        modality="stt",
+        repo_id="openai/whisper-large-v3-turbo",
+        revision="41f01f3fe87f28c78e2fbf8b568835947dd65ed9",
+        filename="snapshot",
+        size_bytes=1_620_000_000,
+        quantization="BF16/FP16",
+        license="MIT",
+        license_url="https://huggingface.co/openai/whisper-large-v3-turbo",
+        validation_profile="whisper_stt_transformers",
+        sample_rate=16_000,
+        primary_weight="model.safetensors",
+        allow_patterns=(
+            "config.json",
+            "generation_config.json",
+            "preprocessor_config.json",
+            "tokenizer_config.json",
+            "tokenizer.json",
+            "vocab.json",
+            "merges.txt",
+            "normalizer.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "model.safetensors",
+        ),
+    ),
+    LocalModelArtifact(
         id="inkling-2-mini-mlx",
         model_id="thinkingmachines/Inkling-2-Mini",
         display_name="Inkling 2 Mini NVFP4/MXFP8 (MLX)",
@@ -513,6 +545,21 @@ def local_artifact_runtime_status(artifact: LocalModelArtifact) -> tuple[bool, s
             else (
                 "NeMo-Speech.cpp's TTS shared library was not found. Set "
                 "GEIST_NEMO_SPEECH_HOME or GEIST_NEMO_SPEECH_LIBRARY."
+            ),
+        )
+    if artifact.runtime == "transformers_whisper":
+        required_modules = ["transformers", "torch"]
+        missing_modules = [
+            module for module in required_modules if importlib.util.find_spec(module) is None
+        ]
+        ready = not missing_modules
+        return (
+            ready,
+            None
+            if ready
+            else (
+                "Local Whisper STT requires transformers and torch; missing: "
+                + ", ".join(missing_modules)
             ),
         )
     return True, None
@@ -830,6 +877,40 @@ class LocalModelManager:
                     )
                 ):
                     raise ValueError("Managed Qwen TTS primary weight failed SHA-256 verification")
+        elif artifact.validation_profile == "whisper_stt_transformers":
+            whisper_required = (
+                "config.json",
+                "preprocessor_config.json",
+                "model.safetensors",
+            )
+            missing = [relative for relative in whisper_required if not (path / relative).is_file()]
+            if missing:
+                raise ValueError(
+                    "Managed local Whisper STT snapshot is incomplete: " + ", ".join(missing)
+                )
+            if not ((path / "tokenizer.json").is_file() or (path / "vocab.json").is_file()):
+                raise ValueError("Managed local Whisper STT snapshot is missing tokenizer files")
+            if artifact.primary_weight:
+                primary_weight = path / _safe_relative_path(artifact.primary_weight)
+                primary_size = primary_weight.stat().st_size
+                if (
+                    artifact.primary_weight_size_bytes is not None
+                    and primary_size != artifact.primary_weight_size_bytes
+                ):
+                    raise ValueError(
+                        "Managed local Whisper STT primary weight has an unexpected size"
+                    )
+                if (
+                    verify_weights
+                    and artifact.primary_weight_sha256
+                    and (
+                        _sha256_file(primary_weight).casefold()
+                        != artifact.primary_weight_sha256.casefold()
+                    )
+                ):
+                    raise ValueError(
+                        "Managed local Whisper STT primary weight failed SHA-256 verification"
+                    )
         else:
             if not (path / "config.json").is_file():
                 raise ValueError("Managed MLX snapshot is missing config.json")

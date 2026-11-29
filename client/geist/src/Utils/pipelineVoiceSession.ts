@@ -1,12 +1,28 @@
 import { createVoicePcmEncoder } from '../Hooks/voicePcm';
+import { ToolCallResult } from '../chatTypes';
 
 /** Speech-to-speech providers with their own transport; every other voice uses the pipeline. */
 export const CONVERSATION_PROVIDERS = new Set(['openai_live', 'local_live']);
+
+/** Stricter RMS threshold for sustained barge-in detection during assistant output. */
+export const BARGE_IN_RMS_THRESHOLD = 0.06;
+/** Consecutive 1024-sample (~64ms @ 16kHz) frames required (~256ms) to reject clicks/echo. */
+export const BARGE_IN_CONSECUTIVE_FRAMES = 4;
+
+export interface PipelineToolEvent {
+  type: 'run_started' | 'tool_call' | 'tool_approval_required' | 'tool_result' | 'cancelled';
+  runId?: string | null;
+  toolCall?: ToolCallResult;
+}
 
 export interface PipelineVoiceOptions {
   sessionId: number;
   agentType?: string;
   sttProvider?: string;
+  sttModel?: string;
+  sttLanguage?: string;
+  bargeInEnabled?: boolean;
+  enableTools?: boolean;
   ttsProvider?: string;
   ttsModel?: string;
   ttsVoice?: string;
@@ -15,11 +31,21 @@ export interface PipelineVoiceOptions {
   onUserText: (text: string) => void;
   onAssistantText: (text: string) => void;
   onProcessing: (processing: boolean) => void;
+  onToolEvent?: (event: PipelineToolEvent) => void;
   onError: (message: string) => void;
   onClosed: () => void;
 }
 
-/** Half-duplex speech-to-text, chat agent and text-to-speech over /api/v1/voice/stream. */
+function calculateRms(samples: Float32Array): number {
+  if (!samples.length) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    sum += samples[i] * samples[i];
+  }
+  return Math.sqrt(sum / samples.length);
+}
+
+/** Speech-to-text, tool-orchestrated chat agent, and text-to-speech over /api/v1/voice/stream. */
 export class PipelineVoiceSession {
   private socket: WebSocket | null = null;
   private stream: MediaStream | null = null;
@@ -33,6 +59,8 @@ export class PipelineVoiceSession {
   private processing = false;
   private assistantText = '';
   private disposed = false;
+  private bargeInFrames = 0;
+  private bargeInPreRoll: ArrayBuffer[] = [];
 
   constructor(private options: PipelineVoiceOptions) {}
 
@@ -57,6 +85,49 @@ export class PipelineVoiceSession {
     this.nextPlaybackTime = 0;
   }
 
+  private resetBargeInDetector() {
+    this.bargeInFrames = 0;
+    this.bargeInPreRoll = [];
+  }
+
+  private handleCaptureFrame(samples: Float32Array, encodePcm: (input: Float32Array) => Int16Array) {
+    const socket = this.socket;
+    if (!this.ready || !socket || socket.readyState !== WebSocket.OPEN) return;
+
+    const assistantActive = this.processing || this.sources.size > 0;
+    if (assistantActive) {
+      if (!this.options.bargeInEnabled) {
+        this.resetBargeInDetector();
+        return;
+      }
+
+      const rms = calculateRms(samples);
+      if (rms >= BARGE_IN_RMS_THRESHOLD) {
+        const pcm = encodePcm(samples);
+        if (pcm.length) {
+          this.bargeInPreRoll.push(pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength));
+        }
+        this.bargeInFrames += 1;
+        if (this.bargeInFrames >= BARGE_IN_CONSECUTIVE_FRAMES) {
+          this.clearPlayback();
+          this.setProcessing(false);
+          socket.send(JSON.stringify({ type: 'barge_in' }));
+          for (const frame of this.bargeInPreRoll) {
+            socket.send(frame);
+          }
+          this.resetBargeInDetector();
+        }
+      } else {
+        this.resetBargeInDetector();
+      }
+      return;
+    }
+
+    this.resetBargeInDetector();
+    const pcm = encodePcm(samples);
+    if (pcm.length) socket.send(pcm.buffer);
+  }
+
   async start(): Promise<void> {
     try {
       // Resume playback during the user gesture, not on a network callback.
@@ -66,7 +137,12 @@ export class PipelineVoiceSession {
       await playback.resume();
       if (this.disposed) return;
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
       });
       if (this.disposed) {
         stream.getTracks().forEach(track => track.stop());
@@ -80,11 +156,7 @@ export class PipelineVoiceSession {
       const processor = capture.createScriptProcessor(1024, 1, 1);
       this.processor = processor;
       processor.onaudioprocess = (event: AudioProcessingEvent) => {
-        const socket = this.socket;
-        if (!this.ready || this.processing || this.sources.size
-          || !socket || socket.readyState !== WebSocket.OPEN) return;
-        const pcm = encodePcm(event.inputBuffer.getChannelData(0));
-        if (pcm.length) socket.send(pcm.buffer);
+        this.handleCaptureFrame(event.inputBuffer.getChannelData(0), encodePcm);
       };
       source.connect(processor);
       processor.connect(capture.destination);
@@ -94,9 +166,12 @@ export class PipelineVoiceSession {
         session_id: String(options.sessionId),
         agent_type: options.agentType || 'online',
         stt_provider: options.sttProvider || 'mms',
+        stt_language: options.sttLanguage || 'auto',
+        enable_tools: String(options.enableTools !== false),
         tts_provider: options.ttsProvider || 'sesame',
       });
       for (const [key, value] of Object.entries({
+        stt_model: options.sttModel,
         tts_model: options.ttsModel,
         tts_voice: options.ttsVoice,
         tts_language: options.ttsLanguage,
@@ -157,12 +232,32 @@ export class PipelineVoiceSession {
         this.assistantText = message.text || '';
         this.options.onAssistantText(this.assistantText);
         break;
+      case 'run_started':
+        this.options.onToolEvent?.({ type: 'run_started', runId: message.run_id });
+        break;
+      case 'tool_call':
+      case 'tool_approval_required':
+      case 'tool_result':
+        this.options.onToolEvent?.({
+          type: message.type,
+          runId: message.run_id,
+          toolCall: message.tool_call,
+        });
+        break;
+      case 'cancelled':
+        this.clearPlayback();
+        this.setProcessing(false);
+        this.options.onToolEvent?.({ type: 'cancelled', runId: message.run_id });
+        break;
+      case 'barge_in_ack':
+        this.clearPlayback();
+        this.setProcessing(false);
+        break;
       case 'audio_start':
         if (message.encoding !== 'pcm_s16le' || message.channels !== 1
           || !Number.isInteger(message.sample_rate) || message.sample_rate < 8000
           || message.sample_rate > 96000) throw new Error('Unsupported voice audio format');
         this.sampleRate = message.sample_rate;
-        // Do not rewind: audio from the preceding turn may still be audible.
         break;
       case 'reset_complete':
         this.clearPlayback();
@@ -211,6 +306,7 @@ export class PipelineVoiceSession {
     if (this.disposed) return;
     this.disposed = true;
     this.ready = false;
+    this.resetBargeInDetector();
     const socket = this.socket;
     this.socket = null;
     if (socket) {

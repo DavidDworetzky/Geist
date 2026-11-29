@@ -1,13 +1,22 @@
 import { useCallback, useState } from 'react';
-import { DEFAULT_VOICE_SELECTION, isLiveProvider, modelIsReady, VoiceSelection } from '../Components/VoiceSettings';
+import {
+  DEFAULT_VOICE_SELECTION,
+  isLiveProvider,
+  modelIsReady,
+  sttModelIsReady,
+  VoiceSelection,
+} from '../Components/VoiceSettings';
 import { CONVERSATION_PROVIDERS } from '../Utils/pipelineVoiceSession';
 import useVoiceModels, { VoiceModelsResponse } from './useVoiceModels';
 
 export const VOICE_SELECTION_KEY = 'geist.voice-selection.v1';
 
-/** Keep a saved live voice when it is still installed and runnable; otherwise pick the best ready one. */
+const VALID_STT_PROVIDERS = new Set(['local_whisper', 'mms', 'whisper', 'faster_whisper', 'parakeet']);
+
+/** Keep a saved live voice and STT choice when still installed and runnable; otherwise pick the best ready one. */
 export function resolveVoiceSelection(
-  catalog: VoiceModelsResponse, saved: VoiceSelection,
+  catalog: VoiceModelsResponse,
+  saved: VoiceSelection,
 ): VoiceSelection | null {
   const providers = catalog.providers.filter(isLiveProvider);
   const savedProvider = providers.find(p => p.provider === saved.ttsProvider);
@@ -21,9 +30,34 @@ export function resolveVoiceSelection(
   const model = savedModel || provider?.models.find(m => m.id === provider.default_model && modelIsReady(m))
     || provider?.models.find(modelIsReady);
   if (!provider || !model) return null;
+
+  let sttProvider = saved.sttProvider;
+  let sttModel = saved.sttModel;
+  const sttProviders = catalog.stt_providers || [];
+  if (sttProviders.length > 0) {
+    const savedSttProvider = sttProviders.find(p => p.provider === saved.sttProvider);
+    const savedSttModel = savedSttProvider?.models.find(m => (
+      m.id === (saved.sttModel || savedSttProvider.default_model) && sttModelIsReady(m)
+    ));
+    const resolvedSttProvider = savedSttModel ? savedSttProvider : (
+      sttProviders.find(p => p.provider === catalog.default_stt_provider && p.models.some(sttModelIsReady))
+      || sttProviders.find(p => p.models.some(sttModelIsReady))
+    );
+    const resolvedSttModel = savedSttModel
+      || resolvedSttProvider?.models.find(m => m.id === resolvedSttProvider.default_model && sttModelIsReady(m))
+      || resolvedSttProvider?.models.find(sttModelIsReady);
+    if (resolvedSttProvider && resolvedSttModel) {
+      sttProvider = resolvedSttProvider.provider;
+      sttModel = resolvedSttModel.id;
+    }
+  }
+
   return {
     mode: saved.mode,
-    sttProvider: saved.sttProvider,
+    sttProvider,
+    sttModel,
+    sttLanguage: saved.sttLanguage || 'auto',
+    bargeInEnabled: Boolean(saved.bargeInEnabled),
     ttsProvider: provider.provider,
     ttsModel: model.id,
     ttsVoice: savedModel && model.voices.some(v => v.id === saved.ttsVoice)
@@ -40,11 +74,16 @@ function loadSelection(): VoiceSelection {
   } catch {
     saved = null;
   }
+  const sttProvider = saved?.sttProvider && VALID_STT_PROVIDERS.has(saved.sttProvider)
+    ? saved.sttProvider
+    : 'mms';
   return {
     ...DEFAULT_VOICE_SELECTION,
     ...saved,
     mode: saved?.mode === 'live' ? 'live' : 'dictation',
-    sttProvider: saved?.sttProvider === 'whisper' ? 'whisper' : 'mms',
+    sttProvider,
+    sttLanguage: typeof saved?.sttLanguage === 'string' && saved.sttLanguage ? saved.sttLanguage : 'auto',
+    bargeInEnabled: Boolean(saved?.bargeInEnabled),
   };
 }
 
