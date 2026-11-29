@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom';
 import './Settings.css';
 import { useUserSettings, UserSettingsUpdate } from './Hooks/useUserSettings';
 import AgentConfigSection from './Components/AgentConfigSection';
+import ProviderCredentialsSection from './Components/ProviderCredentialsSection';
 import { LLAMA_COMPUTE_VALIDATION_MESSAGE_ID } from './Components/LlamaComputeSection';
 import GenerationParamsSection from './Components/GenerationParamsSection';
 import RAGSettingsSection from './Components/RAGSettingsSection';
@@ -405,31 +406,34 @@ const Settings: React.FC = () => {
           )}
 
           {activeTab === 'models' && (
-            <AgentConfigSection
-              agentType={localSettings.default_agent_type}
-              localModel={localSettings.default_local_model}
-              onlineProvider={localSettings.default_online_provider}
-              onlineModel={localSettings.default_online_model}
-              llamaBackend={localSettings.llama_backend}
-              llamaGpuDeviceIds={localSettings.llama_gpu_device_ids}
-              llamaAllowSystemRam={Boolean(localSettings.llama_allow_system_ram)}
-              onOnlineProviderChange={(value) => {
-                updateLocalSetting('default_online_provider', value);
-                if (localSettings.default_agent_type !== 'online') {
-                  updateLocalSetting('default_agent_type', 'online');
-                }
-              }}
-              onOnlineModelChange={(value) => {
-                updateLocalSetting('default_online_model', value);
-                if (localSettings.default_agent_type !== 'online') {
-                  updateLocalSetting('default_agent_type', 'online');
-                }
-              }}
-              onLlamaBackendChange={(value) => updateLocalSetting('llama_backend', value)}
-              onLlamaGpuDeviceIdsChange={(value) => updateLocalSetting('llama_gpu_device_ids', value)}
-              onLlamaAllowSystemRamChange={(value) => updateLocalSetting('llama_allow_system_ram', value)}
-              onLlamaComputeValidityChange={handleLlamaComputeValidityChange}
-            />
+            <>
+              <AgentConfigSection
+                agentType={localSettings.default_agent_type}
+                localModel={localSettings.default_local_model}
+                onlineProvider={localSettings.default_online_provider}
+                onlineModel={localSettings.default_online_model}
+                llamaBackend={localSettings.llama_backend}
+                llamaGpuDeviceIds={localSettings.llama_gpu_device_ids}
+                llamaAllowSystemRam={Boolean(localSettings.llama_allow_system_ram)}
+                onOnlineProviderChange={(value) => {
+                  updateLocalSetting('default_online_provider', value);
+                  if (localSettings.default_agent_type !== 'online') {
+                    updateLocalSetting('default_agent_type', 'online');
+                  }
+                }}
+                onOnlineModelChange={(value) => {
+                  updateLocalSetting('default_online_model', value);
+                  if (localSettings.default_agent_type !== 'online') {
+                    updateLocalSetting('default_agent_type', 'online');
+                  }
+                }}
+                onLlamaBackendChange={(value) => updateLocalSetting('llama_backend', value)}
+                onLlamaGpuDeviceIdsChange={(value) => updateLocalSetting('llama_gpu_device_ids', value)}
+                onLlamaAllowSystemRamChange={(value) => updateLocalSetting('llama_allow_system_ram', value)}
+                onLlamaComputeValidityChange={handleLlamaComputeValidityChange}
+              />
+              <ProviderCredentialsSection />
+            </>
           )}
 
           {activeTab === 'generation' && (

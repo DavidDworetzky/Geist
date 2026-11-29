@@ -38,6 +38,7 @@ from app.api.v1.endpoints.mcp import router as mcp_router
 from app.api.v1.endpoints.memory import router as memory_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
+from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
 from app.api.v1.endpoints.routines import router as routines_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
 from app.api.v1.endpoints.voice import router as voice_router
@@ -948,6 +949,11 @@ def create_app(
 
     app.include_router(mcp_oauth_router, prefix="/api/v1/mcp", tags=["mcp"])
     app.include_router(plugins_router, prefix="/api/v1/plugins", tags=["plugins"])
+    app.include_router(
+        provider_credentials_router,
+        prefix="/api/v1/credentials",
+        tags=["credentials"],
+    )
 
     @app.get("/health", include_in_schema=False)
     def health():

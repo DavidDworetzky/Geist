@@ -166,7 +166,19 @@ class BackupProviderConfig(BaseModel):
     name: str = Field(description="Provider name")
     base_url: str = Field(description="Provider base URL")
     model: str = Field(description="Model to use with this provider")
-    api_key: str | None = Field(default=None, description="API key for this provider")
+    api_key: str | None = Field(default=None, description="Transient API key (scrubbed into vault)")
+    credential_ref: str | None = Field(
+        default=None,
+        description="Opaque credential reference in OS Keychain / vault",
+    )
+    has_api_key: bool = Field(
+        default=False,
+        description="Whether a credential is stored for this backup provider",
+    )
+    key_hint: str | None = Field(
+        default=None,
+        description="Masked non-secret hint for the stored backup credential",
+    )
     priority: int = Field(default=1, description="Priority (1 = highest)")
     supports_native_tool_calling: bool | None = Field(
         default=None,

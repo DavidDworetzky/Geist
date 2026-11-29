@@ -40,8 +40,13 @@ def _permissions_from_stored(raw: object) -> AgentPermissionsSettings:
 
 
 def _to_user_settings_response(settings_model: UserSettingsModel) -> UserSettingsResponse:
+    from app.services.provider_credentials import ProviderCredentialService
+
     payload = vars(settings_model).copy()
     payload["agent_permissions"] = _permissions_from_stored(settings_model.agent_permissions)
+    payload["backup_providers"] = ProviderCredentialService.sanitize_backup_providers_for_response(
+        settings_model.backup_providers or []
+    )
     response = UserSettingsResponse.model_validate(payload)
     return response.model_copy(
         update={"default_local_model": canonicalize_local_model_id(response.default_local_model)}
@@ -172,6 +177,15 @@ class UserSettingsService:
             # JSON column; raises ValueError -> 422 on malformed payloads.
             update_dict["agent_permissions"] = normalize_agent_permissions(
                 update_dict["agent_permissions"]
+            )
+        if "backup_providers" in update_dict and isinstance(update_dict["backup_providers"], list):
+            from app.services.provider_credentials import ProviderCredentialService
+
+            update_dict["backup_providers"] = (
+                ProviderCredentialService.scrub_backup_provider_secrets(
+                    workspace_id,
+                    update_dict["backup_providers"],
+                )
             )
         if (
             "default_local_model" in update_dict

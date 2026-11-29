@@ -131,7 +131,12 @@ class OnlineAgent(BaseAgent):
         )
 
     def _get_api_key_from_env(self) -> str | None:
-        """Get provider-specific API key from environment variables based on the endpoint."""
+        """Resolve provider API key from OS Keychain / vault first, then environment variables."""
+        from app.services.provider_credentials import ProviderCredentialService
+
+        resolved = ProviderCredentialService.resolve_provider_api_key(base_url=self.base_url)
+        if resolved:
+            return resolved
         for provider in PROVIDERS.values():
             if provider.base_url and provider.base_url.rstrip("/") in self.base_url:
                 return os.getenv(provider.api_key_env)
@@ -189,11 +194,14 @@ class OnlineAgent(BaseAgent):
 
         # Use backup provider if specified
         if use_backup and backup_index < len(self.backup_providers):
+            from app.services.provider_credentials import ProviderCredentialService
+
             backup = self.backup_providers[backup_index]
             current_url = backup.get("base_url", self.base_url)
             current_model = backup.get("model", self.model)
-            if "api_key" in backup:
-                current_headers["Authorization"] = f"Bearer {backup['api_key']}"
+            backup_api_key = ProviderCredentialService.resolve_backup_provider_api_key(backup)
+            if backup_api_key:
+                current_headers["Authorization"] = f"Bearer {backup_api_key}"
 
             # Update payload with backup model
             payload = payload.copy()
@@ -897,11 +905,13 @@ class OnlineAgent(BaseAgent):
             if not backup_url:
                 continue
             self.logger.warning("Trying native tool turn backup provider at %s", backup_url)
+            from app.services.provider_credentials import ProviderCredentialService
+
             backup_agent = OnlineAgent(
                 agent_context=self._agent_context,
                 base_url=backup_url,
                 model=backup_model,
-                api_key=backup.get("api_key"),
+                api_key=ProviderCredentialService.resolve_backup_provider_api_key(backup),
                 timeout=self.timeout,
                 max_retries=self.max_retries,
                 supports_native_tool_calling=backup.get("supports_native_tool_calling"),
