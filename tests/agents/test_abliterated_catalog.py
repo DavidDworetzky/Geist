@@ -39,14 +39,19 @@ ABLITERATED_MODEL_IDS = (
 
 ABLITERATED_ARTIFACT_IDS = (
     "inkling-2-mini-uncensored-mlx",
-    "inkling-2-mini-uncensored-q4-k-m-gguf",
-    "qwen3-4b-abliterated-4bit-mlx",
     "qwen3-4b-abliterated-q4-k-m-gguf",
     "qwen3-8b-abliterated-mxfp4-mlx",
     "qwen3-8b-abliterated-q4-k-m-gguf",
     "qwen3.8-27b-abliterated-4bit-mlx",
     "qwen3.8-27b-abliterated-q4-k-m-gguf",
 )
+
+EXPECTED_BACKENDS_BY_MODEL = {
+    "OpenUncensored/Inkling-2-Mini-Uncensored": {"mlx_llama"},
+    "mlabonne/Qwen3-4B-abliterated": {"llama_server"},
+    "huihui-ai/Huihui-Qwen3-8B-abliterated-v2": {"mlx_llama", "llama_server"},
+    "huihui-ai/Huihui-Qwen3.8-27B-abliterated": {"mlx_llama", "llama_server"},
+}
 
 
 def test_abliterated_model_specs_metadata() -> None:
@@ -114,15 +119,7 @@ def test_abliterated_model_specs_metadata() -> None:
             "OpenUncensored/Inkling-2-Mini-Uncensored",
         ),
         (
-            "notfakerv/Inkling-2-Mini-Abliterated-WSP-GGUF",
-            "OpenUncensored/Inkling-2-Mini-Uncensored",
-        ),
-        (
             "bartowski/mlabonne_Qwen3-4B-abliterated-GGUF",
-            "mlabonne/Qwen3-4B-abliterated",
-        ),
-        (
-            "mlx-community/Josiefied-Qwen3-4B-abliterated-v1-4bit",
             "mlabonne/Qwen3-4B-abliterated",
         ),
         (
@@ -134,16 +131,26 @@ def test_abliterated_model_specs_metadata() -> None:
             "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
         ),
         (
-            "mlabonne/Qwen3-8B-abliterated",
-            "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
-        ),
-        (
             "daguoagi/Huihui-Qwen3.8-27B-abliterated-MLX-4bit",
             "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
         ),
         (
             "mradermacher/Huihui-Qwen3.8-27B-abliterated-GGUF",
             "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+        ),
+        # Third-party abliterated checkpoints fall back to family specs rather
+        # than being misattributed to an unrelated curated publisher.
+        (
+            "mlabonne/Qwen3-8B-abliterated",
+            "Qwen/Qwen3-4B",
+        ),
+        (
+            "mlx-community/Josiefied-Qwen3-4B-abliterated-v1-4bit",
+            "Qwen/Qwen3-4B",
+        ),
+        (
+            "notfakerv/Inkling-2-Mini-Abliterated-WSP-GGUF",
+            "thinkingmachines/Inkling-2-Mini",
         ),
         # Non-abliterated siblings remain routed to their base specs.
         (
@@ -153,7 +160,7 @@ def test_abliterated_model_specs_metadata() -> None:
     ],
 )
 def test_infer_model_spec_routes_abliterated_variants(query: str, expected_id: str) -> None:
-    """Verify GGUF and MLX abliterated repo IDs resolve to the expected catalog entry."""
+    """Verify curated abliterated repo IDs resolve accurately without relabeling third-party IDs."""
     spec = infer_model_spec(query)
     assert spec is not None
     assert spec.id == expected_id
@@ -175,7 +182,7 @@ def test_offline_provider_and_models_api_expose_abliterated_models() -> None:
         artifact_backends = {
             artifact["backend"] for artifact in api_offline[model_id].local_artifacts
         }
-        assert artifact_backends == {"mlx_llama", "llama_server"}
+        assert artifact_backends == EXPECTED_BACKENDS_BY_MODEL[model_id]
 
 
 def test_curated_local_artifacts_integrity() -> None:
@@ -225,44 +232,43 @@ def test_runner_routing_and_platform_artifact_support(model_id: str, tmp_path: P
         for artifact in CURATED_LOCAL_ARTIFACTS
         if artifact.model_id == model_id
     }
-    assert set(artifacts) == {"mlx_llama", "llama_server"}
+    assert set(artifacts) == EXPECTED_BACKENDS_BY_MODEL[model_id]
 
-    mlx_artifact = artifacts["mlx_llama"]
-    gguf_artifact = artifacts["llama_server"]
+    if "mlx_llama" in artifacts:
+        mlx_artifact = artifacts["mlx_llama"]
+        assert local_artifact_supported(mlx_artifact, system="Darwin", machine="arm64") is True
+        assert local_artifact_supported(mlx_artifact, system="Linux", machine="x86_64") is False
+        assert AgentFactory._resolve_local_runner_type(
+            model_id,
+            None,
+            {"artifact_id": mlx_artifact.id},
+        ) == ("mlx_llama", False)
 
-    assert local_artifact_supported(mlx_artifact, system="Darwin", machine="arm64") is True
-    assert local_artifact_supported(mlx_artifact, system="Linux", machine="x86_64") is False
-
-    runtime_dir = tmp_path / "runtime"
-    server = runtime_dir / "cpu" / "llama-server"
-    server.parent.mkdir(parents=True, exist_ok=True)
-    server.write_bytes(b"binary")
-    server.chmod(0o755)
-    assert (
-        local_artifact_supported(
-            gguf_artifact,
-            system="Linux",
-            machine="x86_64",
-            environment={
-                "GEIST_LLAMA_RUNTIME_ROOT": str(runtime_dir),
-                "GEIST_LLAMA_ACCELERATION": "cpu",
-            },
+    if "llama_server" in artifacts:
+        gguf_artifact = artifacts["llama_server"]
+        runtime_dir = tmp_path / "runtime"
+        server = runtime_dir / "cpu" / "llama-server"
+        server.parent.mkdir(parents=True, exist_ok=True)
+        server.write_bytes(b"binary")
+        server.chmod(0o755)
+        assert (
+            local_artifact_supported(
+                gguf_artifact,
+                system="Linux",
+                machine="x86_64",
+                environment={
+                    "GEIST_LLAMA_RUNTIME_ROOT": str(runtime_dir),
+                    "GEIST_LLAMA_ACCELERATION": "cpu",
+                },
+            )
+            is True
         )
-        is True
-    )
-    assert local_artifact_supported(gguf_artifact, system="Darwin", machine="arm64") is False
-
-    # Artifact-explicit runner resolution follows the selected artifact backend.
-    assert AgentFactory._resolve_local_runner_type(
-        model_id,
-        None,
-        {"artifact_id": mlx_artifact.id},
-    ) == ("mlx_llama", False)
-    assert AgentFactory._resolve_local_runner_type(
-        model_id,
-        None,
-        {"artifact_id": gguf_artifact.id},
-    ) == ("llama_server", False)
+        assert local_artifact_supported(gguf_artifact, system="Darwin", machine="arm64") is False
+        assert AgentFactory._resolve_local_runner_type(
+            model_id,
+            None,
+            {"artifact_id": gguf_artifact.id},
+        ) == ("llama_server", False)
 
 
 def test_settings_config_and_backend_detection(tmp_path: Path) -> None:
@@ -311,9 +317,15 @@ def test_settings_config_and_backend_detection(tmp_path: Path) -> None:
             == "inkling-2-mini-uncensored-mlx"
         )
         assert (
-            gguf_manager.find_artifact("OpenUncensored/Inkling-2-Mini-Uncensored").id
-            == "inkling-2-mini-uncensored-q4-k-m-gguf"
+            gguf_manager.find_artifact("huihui-ai/Huihui-Qwen3-8B-abliterated-v2").id
+            == "qwen3-8b-abliterated-q4-k-m-gguf"
         )
+        mlx_support = {item["id"]: item["supported"] for item in mlx_manager.list_artifacts()}
+        gguf_support = {item["id"]: item["supported"] for item in gguf_manager.list_artifacts()}
+        assert mlx_support["inkling-2-mini-uncensored-mlx"] is True
+        assert gguf_support["inkling-2-mini-uncensored-mlx"] is False
+        assert gguf_support["qwen3-4b-abliterated-q4-k-m-gguf"] is True
+        assert mlx_support["qwen3-4b-abliterated-q4-k-m-gguf"] is False
     finally:
         mlx_manager.shutdown()
         gguf_manager.shutdown()

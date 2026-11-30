@@ -153,7 +153,8 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         parameter_count="4B",
         performance_note=(
             "Abliterated Qwen 3 4B with refusal directions removed (Apache-2.0). "
-            "Use non-thinking mode for lower latency when reasoning is unnecessary."
+            "Curated Q4_K_M GGUF via llama.cpp; use non-thinking mode for lower "
+            "latency when reasoning is unnecessary."
         ),
     ),
     ModelSpec(
@@ -237,7 +238,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
     ),
     ModelSpec(
         "OpenUncensored/Inkling-2-Mini-Uncensored",
-        "Inkling 2 Mini Uncensored (Local)",
+        "Inkling 2 Mini Uncensored (Local, MLX)",
         "inkling",
         backend="mlx_llama",
         context_window=1048576,
@@ -249,7 +250,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note=(
             "Abliterated Inkling 2 Mini with refusal directions removed (Apache-2.0). "
             "Looped 24-layer (48-visit) MoE for Apple Silicon (32 GB+ unified memory) "
-            "through Geist's in-repo MLX implementation, or Q4_K_M GGUF via llama.cpp."
+            "through Geist's in-repo MLX implementation."
         ),
     ),
     ModelSpec(
@@ -1081,16 +1082,21 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
                 "at least 32B total parameters."
             ),
         )
-    if ("inkling-2" in value or "inkling2" in value) and (
-        "abliterated" in value or "uncensored" in value
-    ):
-        return get_model_spec("OpenUncensored/Inkling-2-Mini-Uncensored")
-    if "qwen3.8-27b" in value and ("abliterated" in value or "uncensored" in value):
-        return get_model_spec("huihui-ai/Huihui-Qwen3.8-27B-abliterated")
-    if "qwen3-8b" in value and ("abliterated" in value or "uncensored" in value):
-        return get_model_spec("huihui-ai/Huihui-Qwen3-8B-abliterated-v2")
-    if "qwen3-4b" in value and ("abliterated" in value or "uncensored" in value):
-        return get_model_spec("mlabonne/Qwen3-4B-abliterated")
+    curated_artifact_repos = {
+        "bartowski/mlabonne_qwen3-4b-abliterated-gguf": "mlabonne/Qwen3-4B-abliterated",
+        "mlx-community/qwen3-8b-abliterated-v2-mxfp4": "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        "mradermacher/huihui-qwen3-8b-abliterated-v2-gguf": (
+            "huihui-ai/Huihui-Qwen3-8B-abliterated-v2"
+        ),
+        "daguoagi/huihui-qwen3.8-27b-abliterated-mlx-4bit": (
+            "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+        ),
+        "mradermacher/huihui-qwen3.8-27b-abliterated-gguf": (
+            "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+        ),
+    }
+    if value in curated_artifact_repos:
+        return get_model_spec(curated_artifact_repos[value])
     prefix_map = (
         (("qwen/", "qwen", "deepseek-r1-distill-qwen"), "Qwen/Qwen3-4B"),
         (("thinkingmachines/inkling", "inkling-2", "inkling2"), "thinkingmachines/Inkling-2-Mini"),
