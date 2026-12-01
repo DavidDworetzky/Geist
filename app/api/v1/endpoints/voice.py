@@ -271,7 +271,7 @@ async def voice_stream_websocket(
     enable_tools: bool = Query(True, description="Enable tool orchestration for voice turns"),
     tts_provider: str = Query(
         "sesame",
-        description="TTS provider (sesame, openai, kokoro, qwen3, or magpie)",
+        description="TTS provider (sesame, openai, kokoro, kokoro_pytorch, qwen3, magpie, or cosyvoice2)",
     ),
     tts_model: str | None = Query(None, description="TTS model ID override"),
     tts_voice: str | None = Query(None, description="TTS voice override"),

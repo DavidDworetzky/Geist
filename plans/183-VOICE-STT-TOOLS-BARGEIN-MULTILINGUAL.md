@@ -40,6 +40,25 @@ Stacked on `codex/local-voice-models` (PR #355). Consolidates local STT/VAD impr
 - Pass `None` (automatic language detection) to Whisper adapters (`WhisperAdapter`, `TransformersWhisperAdapter`, `FasterWhisperAdapter`) when `stt_language == "auto"`, and normalized ISO-639-1 otherwise.
 - Expose `sttLanguage` selector in `VoiceSettings.tsx` / `useVoiceSelection.ts` and forward `stt_language` to `/api/v1/voice/stream`.
 
+### Consolidated TTS Providers & Optional Dependencies (from PR #298 / Plan 155)
+- `app/services/voice_catalog.py` & `app/services/tts.py`:
+  - Added cross-platform `KokoroPyTorchTTSProvider` under provider id `kokoro_pytorch` (`hexgrad/Kokoro-82M` via the optional `kokoro` pip package), backed by `adapters/shared_model_cache.py` with per-segment locking and strict allowlist validation on `voice`, `language`, and `speed` (rejecting `.pt` filesystem paths and comma-blended voices). The bare `kokoro` provider id remains reserved for #355's managed MLX artifact (`KokoroMLXTTSProvider`).
+  - Added experimental `CosyVoice2TTSProvider` (`cosyvoice2`, `FunAudioLLM/CosyVoice2-0.5B`) with native `stream=True` incremental synthesis, backed by `adapters/shared_model_cache.py`. Its zero-shot reference voice is read exclusively from server environment variables (`COSYVOICE2_PROMPT_AUDIO` / `COSYVOICE2_PROMPT_TEXT`), never client input.
+- `scripts/download_models.py`: Added `kokoro-82m` and `cosyvoice2-0.5b` entries to `VOICE_MODELS`.
+- Prepared `voice-sota` optional dependency block (not yet declared in `pyproject.toml`/`uv.lock` to preserve this PR's zero-lockfile-change contract and because regenerating `uv.lock` requires a Python 3.11 + `uv` toolchain):
+
+```toml
+voice-sota = [
+    "faster-whisper==1.2.1",
+    "silero-vad==6.2.3",
+    "kokoro==0.9.4",
+    # misaki would otherwise pip-install its spaCy model at first use.
+    "en-core-web-sm==3.8.0",
+]
+```
+
+This extra reuses the existing `en-core-web-sm` wheel URL under `[tool.uv.sources]` introduced by PR #355 (`https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl`).
+
 ### Concurrency & Starvation Caps (from PR #419)
 - `app/api/v1/endpoints/voice.py`: `_acquire_voice_stream_slot` / `_release_voice_stream_slot` (`GEIST_MAX_VOICE_STREAM_SESSIONS=2`, close `1013` on `/stream`, `503` on `/upload`).
 - `app/services/local_live_voice.py`: `_acquire_relay_slot` / `_release_relay_slot` (`GEIST_MAX_LOCAL_LIVE_VOICE_SESSIONS=1`, close `1013`).
