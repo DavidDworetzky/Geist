@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useLayoutEffect, useCallback, useMe
 import useCompleteText from './Hooks/useCompleteText';
 import useGetChatSessions from './Hooks/useGetChatSessions';
 import useFileContext from './Hooks/useFileContext';
-import useUserSettings from './Hooks/useUserSettings';
+import useUserSettings, { PrivacyMode } from './Hooks/useUserSettings';
 import useLocalRuntimeReadiness from './Hooks/useLocalRuntimeReadiness';
 import useLocalArtifacts, { isArtifactInstalling } from './Hooks/useLocalArtifacts';
 import useChatMemory, { MemoryScope } from './Hooks/useChatMemory';
@@ -10,6 +10,7 @@ import useOverflowObserver from './Hooks/useOverflowObserver';
 import ChatTextArea from './Components/ChatTextArea';
 import EnhancedChatInput from './Components/EnhancedChatInput';
 import ChatMemoryControls from './Components/ChatMemoryControls';
+import ChatPrivacyControls from './Components/ChatPrivacyControls';
 import MemoryExplorer from './Components/MemoryExplorer';
 import StagePanelIcon from './Components/StagePanelIcon';
 import ModelLoadFailureModal from './Components/ModelLoadFailureModal';
@@ -92,7 +93,39 @@ const Chat = () => {
   const [userInput, setUserInput] = useState('');
   const [fileContextInfo, setFileContextInfo] = useState<string>('');
   const [localInstallRetryError, setLocalInstallRetryError] = useState<string | null>(null);
-  const { settings: userSettings } = useUserSettings();
+  const { settings: userSettings, updateSettings: updateUserSettings } = useUserSettings();
+  const [isPrivacyUpdating, setIsPrivacyUpdating] = useState(false);
+  const [privacyError, setPrivacyError] = useState<string | null>(null);
+  const activePrivacyMode: PrivacyMode = userSettings?.privacy_mode ?? 'standard';
+
+  const handlePrivacyModeChange = async (mode: PrivacyMode) => {
+    setIsPrivacyUpdating(true);
+    setPrivacyError(null);
+    try {
+      await updateUserSettings({ privacy_mode: mode });
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : 'Failed to update privacy mode');
+    } finally {
+      setIsPrivacyUpdating(false);
+    }
+  };
+
+  const handleEnableIncognito = async () => {
+    setIsPrivacyUpdating(true);
+    setPrivacyError(null);
+    try {
+      if (activePrivacyMode !== 'local_only') {
+        await updateUserSettings({ privacy_mode: 'local_only' });
+      }
+      if (memorySettings.memory_enabled) {
+        await changeMemoryScope({ kind: 'disabled' });
+      }
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : 'Failed to enable incognito mode');
+    } finally {
+      setIsPrivacyUpdating(false);
+    }
+  };
   const {
     artifacts: localArtifacts,
     loaded: localArtifactsLoaded,
@@ -805,6 +838,16 @@ const Chat = () => {
                     onScopeChange={scope => void changeMemoryScope(scope)}
                     onManageFolders={manageFolders}
                   />
+                  <ChatPrivacyControls
+                    compact
+                    privacyMode={activePrivacyMode}
+                    memoryEnabled={memorySettings.memory_enabled}
+                    loading={isPrivacyUpdating}
+                    disabled={isLoading}
+                    error={privacyError}
+                    onPrivacyModeChange={mode => void handlePrivacyModeChange(mode)}
+                    onEnableIncognito={() => void handleEnableIncognito()}
+                  />
                   <button
                     className="chat-minimized-open-button stage-panel-open-button"
                     type="button"
@@ -841,6 +884,15 @@ const Chat = () => {
                         disabled={isLoading}
                         error={memoryError}
                         onScopeChange={scope => void changeMemoryScope(scope)}
+                      />
+                      <ChatPrivacyControls
+                        privacyMode={activePrivacyMode}
+                        memoryEnabled={memorySettings.memory_enabled}
+                        loading={isPrivacyUpdating}
+                        disabled={isLoading}
+                        error={privacyError}
+                        onPrivacyModeChange={mode => void handlePrivacyModeChange(mode)}
+                        onEnableIncognito={() => void handleEnableIncognito()}
                       />
                     </div>
 
