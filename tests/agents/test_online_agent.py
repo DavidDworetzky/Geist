@@ -216,7 +216,9 @@ class TestOnlineAgentInitialization:
             "anthropic/claude-haiku-5.5",
             "openai/gpt-6.1-terra",
             "openai/gpt-6.1-terra-20261026",
+            "particle-ai/particle-1",
             "fireworks/ember-1",
+            "inclusionai/ling-3.1-flash",
             "qwen/qwen3.8-flash",
             "deepseek/deepseek-v4.1-flash-1017",
             "deepseek/deepseek-v4.1-flash",
@@ -226,6 +228,7 @@ class TestOnlineAgentInitialization:
             "stealth/union-alpha",
             "meta/muse-wonder",
             "meta/muse-spark-open",
+            "meta/muse-spark-1.3-contributor",
         ],
     )
     def test_openrouter_initialization(self, model_id):
@@ -331,6 +334,7 @@ class TestOnlineAgentAPIRequests:
             ("x-ai/grok-4.7", "high"),
             ("meta/muse-spark-1.2-contributor", "medium"),
             ("meta/muse-wonder", "medium"),
+            ("meta/muse-spark-1.3-contributor", "medium"),
         ],
     )
     def test_openrouter_models_apply_request_constraints(self, model_id, reasoning_effort):
@@ -362,7 +366,11 @@ class TestOnlineAgentAPIRequests:
                 )
 
                 payload = mock_post.call_args.kwargs["json"]
-                if model_id in {"x-ai/grok-4.7", "meta/muse-wonder"}:
+                if model_id in {
+                    "x-ai/grok-4.7",
+                    "meta/muse-wonder",
+                    "meta/muse-spark-1.3-contributor",
+                }:
                     assert "n" not in payload
                 else:
                     assert payload["n"] == 2
@@ -371,6 +379,34 @@ class TestOnlineAgentAPIRequests:
                 assert "stop" not in payload
                 assert payload["tools"][0]["function"]["name"] == "lookup"
                 assert payload["reasoning"] == {"effort": reasoning_effort}
+
+    def test_muse_spark_13_contributor_omits_unsupported_n_and_keeps_tools(self):
+        context = create_mock_agent_context()
+        agent = OnlineAgent(
+            agent_context=context,
+            base_url="https://openrouter.ai/api/v1",
+            model="meta/muse-spark-1.3-contributor",
+            api_key="test-openrouter-key",
+        )
+
+        with patch.object(agent.client, "post") as mock_post:
+            mock_response = Mock(status_code=200)
+            mock_response.json.return_value = OPENAI_RESPONSE
+            mock_post.return_value = mock_response
+
+            agent._make_request(
+                {
+                    "model": "meta/muse-spark-1.3-contributor",
+                    "messages": [{"role": "user", "content": "Test prompt"}],
+                    "n": 2,
+                    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                }
+            )
+
+            payload = mock_post.call_args.kwargs["json"]
+            assert "n" not in payload
+            assert payload["tools"][0]["function"]["name"] == "lookup"
+            assert payload["reasoning"] == {"effort": "medium"}
 
     def test_meta_model_api_removes_unsupported_parameters(self, caplog):
         context = create_mock_agent_context()
@@ -663,6 +699,98 @@ class TestOnlineAgentAPIRequests:
                 assert payload["frequency_penalty"] == 0.2
                 assert payload["presence_penalty"] == 0.1
                 assert payload["stop"] == "END"
+                assert payload["tools"][0]["function"]["name"] == "lookup"
+                assert payload["tool_choice"] == "auto"
+                assert payload["response_format"]["type"] == "json_schema"
+
+    def test_ling31_flash_omits_n_and_preserves_tools_and_optional_reasoning(self):
+        context = create_mock_agent_context()
+
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-openrouter-key"}):
+            agent = OnlineAgent(
+                agent_context=context,
+                base_url="https://openrouter.ai/api/v1",
+                model="inclusionai/ling-3.1-flash",
+            )
+
+            with patch.object(agent.client, "post") as mock_post:
+                mock_response = Mock(status_code=200)
+                mock_response.json.return_value = OPENAI_RESPONSE
+                mock_post.return_value = mock_response
+
+                agent._make_request(
+                    {
+                        "model": "inclusionai/ling-3.1-flash",
+                        "messages": [{"role": "user", "content": "Test prompt"}],
+                        "n": 1,
+                        "temperature": 0.7,
+                        "top_p": 0.9,
+                        "frequency_penalty": 0.2,
+                        "presence_penalty": 0.1,
+                        "stop": "END",
+                        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                        "tool_choice": "auto",
+                    }
+                )
+
+                payload = mock_post.call_args.kwargs["json"]
+                assert "n" not in payload
+                assert "reasoning" not in payload
+                assert payload["temperature"] == 0.7
+                assert payload["top_p"] == 0.9
+                assert payload["frequency_penalty"] == 0.2
+                assert payload["presence_penalty"] == 0.1
+                assert payload["stop"] == "END"
+                assert payload["tools"][0]["function"]["name"] == "lookup"
+                assert payload["tool_choice"] == "auto"
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["particle-ai/particle-1", "particle-ai/particle-1-20261027"],
+    )
+    def test_particle1_omits_n_and_preserves_optional_reasoning_and_native_tools(self, model_id):
+        context = create_mock_agent_context()
+
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-openrouter-key"}):
+            agent = OnlineAgent(
+                agent_context=context,
+                base_url="https://openrouter.ai/api/v1",
+                model=model_id,
+            )
+
+            with patch.object(agent.client, "post") as mock_post:
+                mock_response = Mock(status_code=200)
+                mock_response.json.return_value = OPENAI_RESPONSE
+                mock_post.return_value = mock_response
+
+                agent._make_request(
+                    {
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": "Test prompt"}],
+                        "n": 1,
+                        "temperature": 0.7,
+                        "top_p": 0.9,
+                        "frequency_penalty": 0.2,
+                        "presence_penalty": 0.1,
+                        "stop": "END",
+                        "reasoning": {"effort": "low"},
+                        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                        "tool_choice": "auto",
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {"name": "answer", "schema": {"type": "object"}},
+                        },
+                    }
+                )
+
+                payload = mock_post.call_args.kwargs["json"]
+                assert "n" not in payload
+                assert payload["temperature"] == 0.7
+                assert payload["top_p"] == 0.9
+                assert payload["frequency_penalty"] == 0.2
+                assert payload["presence_penalty"] == 0.1
+                assert payload["stop"] == "END"
+                assert payload["reasoning"] == {"effort": "low"}
                 assert payload["tools"][0]["function"]["name"] == "lookup"
                 assert payload["tool_choice"] == "auto"
                 assert payload["response_format"]["type"] == "json_schema"
@@ -1253,6 +1381,7 @@ class TestOnlineAgentRetryLogic:
             ("x-ai/grok-4.7", "high"),
             ("meta/muse-spark-1.2-contributor", "medium"),
             ("meta/muse-wonder", "medium"),
+            ("meta/muse-spark-1.3-contributor", "medium"),
         ],
     )
     def test_openrouter_constraints_do_not_leak_to_backup_provider(
