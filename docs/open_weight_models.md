@@ -11,17 +11,17 @@ Local reference checkpoints cover Llama, Qwen 2.5/3, Mistral, Phi, SmolLM,
 Gemma text, Granite, OLMo, GLM 4 9B Chat HF, gpt-oss, and DeepSeek distillations.
 Gemini 3.8 Flash is available only as a hosted API model. Kimi K2.5, GLM 4.7
 Flash/5.2, full DeepSeek R1, Llama 70B, Qwen 72B, Mixtral 8x7B, gpt-oss 120B,
-and OpenRouter's Gemini 4 Carbon, GPT-6.1 Terra, Fireworks Ember-1, Claude Opus 5.5, Claude
-Sonnet 5.5, Claude Haiku 5.5, GLM 5.3 Flash, Grok 4.6/4.7, Qwen 3.8 Flash,
-and DeepSeek V4.1 Flash routes are also intentionally server-backed. For models
-with published weights, their total resident weights make an in-process laptop
-load impractical even when their mixture-of-experts active-parameter count is
-much smaller.
+and OpenRouter's Gemini 4 Carbon, GPT-6.1 Terra, Ling 3.1 Flash, Fireworks
+Ember-1, Claude Opus 5.5, Claude Sonnet 5.5, Claude Haiku 5.5, GLM 5.3 Flash,
+Grok 4.6/4.7, Qwen 3.8 Flash, and DeepSeek V4.1 Flash routes are also
+intentionally server-backed. For models with published weights, their total
+resident weights make an in-process laptop load impractical even when their
+mixture-of-experts active-parameter count is much smaller.
 The retired anonymous `stealth/ox-alpha` preview has been replaced by its
 stable `z-ai/glm-5.3-flash` release.
-Muse Spark 1.2 Contributor is likewise hosted-only, but Meta does not disclose
-its parameter count or a fixed maximum output limit, so the catalog leaves
-both fields unset.
+Muse Spark Contributor routes are likewise hosted-only. Meta does not disclose
+their parameter counts. OpenRouter does not publish a fixed maximum output for
+1.2, while its 1.3 endpoint currently reports a 943,718-token completion limit.
 
 ## Adding a model or provider
 
@@ -155,6 +155,41 @@ prompt-retaining. The exact Azure Terra endpoint appears in OpenRouter's ZDR
 inventory and Azure is listed as zero retention/no training. Default routing
 can still select a retaining OpenAI endpoint, so confidential or regulated
 workloads must explicitly enforce OpenRouter ZDR and re-check endpoint policy.
+
+## OpenRouter-hosted Particle-1
+
+Set `OPENROUTER_API_KEY` and select `particle-ai/particle-1`. The stable route
+has a 1,048,576-token context window, a 131,072-token output limit, text and
+image input, streaming, optional reasoning, and native tools. Reasoning is high
+by default but may be reduced or disabled. Geist removes only the unsupported
+generic `n` field and preserves sampling controls, tool choice, and
+caller-supplied reasoning.
+
+OpenRouter listed $0.05 per million input tokens, $0.50 per million output
+tokens, and $0.003 per million cached input tokens on November 1, 2026. The
+sole Particle route reported 100% one-day uptime at review time, but it remains
+a young single-provider route without an SLA.
+
+Particle validates JSON-object output. JSON Schema is accepted and guides
+decoding, but Particle explicitly documents schema conformance as best-effort;
+applications must validate the returned object. The exact endpoint appears in
+OpenRouter's ZDR inventory, and Particle documents no persistent prompt/output
+storage or training without affirmative opt-in. Enforce OpenRouter ZDR and
+re-check the endpoint inventory before confidential or regulated use.
+
+Independent evidence is mixed but useful. Plotly's October 31
+DataAnalyticsBench run scored Particle-1 at 40/43, four questions above
+DeepSeek V4.1 Flash and tied with GPT-6.1 Terra, for $0.35. Enclave's October
+29 security-agent run tied DeepSeek at 4/11 verified vulnerable runs but solved
+one fewer task and cost substantially more overall. Particle's claims of
+shorter coding traces remain provider-run evidence.
+
+See the [OpenRouter model page](https://openrouter.ai/particle-ai/particle-1),
+[Particle API documentation](https://docs.particle.ai/),
+[structured-output contract](https://docs.particle.ai/structured-outputs),
+[data-retention policy](https://docs.particle.ai/data-retention),
+[Plotly evaluation](https://plotly.com/blog/particle-1-plotly-data-analytics-bench/),
+and [Enclave evaluation](https://enclave.ai/blog/particle-1-verifies-4-of-11-runs-exploits-cost-1-dollar).
 
 ## OpenRouter-hosted Grok 4.6
 
@@ -313,6 +348,44 @@ fallback diversity. OpenRouter lists Fireworks as zero retention and not using
 prompts for training as of September 24, 2026. Re-check the live endpoint and
 provider policy before sending confidential or regulated workloads.
 
+## OpenRouter-hosted Ling 3.1 Flash
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`inclusionai/ling-3.1-flash`. The
+[OpenRouter model page](https://openrouter.ai/inclusionai/ling-3.1-flash) and
+[live model API](https://openrouter.ai/api/v1/models) show that OpenRouter added
+this stable, named route on October 2, 2026. The currently served Novita
+endpoint accepts text input, has a 262,144-token context window and 32,768-token
+output limit, and supports
+optional hybrid reasoning, streaming, and native tool calling. Its live
+parameter contract does not expose JSON-schema structured outputs. Geist omits
+only the unsupported `n` field and leaves reasoning optional.
+
+OpenRouter currently lists both input and output as free. The route has one
+provider, so it has no fallback diversity and its promotional price can change.
+At review time OpenRouter reported 74 output tokens per second and 1.95-second
+latency at P50. Three-day routed uptime was 99.99%, but successful availability
+was 97.41% over three days and 97.26% over 24 hours.
+
+inclusionAI reports a 560B-parameter mixture-of-experts model with 25B active
+parameters. Its September 30 launch results include 40.4% on Terminal-Bench
+4.0, 55.9% on SWE Atlas Codebase QnA, 52.5% on AutomationBench, 68.7% on
+SkillsBench, 87.9% on CyberGym, 57.9% on Finance Agent v2, and 85.5% on DRACO.
+These are provider-run results without published harness details. As of October
+2, [BenchLM](https://benchlm.ai/models/ling-3-1-flash) had no independent
+exact-model ranking. A
+[MindStudio hands-on review](https://www.mindstudio.ai/blog/ling-3-1-flash-hands-on)
+was mixed: scoped SQL and SVG tasks worked well, while a long-horizon
+Blender-to-Godot agent task produced a broken result. Qualify it on Geist and
+Pitchblend workloads before relying on it.
+
+The exact Novita endpoint appears in OpenRouter's
+[ZDR inventory](https://openrouter.ai/api/v1/endpoints/zdr), and OpenRouter's
+[provider directory](https://openrouter.ai/providers) lists Novita as zero
+retention and not using prompts for training. Re-check the endpoint inventory
+and provider policy before confidential use. OpenRouter does not retain prompt
+or response content unless logging is explicitly enabled.
+
 ## OpenRouter-hosted Qwen3.8 Flash
 
 Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
@@ -424,19 +497,29 @@ currently free, but availability and pricing can change. Prompts and completions
 may be retained by the provider but are not used for training; review
 OpenRouter's linked Stealth Model Terms before use.
 
-## OpenRouter-hosted Muse Spark 1.2 Contributor
+## OpenRouter-hosted Muse Spark Contributor
 
 Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
-`meta/muse-spark-1.2-contributor`. The stable OpenRouter route supports a
-1,048,576-token context, multimodal input, streaming, structured output, and
-native function calling. Muse Spark always reasons; Geist supplies its
-documented default `medium` effort and omits unsupported frequency penalty,
-presence penalty, and stop parameters.
+`meta/muse-spark-1.3-contributor` (or the earlier
+`meta/muse-spark-1.2-contributor`). The stable 1.3 route supports a
+1,048,576-token context and a 943,718-token maximum completion, accepts text,
+image, video, file, and audio input, and supports streaming, structured output,
+and native function calling. OpenRouter warns that audio understanding is not
+yet fully supported. Muse Spark always reasons; Geist supplies its documented
+default `medium` effort and omits unsupported `n`, frequency penalty, presence
+penalty, and stop parameters for 1.3.
+
+OpenRouter listed 1.3 Contributor on September 2, 2026 at $0.10 per million
+input tokens, $0.20 per million output tokens, and $0.002 per million cached
+input tokens. The route currently has one Meta endpoint. OpenRouter reported
+99.32% three-day availability and 99.65% 24-hour availability when checked on
+September 4, 2026.
 
 OpenRouter does not retain prompt or response content unless logging is
 explicitly enabled. The sole upstream Meta endpoint, however, has a documented
-30-day retention policy and is not on OpenRouter's ZDR endpoint list. Do not
-send confidential workloads to this model.
+30-day retention policy and is not on OpenRouter's ZDR endpoint list. The
+Contributor terms also permit prompts and outputs to improve Meta products. Do
+not send confidential workloads to these models.
 
 ## OpenRouter-hosted Muse Wonder
 
