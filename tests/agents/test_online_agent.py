@@ -365,7 +365,11 @@ class TestOnlineAgentAPIRequests:
                 )
 
                 payload = mock_post.call_args.kwargs["json"]
-                if model_id in {"x-ai/grok-4.7", "meta/muse-wonder"}:
+                if model_id in {
+                    "x-ai/grok-4.7",
+                    "meta/muse-wonder",
+                    "meta/muse-spark-1.3-contributor",
+                }:
                     assert "n" not in payload
                 else:
                     assert payload["n"] == 2
