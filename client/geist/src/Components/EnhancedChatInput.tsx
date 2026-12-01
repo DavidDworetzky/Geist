@@ -111,7 +111,9 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
       }));
 
       const loweredPartial = partial.toLowerCase();
+      // @references end at whitespace or another '@', so such paths cannot round-trip.
       const enhancedWorkspace: FileSuggestion[] = workspaceFiles
+        .filter((filePath) => !/[\s@]/.test(filePath))
         .filter((filePath) => !loweredPartial || filePath.toLowerCase().includes(loweredPartial))
         .slice(0, 15)
         .map((filePath) => ({
@@ -157,6 +159,17 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
       setShowWorkspacePathInput(false);
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : 'Invalid workspace directory.');
+    }
+  };
+
+  const handleClearWorkspace = async () => {
+    if (!onWorkspaceRootChange) return;
+    setWorkspaceError('');
+    try {
+      await onWorkspaceRootChange(null);
+      setShowWorkspacePathInput(false);
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Could not clear workspace folder.');
     }
   };
 
@@ -257,7 +270,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
       {onWorkspaceRootChange && (
         <div className="workspace-picker-bar" aria-label="Workspace directory">
           <span className="workspace-picker-label" title={workspaceRoot ?? undefined}>
-            Workspace: {workspaceRoot ? workspaceRoot.split('/').filter(Boolean).slice(-2).join('/') : 'None'}
+            Workspace: {workspaceRoot ? (workspaceRoot.split(/[\\/]+/).filter(Boolean).slice(-2).join('/') || workspaceRoot) : 'None'}
           </span>
           <button
             type="button"
@@ -271,7 +284,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
             <button
               type="button"
               className="button button-small button-secondary"
-              onClick={() => { void onWorkspaceRootChange(null); }}
+              onClick={() => { void handleClearWorkspace(); }}
               disabled={disabled}
             >
               Clear

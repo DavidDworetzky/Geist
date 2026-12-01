@@ -53,7 +53,7 @@ const isFileMutationTool = (name: string): boolean =>
 
 const diffLineClassName = (line: string): string => {
   if (line.startsWith('@@')) return 'tool-diff-line tool-diff-hunk';
-  if (line.startsWith('+++') || line.startsWith('---')) return 'tool-diff-line tool-diff-meta';
+  if (/^(\+\+\+|---) /.test(line)) return 'tool-diff-line tool-diff-meta';
   if (line.startsWith('+')) return 'tool-diff-line tool-diff-add';
   if (line.startsWith('-')) return 'tool-diff-line tool-diff-del';
   return 'tool-diff-line tool-diff-ctx';
@@ -70,6 +70,7 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
   const [revertedCallIds, setRevertedCallIds] = useState<Set<string>>(new Set());
   const [revertingCallIds, setRevertingCallIds] = useState<Set<string>>(new Set());
   const [revertErrors, setRevertErrors] = useState<Record<string, string>>({});
+  const [revertConflicts, setRevertConflicts] = useState<Set<string>>(new Set());
 
   const revertToolCall = async (runId: string, callId: string, force = false) => {
     const key = `${runId}:${callId}`;
@@ -78,9 +79,20 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
     try {
       await onRevertToolCall?.(runId, callId, force);
       setRevertedCallIds((prev) => new Set(prev).add(key));
+      setRevertConflicts((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Revert failed.';
+      const isConflict = error instanceof Error && error.name === 'RevertConflict';
+      const message = error instanceof Error
+        ? error.message.replace(/\s*\(pass force=true to override\)/, '')
+        : 'Revert failed.';
       setRevertErrors((prev) => ({ ...prev, [key]: message }));
+      if (isConflict) {
+        setRevertConflicts((prev) => new Set(prev).add(key));
+      }
     } finally {
       setRevertingCallIds((prev) => {
         const next = new Set(prev);
@@ -212,6 +224,7 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
                 </div>
 
                 {isFileMutationTool(toolCall.name) && toolCall.preview && (toolCall.preview.diff || toolCall.preview.error) ? (
+                  <>
                   <div className="tool-diff-card" data-testid={`tool-diff-${toolCall.id}`}>
                     <div className="tool-diff-header">
                       <span className="tool-diff-path">
@@ -239,7 +252,21 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
                         ))}
                       </pre>
                     )}
+                    {toolCall.preview.diff_truncated && (
+                      <div role="note" className="input-help" style={{ marginTop: 4 }}>
+                        Diff truncated. Review the full arguments below before approving.
+                      </div>
+                    )}
                   </div>
+                  {toolCall.preview.diff_truncated && (
+                    <details aria-label={`${toolCall.name} arguments`} open={needsApproval} style={{ marginTop: 8 }}>
+                      <summary>Arguments</summary>
+                      <pre style={{ marginBottom: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                        {JSON.stringify(toolCall.arguments ?? {}, null, 2)}
+                      </pre>
+                    </details>
+                  )}
+                  </>
                 ) : (
                   Object.keys(toolCall.arguments ?? {}).length > 0 && (
                     <details aria-label={`${toolCall.name} arguments`} open={needsApproval} style={{ marginTop: 8 }}>
@@ -302,6 +329,20 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
                         >
                           {isReverted ? 'Reverted' : isReverting ? 'Reverting…' : 'Revert edit'}
                         </button>
+                        {revertConflicts.has(revertKey) && !isReverted && (
+                          <button
+                            type="button"
+                            className="button button-small button-danger"
+                            disabled={isReverting}
+                            onClick={() => {
+                              if (window.confirm('The file changed after this edit. Overwrite it with the pre-edit contents?')) {
+                                void revertToolCall(element.run_id as string, toolCall.id, true);
+                              }
+                            }}
+                          >
+                            Force revert
+                          </button>
+                        )}
                         {revertError && (
                           <div role="alert" className="ErrorMessage">{revertError}</div>
                         )}

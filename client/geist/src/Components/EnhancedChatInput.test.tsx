@@ -87,3 +87,34 @@ test('supports workspace folder selection fallback and @file workspace autocompl
   fireEvent.click(suggestion);
   expect(onChange).toHaveBeenLastCalledWith('@src/main.py ');
 });
+
+test('shows an error when clearing the workspace fails and hides unreferenceable paths', async () => {
+  const onWorkspaceRootChange = jest.fn().mockRejectedValue(new Error('Operator capability is required'));
+  const onChange = jest.fn();
+  const Wrapper: React.FC = () => {
+    const [draft, setDraft] = React.useState('');
+    return (
+      <EnhancedChatInput
+        value={draft}
+        onChange={(next) => {
+          setDraft(next);
+          onChange(next);
+        }}
+        onSubmit={jest.fn()}
+        enableVoice={false}
+        workspaceRoot="/Users/dev/project"
+        onWorkspaceRootChange={onWorkspaceRootChange}
+        workspaceFiles={['docs/my notes.md', 'docs/guide.md']}
+      />
+    );
+  };
+  render(<Wrapper />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Operator capability is required');
+
+  const textarea = screen.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement;
+  fireEvent.change(textarea, { target: { value: '@docs', selectionStart: 5 } });
+  expect(await screen.findByRole('button', { name: /@docs\/guide\.md/ })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /my notes/ })).not.toBeInTheDocument();
+});

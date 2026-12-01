@@ -7,6 +7,7 @@ import useLocalRuntimeReadiness from './Hooks/useLocalRuntimeReadiness';
 import useLocalArtifacts, { isArtifactInstalling } from './Hooks/useLocalArtifacts';
 import useChatMemory, { MemoryScope } from './Hooks/useChatMemory';
 import useOverflowObserver from './Hooks/useOverflowObserver';
+import useChatWorkspace from './Hooks/useChatWorkspace';
 import ChatTextArea from './Components/ChatTextArea';
 import EnhancedChatInput from './Components/EnhancedChatInput';
 import ChatMemoryControls from './Components/ChatMemoryControls';
@@ -789,87 +790,12 @@ const Chat = () => {
     }
   }, []);
 
-  const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
-  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const activeWorkspaceChatId = routeChatId ?? state_chat_id ?? null;
-
-  const refreshWorkspaceFiles = useCallback(async (chatId: number | null) => {
-    try {
-      const query = chatId ? `?chat_id=${encodeURIComponent(String(chatId))}&limit=300` : '?limit=300';
-      const response = await fetch(`/api/v1/workspace/files${query}`);
-      if (!response || !response.ok) return;
-      const data = await response.json();
-      if (Array.isArray(data?.files)) {
-        setWorkspaceFiles(data.files);
-      }
-    } catch {
-      // Non-fatal: autocomplete degrades gracefully when workspace files are unavailable.
-    }
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    const loadWorkspace = async () => {
-      try {
-        const query = activeWorkspaceChatId
-          ? `?chat_id=${encodeURIComponent(String(activeWorkspaceChatId))}`
-          : '';
-        const response = await fetch(`/api/v1/workspace${query}`);
-        if (!response || !response.ok || cancelled) return;
-        const data = await response.json();
-        if (cancelled) return;
-        const nextRoot = typeof data?.workspace_root === 'string' ? data.workspace_root : null;
-        setWorkspaceRoot(nextRoot);
-        if (nextRoot) {
-          void refreshWorkspaceFiles(activeWorkspaceChatId);
-        } else {
-          setWorkspaceFiles([]);
-        }
-      } catch {
-        // Non-fatal in standalone/mocked environments.
-      }
-    };
-    void loadWorkspace();
-    return () => {
-      cancelled = true;
-    };
-  }, [activeWorkspaceChatId, refreshWorkspaceFiles]);
-
-  const handleWorkspaceRootChange = useCallback(async (nextRoot: string | null) => {
-    const response = nextRoot
-      ? await fetch('/api/v1/workspace', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            workspace_root: nextRoot,
-            ...(activeWorkspaceChatId ? { chat_id: activeWorkspaceChatId } : {}),
-          }),
-        })
-      : await fetch(
-          activeWorkspaceChatId
-            ? `/api/v1/workspace?chat_id=${encodeURIComponent(String(activeWorkspaceChatId))}`
-            : '/api/v1/workspace',
-          { method: 'DELETE' },
-        );
-    if (!response.ok) {
-      let detail = `Workspace update failed (${response.status})`;
-      try {
-        const body = await response.json();
-        if (typeof body?.detail === 'string') detail = body.detail;
-      } catch {
-        // Use fallback status text.
-      }
-      throw new Error(detail);
-    }
-    const data = await response.json();
-    const updatedRoot = typeof data?.workspace_root === 'string' ? data.workspace_root : null;
-    setWorkspaceRoot(updatedRoot);
-    if (updatedRoot) {
-      await refreshWorkspaceFiles(activeWorkspaceChatId);
-    } else {
-      setWorkspaceFiles([]);
-    }
-  }, [activeWorkspaceChatId, refreshWorkspaceFiles]);
+  const {
+    workspaceRoot,
+    workspaceFiles,
+    changeWorkspaceRoot: handleWorkspaceRootChange,
+  } = useChatWorkspace(activeWorkspaceChatId);
 
   const handleRevertToolCall = useCallback(async (
     runId: string,
@@ -889,7 +815,9 @@ const Chat = () => {
       } catch {
         // Use fallback status text.
       }
-      throw new Error(detail);
+      const error = new Error(detail);
+      if (response.status === 409) error.name = 'RevertConflict';
+      throw error;
     }
   }, []);
 

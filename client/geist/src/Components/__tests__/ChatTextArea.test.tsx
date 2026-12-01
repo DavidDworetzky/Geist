@@ -363,4 +363,56 @@ describe('ChatTextArea unified diff cards and revert', () => {
     expect(onRevertToolCall).toHaveBeenCalledWith('run_diff_1', 'call_edit_1', false);
     expect(await screen.findByRole('button', { name: 'Reverted' })).toBeDisabled();
   });
+
+  const editHistory = (preview: Record<string, unknown>) => [
+    {
+      run_id: 'run_diff_2',
+      user: 'Rewrite app.py',
+      ai: 'Done',
+      tool_calls: [
+        {
+          id: 'call_edit_2',
+          name: 'workspace.write_file',
+          arguments: { path: 'src/app.py', content: 'x = 3' },
+          status: 'succeeded' as const,
+          preview: { path: 'src/app.py', diff: '-x = 1\n+x = 3', ...preview },
+        },
+      ],
+    },
+  ];
+
+  it('flags truncated diffs and keeps the full arguments available', () => {
+    render(<ChatTextArea chatHistory={editHistory({ diff_truncated: true })} />);
+
+    expect(screen.getByRole('note')).toHaveTextContent('Diff truncated');
+    expect(screen.getByText('Arguments')).toBeInTheDocument();
+  });
+
+  it('offers a confirmed force revert after a conflict', async () => {
+    const conflict = new Error('Cannot revert src/app.py: file was modified externally (pass force=true to override)');
+    conflict.name = 'RevertConflict';
+    const onRevertToolCall = jest.fn()
+      .mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce(undefined);
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+    try {
+      render(
+        <ChatTextArea
+          chatHistory={editHistory({ revertible: true })}
+          onRevertToolCall={onRevertToolCall}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Revert edit' }));
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('modified externally');
+      expect(alert).not.toHaveTextContent('force=true');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Force revert' }));
+      expect(onRevertToolCall).toHaveBeenLastCalledWith('run_diff_2', 'call_edit_2', true);
+      expect(await screen.findByRole('button', { name: 'Reverted' })).toBeDisabled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
 });
