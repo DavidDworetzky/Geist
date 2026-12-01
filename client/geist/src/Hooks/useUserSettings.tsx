@@ -18,6 +18,8 @@ export interface BackupProvider {
 
 export type AgentPermissionMode = 'default' | 'auto_approve' | 'require_approval';
 
+export type PrivacyMode = 'standard' | 'strict_zdr' | 'local_only';
+
 export interface AgentPermissions {
   mode: AgentPermissionMode;
   always_allow: string[];
@@ -46,6 +48,7 @@ export interface UserSettings {
   backup_providers: BackupProvider[];
   ui_preferences: Record<string, any>;
   agent_permissions: AgentPermissions;
+  privacy_mode?: PrivacyMode;
   create_date: string;
   update_date: string;
 }
@@ -70,6 +73,7 @@ export interface UserSettingsUpdate {
   backup_providers?: BackupProvider[];
   ui_preferences?: Record<string, any>;
   agent_permissions?: AgentPermissions;
+  privacy_mode?: PrivacyMode;
 }
 
 export interface UseUserSettingsReturn {

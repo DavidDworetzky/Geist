@@ -409,6 +409,17 @@ class ToolRegistry:
                 content=f"Tool is not enabled: {call.name}",
                 error="tool_disabled",
             )
+        from app.services.privacy_policy import PrivacyPolicyError, enforce_tool_privacy_policy
+
+        try:
+            enforce_tool_privacy_policy(call.name, arguments=call.arguments)
+        except PrivacyPolicyError as error:
+            return ToolResult(
+                call=call,
+                status="failed",
+                content=str(error),
+                error=error.code,
+            )
         if definition.availability is not None and not definition.availability(context):
             return ToolResult(
                 call=call,
