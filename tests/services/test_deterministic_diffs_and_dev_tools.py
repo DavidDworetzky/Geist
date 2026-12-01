@@ -320,3 +320,75 @@ def test_git_status_and_git_diff_redact_sensitive_files(monkeypatch, tmp_path: P
     # Explicit request for .env fails closed
     bad_diff = registry.execute(ToolCall.create("workspace.git_diff", {"path": ".env"}), ctx)
     assert not bad_diff.succeeded
+
+
+def _write_with_approval(registry, tmp_path: Path, run_id: str, path: str, content: str):
+    call = ToolCall.create("workspace.write_file", {"path": path, "content": content})
+    context = ToolContext(
+        workspace_id=1,
+        chat_id=9,
+        run_id=run_id,
+        workspace_root=str(tmp_path),
+        invocation_approval=InvocationApproval(call),
+    )
+    result = registry.execute(call, context)
+    assert result.succeeded, result.content
+    return result
+
+
+def test_whole_run_revert_handles_repeated_edits_and_preserves_mode(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    file_revert_registry.clear()
+
+    script = tmp_path / "run.sh"
+    script.write_text("echo v1\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    registry = build_default_tool_registry()
+    _write_with_approval(registry, tmp_path, "run-multi", "run.sh", "echo v2\n")
+    _write_with_approval(registry, tmp_path, "run-multi", "run.sh", "echo v3\n")
+
+    reverted = file_revert_registry.revert(1, "run-multi")
+
+    assert len(reverted["reverted"]) == 2
+    assert script.read_text(encoding="utf-8") == "echo v1\n"
+    assert script.stat().st_mode & 0o777 == 0o755
+
+
+def test_write_file_overwrites_non_utf8_file(tmp_path: Path):
+    legacy = tmp_path / "legacy.txt"
+    legacy.write_bytes("caf\xe9\n".encode("latin-1"))
+    adapter = WorkspaceFileAdapter(str(tmp_path))
+
+    result = adapter.write_file("legacy.txt", "cafe\n")
+
+    assert legacy.read_text(encoding="utf-8") == "cafe\n"
+    assert result["existed_before"] is True
+
+
+def test_git_tools_only_report_paths_inside_workspace_subdirectory(tmp_path: Path):
+    _init_git_repo(tmp_path)
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (tmp_path / "outside.txt").write_text("outside\n", encoding="utf-8")
+    (sub / "inside.txt").write_text("inside\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "commit", "-m", "initial"],
+        check=True,
+        capture_output=True,
+    )
+    (tmp_path / "outside.txt").write_text("outside changed\n", encoding="utf-8")
+    (sub / "inside.txt").write_text("inside changed\n", encoding="utf-8")
+    (sub / "new file.txt").write_text("spaced\n", encoding="utf-8")
+
+    adapter = WorkspaceFileAdapter(str(sub))
+    status = adapter.git_status()
+    diff = adapter.git_diff()
+
+    paths = sorted(entry["path"] for entry in status["entries"])
+    assert paths == ["inside.txt", "new file.txt"]
+    assert "inside changed" in diff["diff"]
+    assert "outside" not in diff["diff"]

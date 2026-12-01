@@ -56,9 +56,10 @@ class FileRevertRegistry:
         before_bytes: bytes | None,
         before_sha256: str | None,
         after_sha256: str,
-    ) -> None:
+    ) -> bool:
+        """Store a pre-edit snapshot; return False when the file is too large to track."""
         if before_bytes is not None and len(before_bytes) > MAX_SNAPSHOT_BYTES:
-            return
+            return False
         snapshot = FileEditSnapshot(
             workspace_id=workspace_id,
             run_id=run_id,
@@ -77,6 +78,7 @@ class FileRevertRegistry:
             self._runs.move_to_end(key)
             while len(self._runs) > self._max_runs:
                 self._runs.popitem(last=False)
+        return True
 
     def has_snapshot(self, workspace_id: int, run_id: str, call_id: str | None = None) -> bool:
         with self._lock:
@@ -113,6 +115,7 @@ class FileRevertRegistry:
 
             # Verify all post-edit hashes before mutating any file (all-or-nothing)
             resolved_targets: list[tuple[FileEditSnapshot, Path]] = []
+            expected_states: dict[Path, str | None] = {}
             for snapshot in pending:
                 adapter = WorkspaceFileAdapter(snapshot.workspace_root)
                 target = adapter._resolve(snapshot.relative_path, allow_missing=True)
@@ -121,16 +124,26 @@ class FileRevertRegistry:
                         f"Refusing to revert symlinked path: {snapshot.relative_path}"
                     )
                 if not force:
-                    if not target.exists():
+                    # Later edits to the same file in this revert are undone first, so
+                    # compare against the state those earlier restores will leave behind.
+                    if target in expected_states:
+                        current_sha = expected_states[target]
+                    elif target.exists():
+                        current_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+                    else:
+                        current_sha = None
+                    if current_sha is None:
                         raise FileRevertConflictError(
                             f"Cannot revert {snapshot.relative_path}: file was deleted externally"
                         )
-                    current_sha = hashlib.sha256(target.read_bytes()).hexdigest()
                     if current_sha != snapshot.after_sha256:
                         raise FileRevertConflictError(
                             f"Cannot revert {snapshot.relative_path}: file was modified externally "
                             "(pass force=true to override)"
                         )
+                    expected_states[target] = (
+                        snapshot.before_sha256 if snapshot.existed_before else None
+                    )
                 resolved_targets.append((snapshot, target))
 
             reverted: list[dict[str, Any]] = []
@@ -138,6 +151,7 @@ class FileRevertRegistry:
                 if snapshot.existed_before:
                     assert snapshot.before_bytes is not None
                     target.parent.mkdir(parents=True, exist_ok=True)
+                    previous_mode = target.stat().st_mode & 0o7777 if target.exists() else None
                     with tempfile.NamedTemporaryFile(
                         mode="wb",
                         dir=target.parent,
@@ -146,6 +160,8 @@ class FileRevertRegistry:
                         temporary.write(snapshot.before_bytes)
                         temp_path = Path(temporary.name)
                     try:
+                        if previous_mode is not None:
+                            os.chmod(temp_path, previous_mode)
                         os.replace(temp_path, target)
                     finally:
                         if temp_path.exists():

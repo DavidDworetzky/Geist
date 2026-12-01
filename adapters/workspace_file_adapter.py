@@ -439,7 +439,12 @@ class WorkspaceFileAdapter:
         if existed_before:
             before_bytes = target.read_bytes()
             before_sha256: str | None = _sha256_bytes(before_bytes)
-            before_text = before_bytes.decode("utf-8")
+            # The preimage is only used for the diff, so undecodable or oversized
+            # files must not block an overwrite.
+            if len(before_bytes) > MAX_EDIT_FILE_BYTES:
+                before_text = "[previous content too large to diff]\n"
+            else:
+                before_text = before_bytes.decode("utf-8", errors="replace")
             previous_mode: int | None = stat.S_IMODE(target.stat().st_mode)
         else:
             before_sha256 = None
@@ -530,8 +535,14 @@ class WorkspaceFileAdapter:
             raise RuntimeError("git executable was not found on PATH")
         env = dict(os.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
+        hardening = [
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
+        ]
         return subprocess.run(  # nosec B603 - argv-only read-only git invocation
-            [git_binary, "-C", str(self.file_root), *args],
+            [git_binary, "-C", str(self.file_root), *hardening, *args],
             capture_output=True,
             text=True,
             timeout=GIT_COMMAND_TIMEOUT_SECONDS,
@@ -539,26 +550,52 @@ class WorkspaceFileAdapter:
             check=False,
         )
 
+    def _git_prefix(self) -> str:
+        """Return the workspace root's path inside its repository (e.g. ``sub/``)."""
+        proc = self._run_git(["rev-parse", "--show-prefix"])
+        if proc.returncode != 0:
+            raise ValueError(proc.stderr.strip() or "Not a git repository")
+        return proc.stdout.strip()
+
     def git_status(self) -> dict[str, Any]:
-        """Return read-only git branch and porcelain status with sensitive paths filtered out."""
-        proc = self._run_git(["status", "--porcelain=v1", "-b"])
+        """Return read-only git branch and porcelain status with sensitive paths filtered out.
+
+        Only paths under the workspace root are reported, relative to that root.
+        """
+        prefix = self._git_prefix()
+        proc = self._run_git(["status", "--porcelain=v1", "-b", "-z", "--", "."])
         if proc.returncode != 0:
             raise ValueError(proc.stderr.strip() or "Not a git repository")
         branch = ""
         entries: list[dict[str, str]] = []
-        for raw_line in proc.stdout.splitlines():
-            if raw_line.startswith("## "):
-                branch = raw_line[3:].strip()
+        records = proc.stdout.split("\0")
+        index = 0
+        while index < len(records):
+            record = records[index]
+            index += 1
+            if record.startswith("## "):
+                branch = record[3:].strip()
                 continue
-            if len(raw_line) < 4:
+            if len(record) < 4:
                 continue
-            status_code = raw_line[:2]
-            raw_path = raw_line[3:].strip()
-            # Handle rename format "old -> new"
-            candidate_paths = [part.strip().strip('"') for part in raw_path.split(" -> ")]
-            if any(self._is_sensitive(part) for part in candidate_paths):
+            status_code = record[:2]
+            paths = [record[3:]]
+            if "R" in status_code or "C" in status_code:
+                if index < len(records):
+                    paths.append(records[index])
+                index += 1
+            relative_paths = [
+                path[len(prefix) :] if prefix and path.startswith(prefix) else path
+                for path in paths
+            ]
+            if any(self._is_sensitive(path) for path in relative_paths):
                 continue
-            entries.append({"status": status_code, "path": raw_path})
+            display = (
+                f"{relative_paths[1]} -> {relative_paths[0]}"
+                if len(relative_paths) == 2
+                else relative_paths[0]
+            )
+            entries.append({"status": status_code, "path": display})
         return {
             "branch": branch,
             "clean": len(entries) == 0,
@@ -572,15 +609,26 @@ class WorkspaceFileAdapter:
         max_chars: int = MAX_DIFF_CHARS,
     ) -> dict[str, Any]:
         """Return a bounded read-only git diff with sensitive file sections redacted."""
-        argv = ["diff", "--no-ext-diff", "--no-textconv"]
+        argv = ["diff", "--no-ext-diff", "--no-textconv", "--relative"]
         if staged:
             argv.append("--staged")
         resolved_relative = ""
+        pathspec = ["."]
         if path:
             target = self._resolve(path, allow_missing=True)
             resolved_relative = self._relative(target)
-            argv.extend(["--", resolved_relative])
-        proc = self._run_git(argv)
+            pathspec = [resolved_relative]
+        names = self._run_git([*argv, "--name-only", "-z", "--", *pathspec])
+        if names.returncode != 0:
+            raise ValueError(names.stderr.strip() or "Could not compute git diff")
+        # Exclude sensitive files by pathspec so quoted or unusual names cannot slip
+        # past the header-based redaction below.
+        excluded = [
+            f":(exclude,literal){name}"
+            for name in names.stdout.split("\0")
+            if name and self._is_sensitive(name)
+        ]
+        proc = self._run_git([*argv, "--", *pathspec, *excluded])
         if proc.returncode != 0:
             raise ValueError(proc.stderr.strip() or "Could not compute git diff")
 
