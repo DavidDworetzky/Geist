@@ -738,7 +738,7 @@ textarea:focus-visible {
 }
 
 .ChatSidebar.stage-panel {
-  --stage-panel-compact-width: 266px;
+  --stage-panel-compact-width: 396px;
 }
 
 .stage-panel-surface {
@@ -963,7 +963,7 @@ textarea:focus-visible {
   position: relative;
   z-index: 4;
   display: grid;
-  grid-template-columns: minmax(140px, 1fr) minmax(220px, 0.85fr);
+  grid-template-columns: minmax(120px, 1fr) auto auto;
   gap: 8px;
   align-items: stretch;
 }
@@ -1439,6 +1439,14 @@ textarea:focus-visible {
 .ChatContainer.chat-scrollbar-visible .ChatContent {
   --chat-scrollbar-lane: 16px;
   --chat-scrollbar-gap: 6px;
+}
+
+.chat-jump-latest {
+  position: absolute;
+  bottom: calc(var(--chat-composer-clearance) + 0.5rem);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
 }
 
 .chat-stage,

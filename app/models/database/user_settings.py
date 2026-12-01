@@ -59,6 +59,9 @@ class UserSettings(Base):
     # "always_allow": [tool names]}
     agent_permissions = Column(JSON, default=dict)
 
+    # Workspace privacy posture: 'standard' | 'strict_zdr' | 'local_only'
+    privacy_mode = Column(String(20), nullable=False, default="standard", server_default="standard")
+
     # Timestamps
     create_date = Column(DateTime, default=datetime.datetime.utcnow)
     update_date = Column(
@@ -98,6 +101,7 @@ class UserSettingsModel:
     create_date: datetime.datetime
     update_date: datetime.datetime
     llama_allow_system_ram: bool = False
+    privacy_mode: Literal["standard", "strict_zdr", "local_only"] = "standard"
 
 
 def get_user_settings(user_id: int) -> UserSettingsModel | None:
@@ -135,6 +139,7 @@ def get_user_settings(user_id: int) -> UserSettingsModel | None:
                 backup_providers=settings.backup_providers or [],
                 ui_preferences=settings.ui_preferences or {},
                 agent_permissions=settings.agent_permissions or {},
+                privacy_mode=settings.privacy_mode or "standard",
                 create_date=settings.create_date,
                 update_date=settings.update_date,
             )
@@ -173,6 +178,7 @@ def create_default_user_settings(user_id: int) -> UserSettingsModel:
             backup_providers=[],
             ui_preferences={},
             agent_permissions={},
+            privacy_mode="standard",
         )
         session.add(settings)
         session.commit()
@@ -200,6 +206,7 @@ def create_default_user_settings(user_id: int) -> UserSettingsModel:
             backup_providers=settings.backup_providers or [],
             ui_preferences=settings.ui_preferences or {},
             agent_permissions=settings.agent_permissions or {},
+            privacy_mode=settings.privacy_mode or "standard",
             create_date=settings.create_date,
             update_date=settings.update_date,
         )
@@ -252,6 +259,7 @@ def update_user_settings(user_id: int, updates: dict[str, Any]) -> UserSettingsM
             backup_providers=settings.backup_providers or [],
             ui_preferences=settings.ui_preferences or {},
             agent_permissions=settings.agent_permissions or {},
+            privacy_mode=settings.privacy_mode or "standard",
             create_date=settings.create_date,
             update_date=settings.update_date,
         )
