@@ -1,10 +1,11 @@
 import datetime
 from dataclasses import dataclass
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, LargeBinary, String, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import relationship
 
 from app.models.database.database import Base, SessionLocal
+from app.models.database.encrypted_types import EncryptedLargeBinary, EncryptedText
 
 
 class FileUpload(Base):
@@ -13,15 +14,19 @@ class FileUpload(Base):
     file_id = Column(Integer, primary_key=True, autoincrement=True)
     filename = Column(String, nullable=False)
     original_filename = Column(String, nullable=False)
-    file_data = Column(LargeBinary, nullable=False)  # Store file as BLOB
+    file_data = Column(
+        EncryptedLargeBinary(aad="file_uploads.file_data"), nullable=False
+    )  # Store file as encrypted BLOB when storage key is active
     file_size = Column(Integer, nullable=False)  # Size in bytes
     mime_type = Column(String, nullable=False)
     file_hash = Column(String, nullable=False)  # SHA-256 hash for deduplication
     upload_date = Column(DateTime, default=datetime.datetime.utcnow)
     user_id = Column(Integer, ForeignKey("geist_user.user_id"), nullable=False)
 
-    # Extracted content for searchability
-    extracted_text = Column(Text)  # For PDFs and text files
+    # Extracted content for searchability (encrypted at rest when storage key is active)
+    extracted_text = Column(
+        EncryptedText(aad="file_uploads.extracted_text")
+    )  # For PDFs and text files
     is_processed = Column(Boolean, default=False)
     processing_error = Column(String)  # Store any processing errors
 
