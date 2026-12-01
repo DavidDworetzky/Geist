@@ -685,7 +685,7 @@ class ChatOrchestrator:
                             workspace_root_registry.set_workspace_root(
                                 workspace_id, workspace_root, chat_id=persisted_chat_id
                             )
-                        except ValueError:
+                        except (ValueError, OSError):
                             logger.warning(
                                 "Could not bind workspace_root to persisted chat %s",
                                 persisted_chat_id,

@@ -57,7 +57,7 @@ class CodingWorkspace:
     def is_available_for(self, context: ToolContext | None = None) -> bool:
         """Return True when either a static workspace/session or a per-chat host root is active."""
         if context is not None and context.workspace_root:
-            return True
+            return Path(context.workspace_root).is_dir()
         return self.available
 
     @property
@@ -186,11 +186,6 @@ class CodingWorkspace:
             ):
                 return self.environment
             if (
-                isinstance(self.environment, LocalExecutionEnvironment)
-                and self.environment.workdir == resolved_root
-            ):
-                return self.environment
-            if (
                 isinstance(self.environment, NativeSandboxExecutionEnvironment)
                 and self.environment.workdir == resolved_root
             ):
@@ -199,7 +194,17 @@ class CodingWorkspace:
         return self.environment
 
     def run(self, context: ToolContext, command: str, timeout_seconds: int) -> ExecutionResult:
-        environment = self._execution_environment_for_context(context)
+        try:
+            environment = self._execution_environment_for_context(context)
+        except ValueError:
+            # The bound workspace root was moved or deleted after it was selected.
+            return ExecutionResult(
+                exit_code=126,
+                stdout="",
+                stderr="BLOCKED: The selected workspace folder is no longer available.",
+                duration_seconds=0.0,
+                blocked=True,
+            )
         if environment is None:
             raise RuntimeError("Terminal execution is not configured")
         if environment is self.environment and self.sessions:

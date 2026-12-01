@@ -228,6 +228,8 @@ def build_linux_bwrap_args(
     args: list[str] = [
         "--die-with-parent",
         "--new-session",
+        "--unshare-pid",
+        "--unshare-ipc",
         "--ro-bind",
         "/",
         "/",
@@ -384,6 +386,14 @@ class NativeSandboxExecutionEnvironment(ExecutionEnvironment):
                     blocked=True,
                 )
 
+            if sys.platform == "win32":
+                return ExecutionResult(
+                    exit_code=126,
+                    stdout="",
+                    stderr="BLOCKED: Native sandbox requires POSIX process groups",
+                    duration_seconds=0.0,
+                    blocked=True,
+                )
             try:
                 process = subprocess.Popen(  # nosec B603 - argv-only native OS sandbox
                     argv,

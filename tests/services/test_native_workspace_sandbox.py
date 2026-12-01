@@ -55,6 +55,62 @@ def test_validate_workspace_root_rejects_home_root():
         validate_workspace_root(str(Path.home()))
 
 
+def test_validate_workspace_root_rejects_directories_containing_home(monkeypatch, tmp_path: Path):
+    homes = tmp_path / "home"
+    user_home = homes / "user"
+    user_home.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
+    with pytest.raises(ValueError, match="containing the home directory"):
+        validate_workspace_root(str(homes))
+    project = user_home / "project"
+    project.mkdir()
+    assert validate_workspace_root(str(project)) == str(project.resolve())
+
+
+def test_terminal_run_blocks_when_bound_workspace_vanishes(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    project = tmp_path / "gone"
+    project.mkdir()
+    ctx = ToolContext(workspace_id=1, chat_id=5, run_id="r", workspace_root=str(project))
+    workspace = CodingWorkspace(None)
+    project.rmdir()
+
+    assert workspace.is_available_for(ctx) is False
+    result = workspace.run(ctx, "ls", 5)
+    assert result.blocked is True
+    assert result.exit_code == 126
+
+
+def test_completion_workspace_root_requires_tools_manage(tmp_path: Path):
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from app.main import authorize_requested_workspace_root
+    from app.models.completion import CompleteTextParams
+    from app.security.operator import OperatorCapability, OperatorPrincipal
+
+    principal = OperatorPrincipal(
+        subject="scoped",
+        authentication_method="test",
+        workspace_id=1,
+        is_loopback=False,
+        capabilities=frozenset({OperatorCapability.TOOLS_EXECUTE}),
+    )
+    request = Request(
+        {"type": "http", "headers": [], "state": {"operator_principal": principal}}
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+
+    authorize_requested_workspace_root(CompleteTextParams(prompt="hi"), request)
+    with pytest.raises(HTTPException) as error:
+        authorize_requested_workspace_root(
+            CompleteTextParams(prompt="hi", workspace_root=str(project)), request
+        )
+    assert error.value.status_code == 403
+
+
 def test_validate_workspace_root_rejects_sensitive_subdirs(tmp_path: Path):
     for name in (".ssh", ".aws", ".gnupg", ".config", ".git"):
         target = tmp_path / name
