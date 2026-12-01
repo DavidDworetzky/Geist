@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
 
 from app.models.database.database import Base, SessionLocal
+from app.models.database.encrypted_types import EncryptedString
 
 
 # Create logger for this module
@@ -17,8 +18,8 @@ class ChatSession(Base):
     __tablename__ = "chat_session"
     chat_session_id = Column(Integer, primary_key=True, autoincrement=True)
 
-    # chat history stored as JSON string of message arrays
-    chat_history = Column(String)
+    # chat history stored as JSON string of message arrays (encrypted at rest when key is active)
+    chat_history = Column(EncryptedString(aad="chat_session.chat_history"))
     create_date = Column(DateTime)
     update_date = Column(DateTime)
     user_id = Column(Integer, ForeignKey("geist_user.user_id"))
@@ -28,6 +29,7 @@ class ChatSession(Base):
     memory_revision = Column(Integer, nullable=False, default=0)
     memory_processed_revision = Column(Integer, nullable=False, default=0)
     memory_last_activity_at = Column(DateTime, nullable=True)
+    local_only_taint = Column(Boolean, nullable=False, default=False, server_default="0")
 
 
 @dataclass
@@ -49,6 +51,7 @@ class ChatHistory(list):
     folder_id: int | None = None
     memory_revision: int = 0
     memory_processed_revision: int = 0
+    local_only_taint: bool = False
 
     def __post_init__(self) -> None:
         """Initialize the list with chat_history contents"""
@@ -113,6 +116,7 @@ def update_chat_history(
     memory_enabled: bool | None = None,
     memory_mode: str | None = None,
     folder_id: int | None = None,
+    local_only_taint: bool | None = None,
 ) -> ChatSession:
     """
     Method to update chat history by ID
@@ -124,6 +128,13 @@ def update_chat_history(
             chat_session = session.query(ChatSession).filter_by(chat_session_id=session_id).first()
 
         if not session_id or not chat_session:
+            from app.services.privacy_policy import get_workspace_privacy_mode
+
+            effective_taint = (
+                bool(local_only_taint)
+                if local_only_taint is not None
+                else get_workspace_privacy_mode(workspace_id=user_id) == "local_only"
+            )
             chat_session = ChatSession(
                 chat_session_id=session_id,  # Use the provided session_id
                 chat_history="[]",
@@ -133,10 +144,13 @@ def update_chat_history(
                 memory_enabled=True if memory_enabled is None else memory_enabled,
                 memory_mode=memory_mode or ("private" if folder_id is not None else "public"),
                 folder_id=folder_id,
+                local_only_taint=effective_taint,
             )
             session.add(chat_session)
         elif user_id is not None and chat_session.user_id is None:
             chat_session.user_id = user_id
+        if local_only_taint:
+            chat_session.local_only_taint = True
 
         # Load existing history or create new
         current_history = json.loads(chat_session.chat_history) if chat_session.chat_history else []
@@ -208,6 +222,7 @@ def get_chat_history(chat_session_id: int) -> ChatHistory:
                 folder_id=chat_session.folder_id,
                 memory_revision=int(chat_session.memory_revision or 0),
                 memory_processed_revision=int(chat_session.memory_processed_revision or 0),
+                local_only_taint=bool(chat_session.local_only_taint),
             )
         # When no chat session exists, create with current timestamp
         return ChatHistory(
@@ -259,6 +274,7 @@ def get_paginated_chat_history(
                 folder_id=chat_session.folder_id,
                 memory_revision=int(chat_session.memory_revision or 0),
                 memory_processed_revision=int(chat_session.memory_processed_revision or 0),
+                local_only_taint=bool(chat_session.local_only_taint),
             )
 
         # When no chat session exists
@@ -286,6 +302,7 @@ def get_all_chat_history() -> list[ChatHistory]:
                 folder_id=chat_session.folder_id,
                 memory_revision=int(chat_session.memory_revision or 0),
                 memory_processed_revision=int(chat_session.memory_processed_revision or 0),
+                local_only_taint=bool(chat_session.local_only_taint),
             )
             for chat_session in chat_sessions
         ]
@@ -323,6 +340,7 @@ def get_paginated_chat_sessions(page: int = 1, page_size: int = 20) -> list[Chat
                 folder_id=chat_session.folder_id,
                 memory_revision=int(chat_session.memory_revision or 0),
                 memory_processed_revision=int(chat_session.memory_processed_revision or 0),
+                local_only_taint=bool(chat_session.local_only_taint),
             )
             for chat_session in chat_sessions
         ]
