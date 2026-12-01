@@ -23,14 +23,11 @@ class DatabaseProvider(Protocol):
     name: str
     aliases: Sequence[str]
 
-    def build_database_url(self, environ: Mapping[str, str]) -> str:
-        ...
+    def build_database_url(self, environ: Mapping[str, str]) -> str: ...
 
-    def create_engine(self, config: DatabaseConfig) -> SqlAlchemyEngine:
-        ...
+    def create_engine(self, config: DatabaseConfig) -> SqlAlchemyEngine: ...
 
-    def initialize_database(self, config: DatabaseConfig) -> None:
-        ...
+    def initialize_database(self, config: DatabaseConfig) -> None: ...
 
 
 class PostgreSQLProvider:
@@ -97,6 +94,17 @@ class SQLiteProvider:
         @event.listens_for(engine, "connect")
         def set_sqlite_pragma(dbapi_connection, _connection_record):
             cursor = dbapi_connection.cursor()
+            if (os.getenv("GEIST_SQLCIPHER_ENABLED") or "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }:
+                from app.security.storage_key import get_storage_master_key
+
+                storage_key = get_storage_master_key()
+                if storage_key is not None:
+                    cursor.execute(f"PRAGMA key = \"x'{storage_key.hex()}'\"")
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
 

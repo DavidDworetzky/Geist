@@ -15,6 +15,7 @@ from app.models.user_settings import (
     UserSettingsResponse,
     UserSettingsUpdate,
 )
+from app.services.privacy_policy import PrivacyPolicyError, get_privacy_status
 from app.services.user_settings_service import UserSettingsService
 
 
@@ -73,6 +74,8 @@ def update_workspace_settings(
         return settings
     except HTTPException:
         raise
+    except PrivacyPolicyError as e:
+        raise HTTPException(status_code=403, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     except Exception as e:
@@ -111,6 +114,7 @@ async def reset_workspace_settings(
             backup_providers=[],
             ui_preferences={},
             agent_permissions=AgentPermissionsSettings(),
+            privacy_mode="standard",
         )
 
         settings = UserSettingsService.update_workspace_settings_by_id(
@@ -127,6 +131,14 @@ async def reset_workspace_settings(
     except Exception as e:
         logger.error(f"Error resetting user settings: {e}")
         raise HTTPException(status_code=500, detail="Internal server error") from e
+
+
+@router.get("/privacy-status")
+def get_workspace_privacy_status(
+    current_workspace: WorkspaceModel = Depends(get_current_workspace),
+):
+    """Return workspace privacy posture, at-rest encryption, and credential store status."""
+    return get_privacy_status(workspace_id=current_workspace.workspace_id)
 
 
 @router.get("/agent-config/preview")
