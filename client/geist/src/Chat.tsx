@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useLayoutEffect, useCallback, useMe
 import useCompleteText from './Hooks/useCompleteText';
 import useGetChatSessions from './Hooks/useGetChatSessions';
 import useFileContext from './Hooks/useFileContext';
-import useUserSettings from './Hooks/useUserSettings';
+import useUserSettings, { PrivacyMode } from './Hooks/useUserSettings';
 import useLocalRuntimeReadiness from './Hooks/useLocalRuntimeReadiness';
 import useLocalArtifacts, { isArtifactInstalling } from './Hooks/useLocalArtifacts';
 import useChatMemory, { MemoryScope } from './Hooks/useChatMemory';
@@ -10,8 +10,10 @@ import useOverflowObserver from './Hooks/useOverflowObserver';
 import ChatTextArea from './Components/ChatTextArea';
 import EnhancedChatInput from './Components/EnhancedChatInput';
 import ChatMemoryControls from './Components/ChatMemoryControls';
+import ChatPrivacyControls from './Components/ChatPrivacyControls';
 import MemoryExplorer from './Components/MemoryExplorer';
 import StagePanelIcon from './Components/StagePanelIcon';
+import ModelLoadFailureModal from './Components/ModelLoadFailureModal';
 import { ChatPair, ChatHistory, ChatTurnResult, ToolApprovalDecision } from './chatTypes';
 import { NavLink, useNavigate, useParams } from 'react-router-dom';
 
@@ -91,7 +93,39 @@ const Chat = () => {
   const [userInput, setUserInput] = useState('');
   const [fileContextInfo, setFileContextInfo] = useState<string>('');
   const [localInstallRetryError, setLocalInstallRetryError] = useState<string | null>(null);
-  const { settings: userSettings } = useUserSettings();
+  const { settings: userSettings, updateSettings: updateUserSettings } = useUserSettings();
+  const [isPrivacyUpdating, setIsPrivacyUpdating] = useState(false);
+  const [privacyError, setPrivacyError] = useState<string | null>(null);
+  const activePrivacyMode: PrivacyMode = userSettings?.privacy_mode ?? 'standard';
+
+  const handlePrivacyModeChange = async (mode: PrivacyMode) => {
+    setIsPrivacyUpdating(true);
+    setPrivacyError(null);
+    try {
+      await updateUserSettings({ privacy_mode: mode });
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : 'Failed to update privacy mode');
+    } finally {
+      setIsPrivacyUpdating(false);
+    }
+  };
+
+  const handleEnableIncognito = async () => {
+    setIsPrivacyUpdating(true);
+    setPrivacyError(null);
+    try {
+      if (activePrivacyMode !== 'local_only') {
+        await updateUserSettings({ privacy_mode: 'local_only' });
+      }
+      if (memorySettings.memory_enabled) {
+        await changeMemoryScope({ kind: 'disabled' });
+      }
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : 'Failed to enable incognito mode');
+    } finally {
+      setIsPrivacyUpdating(false);
+    }
+  };
   const {
     artifacts: localArtifacts,
     loaded: localArtifactsLoaded,
@@ -119,6 +153,10 @@ const Chat = () => {
   } = useLocalRuntimeReadiness(userSettings, localArtifactInstalled);
   const {
     completeText,
+    steerRun,
+    steeringError,
+    steeringStatus,
+    isSteering,
     cancelGeneration,
     resetChatSession,
     loading: isLoading,
@@ -127,8 +165,20 @@ const Chat = () => {
     activeTurn,
     state_chat_id,
   } = useCompleteText(userSettings);
+  const [retriedGenerationFailure, setRetriedGenerationFailure] = useState<string | null>(null);
+  const generationMemoryFailure = activeTurn?.status === 'failed'
+    && activeTurn.model_load?.error_code
+    && activeTurn.model_load.model_id === userSettings?.default_local_model
+    && turnBelongsToChatSelection(activeTurn, chatId ? parseInt(chatId, 10) : null, state_chat_id)
+    ? activeTurn.model_load : null;
+  const generationFailureKey = generationMemoryFailure ? JSON.stringify(generationMemoryFailure) : null;
+  const newerRuntimeAttempt = generationMemoryFailure && localRuntimeStatus?.updated_at
+    && Date.parse(localRuntimeStatus.updated_at) > Date.parse(generationMemoryFailure.updated_at);
+  const modelFailureStatus = generationFailureKey !== retriedGenerationFailure
+    && generationMemoryFailure && !newerRuntimeAttempt
+    ? generationMemoryFailure : localRuntimeStatus;
   const localRuntimeBlocking = userSettings?.default_agent_type === 'local'
-    && (!localArtifactInstalled || localRuntimeStatus?.state !== 'ready');
+    && (!localArtifactInstalled || modelFailureStatus?.state !== 'ready');
   const localRuntimeLoading = localArtifactInstalled
     && localRuntimeStatus?.state !== 'ready'
     && localRuntimeStatus?.state !== 'failed';
@@ -140,13 +190,21 @@ const Chat = () => {
     else if (localArtifactInstalling) localModelPlaceholder = 'Installing model…';
     else if (localArtifactFailed) localModelPlaceholder = 'Install failed';
     else if (!localArtifactInstalled) localModelPlaceholder = 'Model not installed';
-    else if (localRuntimeStatus?.state === 'failed') localModelPlaceholder = 'Model unavailable';
+    else if (modelFailureStatus?.state === 'failed') localModelPlaceholder = 'Model unavailable';
     else if (localRuntimeLoading) localModelPlaceholder = 'Loading model…';
   }
-  const localRuntimeErrorDetail = localRuntimeStatus?.detail.replace(
-    /^Model failed to load:\s*/i,
-    '',
-  );
+  const runtimeFailed = userSettings?.default_agent_type === 'local'
+    && localArtifactInstalled && modelFailureStatus?.state === 'failed';
+  const failureKey = runtimeFailed && modelFailureStatus
+    ? JSON.stringify([modelFailureStatus.model_id, modelFailureStatus.updated_at, modelFailureStatus.detail])
+    : null;
+  const [dismissedFailure, setDismissedFailure] = useState<string | null>(null);
+  const closeModelFailure = () => setDismissedFailure(failureKey);
+  const retryModelFailure = () => {
+    closeModelFailure();
+    setRetriedGenerationFailure(generationFailureKey);
+    retryLocalRuntime();
+  };
   const retryLocalInstall = async () => {
     if (!configuredLocalArtifact) return;
     setLocalInstallRetryError(null);
@@ -220,19 +278,45 @@ const Chat = () => {
     ref: chatDrawerScrollRef,
     hasOverflow: hasChatDrawerScrollbar,
   } = useOverflowObserver<HTMLDivElement>(chatDrawerState === 'expanded');
-  const prevScrollHeightRef = useRef<number>(0);
-  const shouldRestoreScrollRef = useRef(false);
+  const historyScrollSnapshot = useRef<{ index: number; offset: number } | null>(null);
+  const historyGeneration = useRef(0);
+  const historyRequestPending = useRef(false);
+  const [historyLoadFailed, setHistoryLoadFailed] = useState(false);
+  const followLatestRef = useRef(true);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+
+  const jumpToLatest = () => {
+    followLatestRef.current = true;
+    setShowJumpToLatest(false);
+    if (chatContainerRef.current) {
+      chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight;
+    }
+  };
+
+  useLayoutEffect(() => {
+    historyGeneration.current += 1;
+    historyRequestPending.current = false;
+    setIsLoadingHistory(false);
+    setHistoryLoadFailed(false);
+    setChatHistory(undefined);
+    followLatestRef.current = true;
+    historyScrollSnapshot.current = null;
+    setShowJumpToLatest(false);
+    return () => { historyGeneration.current += 1; };
+  }, [chatId]);
 
   const fetchHistory = useCallback(async (pageNum: number, currentChatId: string) => {
-    if (!currentChatId) return;
+    if (!currentChatId || historyRequestPending.current) return;
+    const generation = historyGeneration.current;
+    historyRequestPending.current = true;
     setIsLoadingHistory(true);
-    if (pageNum > 1) shouldRestoreScrollRef.current = true;
 
     try {
       const res = await fetch(`/agent/chat_history/${currentChatId}/paginated?page=${pageNum}&page_size=${PAGE_SIZE}`);
       if (!res.ok) throw new Error('Failed to fetch history');
 
       const data = await res.json();
+      if (generation !== historyGeneration.current) return;
       const newMessages = data.chat_history.map((h: any) => ({
         run_id: h.run_id,
         user: h.user,
@@ -240,8 +324,22 @@ const Chat = () => {
         status: h.status,
         tool_calls: h.tool_calls,
         artifacts: h.artifacts,
+        orchestration: h.orchestration,
+        instructions: h.instructions,
       }));
 
+      if (pageNum > 1 && !followLatestRef.current && chatContainerRef.current) {
+        const container = chatContainerRef.current;
+        const turns = Array.from(container.querySelectorAll<HTMLElement>('.chat-turn'));
+        const viewportTop = container.getBoundingClientRect().top;
+        const index = turns.findIndex(turn => turn.getBoundingClientRect().bottom > viewportTop);
+        if (index >= 0) {
+          historyScrollSnapshot.current = {
+            index: index + newMessages.length,
+            offset: turns[index].getBoundingClientRect().top - viewportTop,
+          };
+        }
+      }
       setChatHistory(prev => {
         if (pageNum === 1) {
           return { chatHistory: newMessages };
@@ -252,13 +350,20 @@ const Chat = () => {
       });
 
       const total = data.total_messages || 0;
+      setPage(pageNum);
+      setHistoryLoadFailed(false);
       setHasMore(!(newMessages.length < PAGE_SIZE || (pageNum * PAGE_SIZE >= total)));
     } catch (err) {
+      if (generation !== historyGeneration.current) return;
+      setHistoryLoadFailed(true);
       console.error('Error fetching chat history:', err);
     } finally {
-      setIsLoadingHistory(false);
+      if (generation === historyGeneration.current) {
+        historyRequestPending.current = false;
+        setIsLoadingHistory(false);
+      }
     }
-  }, []);
+  }, [chatContainerRef]);
 
   useEffect(() => {
     if (chatId) {
@@ -270,29 +375,17 @@ const Chat = () => {
     }
   }, [chatId, fetchHistory]);
 
-  useLayoutEffect(() => {
-    if (shouldRestoreScrollRef.current && chatContainerRef.current && prevScrollHeightRef.current) {
-      const newScrollHeight = chatContainerRef.current.scrollHeight;
-      const diff = newScrollHeight - prevScrollHeightRef.current;
-      chatContainerRef.current.scrollTop = diff;
-      shouldRestoreScrollRef.current = false;
-    } else if (page === 1 && chatContainerRef.current && !shouldRestoreScrollRef.current) {
-      chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight;
-    }
-  }, [chatContainerRef, chatHistory, page, isLoading]);
-
   useEffect(() => {
     const container = chatContainerRef.current;
-    if (container && chatId && hasMore && !isLoadingHistory && (chatHistory?.chatHistory?.length ?? 0) > 0) {
+    if (container && chatId && hasMore && !isLoadingHistory && !historyLoadFailed && (chatHistory?.chatHistory?.length ?? 0) > 0) {
       if (container.scrollHeight <= container.clientHeight) {
         const nextPage = page + 1;
-        setPage(nextPage);
         if (chatId) {
           fetchHistory(nextPage, chatId);
         }
       }
     }
-  }, [chatContainerRef, chatHistory, hasMore, isLoadingHistory, page, chatId, fetchHistory]);
+  }, [chatContainerRef, chatHistory, hasMore, isLoadingHistory, historyLoadFailed, page, chatId, fetchHistory]);
 
   const observer = useRef<IntersectionObserver>();
   const lastItemRef = useCallback(
@@ -311,12 +404,16 @@ const Chat = () => {
 
   const loadedHistoryLength = chatHistory?.chatHistory?.length ?? 0;
   const handleScroll = useCallback(() => {
+    const container = chatContainerRef.current;
+    if (container) {
+      const nearBottom = container.scrollHeight - container.clientHeight - container.scrollTop <= 48;
+      followLatestRef.current = nearBottom;
+      setShowJumpToLatest(!nearBottom);
+    }
     if (chatContainerRef.current && chatId && loadedHistoryLength > 0) {
-      const { scrollTop, scrollHeight } = chatContainerRef.current;
+      const { scrollTop } = chatContainerRef.current;
       if (scrollTop <= 10 && hasMore && !isLoadingHistory) {
-        prevScrollHeightRef.current = scrollHeight;
         const nextPage = page + 1;
-        setPage(nextPage);
         if (chatId) {
           fetchHistory(nextPage, chatId);
         }
@@ -392,6 +489,8 @@ const Chat = () => {
       ai: completedTurn.message,
       tool_calls: completedTurn.tool_calls,
       artifacts: completedTurn.artifacts,
+      orchestration: completedTurn.orchestration,
+      instructions: completedTurn.instructions,
     };
     setChatHistory(previous => {
       const existingHistory = previous?.chatHistory ?? [];
@@ -409,17 +508,28 @@ const Chat = () => {
     ]);
   }, [completedTurn, refreshChatSessions, refreshFolders, routeChatId, state_chat_id]);
 
+  const submitDisabled = isSteering
+    || (isLoading && (!activeTurn?.run_id || activeTurn.status === 'cancelling'))
+    || isProcessingFiles || isMemoryLoading || localRuntimeBlocking;
+
   const handleSubmit = async (message: string) => {
-    if (message.trim() && !isMemoryLoading) {
-      await chatWithServer(message);
+    if (message.trim() && !submitDisabled) {
+      jumpToLatest();
+      if (isLoading) {
+        if (await steerRun(message)) {
+          setUserInput(current => current === message ? '' : current);
+        }
+        return;
+      }
       setUserInput('');
+      await chatWithServer(message);
     }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (userInput.trim() && !isLoading && !isMemoryLoading) {
+      if (userInput.trim() && !submitDisabled) {
         void handleSubmit(userInput);
       }
     }
@@ -437,6 +547,7 @@ const Chat = () => {
   };
 
   const handleNewChat = () => {
+    jumpToLatest();
     const newChatScope: MemoryScope = folderFilter === 'all'
       ? { kind: 'public' }
       : { kind: 'folder', folderId: folderFilter };
@@ -624,6 +735,8 @@ const Chat = () => {
             model_load: activeTurn!.model_load,
             tool_calls: activeTurn!.tool_calls,
             artifacts: activeTurn!.artifacts,
+            orchestration: activeTurn!.orchestration,
+            instructions: activeTurn!.instructions,
           },
         ]
       : (chatHistory?.chatHistory ?? []),
@@ -635,35 +748,72 @@ const Chat = () => {
     ],
   );
 
+  useLayoutEffect(() => {
+    const container = chatContainerRef.current;
+    if (!container) return;
+    const snapshot = historyScrollSnapshot.current;
+    if (snapshot) {
+      const anchor = container.querySelectorAll<HTMLElement>('.chat-turn')[snapshot.index];
+      if (anchor) {
+        container.scrollTop += anchor.getBoundingClientRect().top
+          - container.getBoundingClientRect().top - snapshot.offset;
+      }
+      historyScrollSnapshot.current = null;
+    } else if (followLatestRef.current) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }, [chatContainerRef, displayedHistory, isLoading]);
+
   const handleToolApproval = useCallback(async (
     runId: string,
     callId: string,
     decision: ToolApprovalDecision,
   ) => {
-    const response = await fetch(`/agent/runs/${runId}/tool_approval`, {
+    const response = await fetch(`/agent/runs/${encodeURIComponent(runId)}/tool_approval`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ call_id: callId, decision }),
     });
     if (!response.ok) {
+      if (response.status === 422) {
+        const error = new Error('Choose an invocation-only approval decision.');
+        error.name = 'ApprovalDecisionRejected';
+        throw error;
+      }
+      if (response.status === 404) {
+        const error = new Error('This approval is no longer pending.');
+        error.name = 'ApprovalUnavailable';
+        throw error;
+      }
       throw new Error(`Tool approval failed (${response.status})`);
     }
   }, []);
 
   return (
     <div className={`ChatContainer chat-drawer-${chatDrawerState}${hasChatScrollbar ? ' chat-scrollbar-visible' : ''}`}>
+      {failureKey && dismissedFailure !== failureKey && modelFailureStatus && (
+        <ModelLoadFailureModal
+          status={modelFailureStatus}
+          modelName={configuredLocalArtifact?.display_name || modelFailureStatus.model_id}
+          onClose={closeModelFailure}
+          onRetry={retryModelFailure}
+        />
+      )}
       <section className="ChatContent">
         <div className="chat-stage">
           <div className="chat-transcript-layer" aria-hidden={chatDrawerState === 'expanded'}>
-            <div className="chat-history-scroll" ref={chatContainerRef}>
+            <div className="chat-history-scroll" ref={chatContainerRef} role="region" aria-label="Conversation history">
               <ChatTextArea
                 chatHistory={displayedHistory}
                 isLoading={isLoading}
-                onToolApproval={(runId, callId, decision) => {
-                  void handleToolApproval(runId, callId, decision);
-                }}
+                onToolApproval={handleToolApproval}
               />
             </div>
+            {showJumpToLatest && chatDrawerState !== 'expanded' && (
+              <button type="button" className="button chat-jump-latest" onClick={jumpToLatest}>
+                Jump to latest
+              </button>
+            )}
           </div>
 
           <aside
@@ -687,6 +837,16 @@ const Chat = () => {
                     error={memoryError}
                     onScopeChange={scope => void changeMemoryScope(scope)}
                     onManageFolders={manageFolders}
+                  />
+                  <ChatPrivacyControls
+                    compact
+                    privacyMode={activePrivacyMode}
+                    memoryEnabled={memorySettings.memory_enabled}
+                    loading={isPrivacyUpdating}
+                    disabled={isLoading}
+                    error={privacyError}
+                    onPrivacyModeChange={mode => void handlePrivacyModeChange(mode)}
+                    onEnableIncognito={() => void handleEnableIncognito()}
                   />
                   <button
                     className="chat-minimized-open-button stage-panel-open-button"
@@ -724,6 +884,15 @@ const Chat = () => {
                         disabled={isLoading}
                         error={memoryError}
                         onScopeChange={scope => void changeMemoryScope(scope)}
+                      />
+                      <ChatPrivacyControls
+                        privacyMode={activePrivacyMode}
+                        memoryEnabled={memorySettings.memory_enabled}
+                        loading={isPrivacyUpdating}
+                        disabled={isLoading}
+                        error={privacyError}
+                        onPrivacyModeChange={mode => void handlePrivacyModeChange(mode)}
+                        onEnableIncognito={() => void handleEnableIncognito()}
                       />
                     </div>
 
@@ -1013,13 +1182,6 @@ const Chat = () => {
           </aside>
 
           <div className="chat-composer-dock" aria-hidden={chatDrawerState === 'expanded'}>
-            {userSettings?.default_agent_type === 'local' && localRuntimeLoading && (
-              <div className="chat-runtime-state" role="status">
-                <span className="runtime-model-spinner" aria-hidden="true" />
-                Loading model…
-              </div>
-            )}
-
             {userSettings?.default_agent_type === 'local' && localArtifactsError && (
               <div className="notice notice-error chat-runtime-notice" role="alert">
                 <strong>Models unavailable</strong>
@@ -1073,26 +1235,6 @@ const Chat = () => {
               </div>
             )}
 
-            {userSettings?.default_agent_type === 'local' && localArtifactInstalled
-              && localRuntimeStatus?.state === 'failed' && (
-                <div className="notice notice-error chat-runtime-notice" role="alert">
-                  <strong>Model failed to load</strong>
-                  {localRuntimeErrorDetail && <span>{localRuntimeErrorDetail}</span>}
-                  <div>
-                    <button
-                      className="button button-secondary button-small"
-                      type="button"
-                      onClick={retryLocalRuntime}
-                    >
-                      Retry
-                    </button>
-                    <NavLink className="button button-secondary button-small" to="/models">
-                      Models
-                    </NavLink>
-                  </div>
-                </div>
-            )}
-
             {fileContextInfo && (
               <div className="chat-context-info">
                 {fileContextInfo}
@@ -1104,25 +1246,33 @@ const Chat = () => {
                 value={userInput}
                 onChange={setUserInput}
                 onSubmit={handleSubmit}
-                disabled={isLoading || isProcessingFiles || isMemoryLoading || localRuntimeBlocking}
-                placeholder={localModelPlaceholder}
+                disabled={submitDisabled}
+                placeholder={isLoading ? 'Add instructions for the agent...' : localModelPlaceholder}
+                modelLoading={userSettings?.default_agent_type === 'local' && localRuntimeLoading}
+                onShowModelError={runtimeFailed ? () => setDismissedFailure(null) : undefined}
+                submitLabel={isLoading ? 'Add instructions' : 'Send'}
                 handleKeyDown={handleKeyDown}
                 rows={3}
                 sessionId={routeChatId ?? state_chat_id ?? 1}
-                enableVoice={true}
+                enableVoice={!isLoading}
+                secondaryAction={isLoading && (
+                  <button
+                    className="button chat-stop-button"
+                    type="button"
+                    onClick={() => void cancelGeneration()}
+                    disabled={activeTurn?.status === 'cancelling'}
+                    aria-label="Stop"
+                    title={activeTurn?.status === 'cancelling' ? 'Stopping…' : 'Stop'}
+                    aria-busy={activeTurn?.status === 'cancelling'}
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" />
+                    </svg>
+                  </button>
+                )}
               />
-              {isLoading && (
-                <button
-                  className="button button-danger"
-                  type="button"
-                  onClick={() => void cancelGeneration()}
-                  disabled={activeTurn?.status === 'cancelling'}
-                  aria-label="Stop generating"
-                  style={{ marginTop: 8 }}
-                >
-                  {activeTurn?.status === 'cancelling' ? 'Stopping…' : 'Stop'}
-                </button>
-              )}
+              {steeringError && <p role="alert">{steeringError}</p>}
+              {steeringStatus && <p role="status">{steeringStatus}</p>}
             </div>
 
             {(error || fileError) && (

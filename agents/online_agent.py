@@ -10,6 +10,7 @@ import os
 import re
 import uuid
 from collections.abc import Iterator
+from copy import deepcopy
 from typing import Any, cast
 
 import httpx
@@ -130,7 +131,12 @@ class OnlineAgent(BaseAgent):
         )
 
     def _get_api_key_from_env(self) -> str | None:
-        """Get provider-specific API key from environment variables based on the endpoint."""
+        """Resolve provider API key from OS Keychain / vault first, then environment variables."""
+        from app.services.provider_credentials import ProviderCredentialService
+
+        resolved = ProviderCredentialService.resolve_provider_api_key(base_url=self.base_url)
+        if resolved:
+            return resolved
         for provider in PROVIDERS.values():
             if provider.base_url and provider.base_url.rstrip("/") in self.base_url:
                 return os.getenv(provider.api_key_env)
@@ -188,17 +194,23 @@ class OnlineAgent(BaseAgent):
 
         # Use backup provider if specified
         if use_backup and backup_index < len(self.backup_providers):
+            from app.services.provider_credentials import ProviderCredentialService
+
             backup = self.backup_providers[backup_index]
             current_url = backup.get("base_url", self.base_url)
             current_model = backup.get("model", self.model)
-            if "api_key" in backup:
-                current_headers["Authorization"] = f"Bearer {backup['api_key']}"
+            backup_api_key = ProviderCredentialService.resolve_backup_provider_api_key(backup)
+            if backup_api_key:
+                current_headers["Authorization"] = f"Bearer {backup_api_key}"
 
             # Update payload with backup model
             payload = payload.copy()
             payload["model"] = current_model
 
         request_payload = self._apply_model_request_requirements(payload)
+        from app.services.privacy_policy import apply_zdr_payload_policy
+
+        request_payload = apply_zdr_payload_policy(request_payload, base_url=current_url)
 
         # Ensure endpoint includes chat/completions
         if not current_url.endswith("/chat/completions"):
@@ -357,6 +369,9 @@ class OnlineAgent(BaseAgent):
         )
         payload["stream"] = True
         payload = self._apply_model_request_requirements(payload)
+        from app.services.privacy_policy import apply_zdr_payload_policy
+
+        payload = apply_zdr_payload_policy(payload, base_url=self.base_url)
         # Ensure endpoint includes chat/completions
         current_url = self.base_url
         if not current_url.endswith("/chat/completions"):
@@ -629,7 +644,14 @@ class OnlineAgent(BaseAgent):
         internal_to_provider, provider_to_internal = self._provider_tool_name_maps(tools, messages)
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": [message.to_openai(internal_to_provider) for message in messages],
+            "messages": [
+                message.to_openai(
+                    internal_to_provider,
+                    reasoning_model=self.model,
+                    reasoning_endpoint=self._openai_chat_url(),
+                )
+                for message in messages
+            ],
             "max_tokens": config.max_tokens,
             "temperature": config.temperature,
             "top_p": config.top_p,
@@ -643,9 +665,13 @@ class OnlineAgent(BaseAgent):
             payload["tools"] = [tool.to_openai(internal_to_provider[tool.name]) for tool in tools]
             payload["tool_choice"] = "auto"
         payload = self._apply_model_request_requirements(payload)
+        from app.services.privacy_policy import apply_zdr_payload_policy
+
+        payload = apply_zdr_payload_policy(payload, base_url=self.base_url)
 
         text_parts: list[str] = []
         call_parts: dict[int, dict[str, str]] = {}
+        reasoning_details: list[dict[str, Any]] = []
         finish_reason: str | None = None
         saw_done = False
         with self.client.stream(
@@ -680,6 +706,9 @@ class OnlineAgent(BaseAgent):
                 choice = choices[0]
                 finish_reason = choice.get("finish_reason") or finish_reason
                 delta = choice.get("delta") or {}
+                # OpenRouter requires the original reasoning sequence on tool continuations.
+                # Keep opaque chunks (including signatures) in order, separate from UI text.
+                reasoning_details.extend(deepcopy(delta.get("reasoning_details") or []))
                 content = delta.get("content")
                 if content:
                     text_parts.append(content)
@@ -728,6 +757,9 @@ class OnlineAgent(BaseAgent):
                 text="".join(text_parts),
                 tool_calls=calls,
                 finish_reason=finish_reason,
+                reasoning_details=reasoning_details,
+                reasoning_model=self.model if reasoning_details else None,
+                reasoning_endpoint=self._openai_chat_url() if reasoning_details else None,
             )
         )
 
@@ -799,6 +831,9 @@ class OnlineAgent(BaseAgent):
             ]
             payload["tool_choice"] = {"type": "auto"}
 
+        from app.services.privacy_policy import enforce_online_inference_policy
+
+        enforce_online_inference_policy(self.base_url)
         headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
         if self.api_key:
             headers["x-api-key"] = self.api_key
@@ -882,11 +917,13 @@ class OnlineAgent(BaseAgent):
             if not backup_url:
                 continue
             self.logger.warning("Trying native tool turn backup provider at %s", backup_url)
+            from app.services.provider_credentials import ProviderCredentialService
+
             backup_agent = OnlineAgent(
                 agent_context=self._agent_context,
                 base_url=backup_url,
                 model=backup_model,
-                api_key=backup.get("api_key"),
+                api_key=ProviderCredentialService.resolve_backup_provider_api_key(backup),
                 timeout=self.timeout,
                 max_retries=self.max_retries,
                 supports_native_tool_calling=backup.get("supports_native_tool_calling"),
@@ -934,6 +971,9 @@ class OnlineAgent(BaseAgent):
         chat_id: int | None = None,
     ):
         """Audio completion for online providers (OpenAI Whisper API)."""
+        from app.services.privacy_policy import enforce_online_inference_policy
+
+        enforce_online_inference_policy(self.base_url)
         if "openai.com" not in self.base_url:
             raise NotImplementedError("Audio completion only supported for OpenAI endpoints")
 

@@ -3,7 +3,7 @@
 import datetime
 import threading
 
-from agents.models.tool_calling import ToolCall, ToolContext
+from agents.models.tool_calling import InvocationApproval, ToolCall, ToolContext
 from app.models.database.mcp_server import McpServerModel
 from app.services.mcp_client import McpError
 from app.services.mcp_tool_source import McpToolSource, config_from_model
@@ -31,8 +31,15 @@ def _server_model(server_id: int = 1, name: str = "fake") -> McpServerModel:
         command="fake-command",
         args=[],
         env={},
+        working_directory=None,
         url=None,
         headers={},
+        connector_kind="custom",
+        account_label=None,
+        trusted=False,
+        security_required=False,
+        recipient_allowlist=[],
+        max_writes_per_hour=20,
         enabled=True,
         timeout_seconds=10.0,
         create_date=now,
@@ -52,7 +59,7 @@ class FakeManager:
         return self.tools_by_server.get(config.name, [])
 
     def call_tool(self, config, name, arguments, **kwargs):
-        self.calls.append((config.name, name, arguments))
+        self.calls.append((config.name, name, arguments, kwargs.get("idempotency_key")))
         return f"{name} says: {arguments.get('text', '')}"
 
 
@@ -65,7 +72,7 @@ def _approved_context(call: ToolCall) -> ToolContext:
         workspace_id=1,
         chat_id=None,
         run_id="run-test",
-        approved_call_ids=frozenset({call.id}),
+        invocation_approval=InvocationApproval(call),
     )
 
 
@@ -81,6 +88,13 @@ def test_definitions_namespace_and_schema_passthrough():
     assert definition.side_effect == "external_write"
     assert definition.requires_approval is True
     assert "[MCP: fake]" in definition.description
+
+
+def test_model_config_preserves_working_directory():
+    server = _server_model()
+    server.working_directory = "/opt/vetted-mcp"
+
+    assert config_from_model(server).working_directory == "/opt/vetted-mcp"
 
 
 def test_registry_executes_mcp_tool_through_source():
@@ -100,7 +114,8 @@ def test_registry_executes_mcp_tool_through_source():
 
     assert result.status == "succeeded"
     assert result.content == "echo says: hello"
-    assert manager.calls == [("fake", "echo", {"text": "hello"})]
+    assert manager.calls[0][:3] == ("fake", "echo", {"text": "hello"})
+    assert len(manager.calls[0][3]) == 64
 
 
 def test_registry_rejects_missing_required_argument():
