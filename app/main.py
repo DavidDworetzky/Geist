@@ -44,6 +44,7 @@ from app.api.v1.endpoints.user_settings import router as user_settings_router
 from app.api.v1.endpoints.voice import router as voice_router
 from app.api.v1.endpoints.workflows import router as workflow_router
 from app.environment import load_environment_dictionary
+from app.logging_redaction import install_log_redaction
 from app.loopback_security import install_loopback_security
 from app.models.completion import (
     CompleteTextParams,
@@ -152,6 +153,7 @@ if enhanced_logging:
         level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     )
     logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
+install_log_redaction()
 logger = logging.getLogger(__name__)
 _require_tool_operator = require_operator_capability(OperatorCapability.TOOLS_EXECUTE)
 
