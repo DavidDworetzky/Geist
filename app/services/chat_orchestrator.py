@@ -570,6 +570,7 @@ class ChatOrchestrator:
         memory_enabled: bool = True,
         memory_mode: str = "public",
         folder_id: int | None = None,
+        workspace_root: str | None = None,
         interactive: bool = True,
         agentic_mode: bool = False,
         yield_approval_wait: bool = False,
@@ -608,6 +609,7 @@ class ChatOrchestrator:
             permission_mode=permissions.mode,
             always_allow_tools=frozenset(permissions.always_allow),
             agentic_mode=goal_loop_enabled,
+            workspace_root=workspace_root,
         )
         runtime: GoalRuntime | None = None
         run_instructions: list[dict[str, str]] = []
@@ -659,6 +661,18 @@ class ChatOrchestrator:
                 persisted_chat_id = getattr(history, "chat_session_id", conversation.chat_id)
                 if conversation.chat_id is None and persisted_chat_id is not None:
                     self.grants.promote_run(workspace_id, run.run_id, persisted_chat_id)
+                    if workspace_root:
+                        from app.services.workspace_root_service import workspace_root_registry
+
+                        try:
+                            workspace_root_registry.set_workspace_root(
+                                workspace_id, workspace_root, chat_id=persisted_chat_id
+                            )
+                        except (ValueError, OSError):
+                            logger.warning(
+                                "Could not bind workspace_root to persisted chat %s",
+                                persisted_chat_id,
+                            )
                     if self.registry.session_manager is not None:
                         self.registry.session_manager.promote_scope(
                             f"workspace:{workspace_id}:run:{run.run_id}",
@@ -994,12 +1008,19 @@ class ChatOrchestrator:
                     invocation_approval = None
                     pending = None
                     requires_per_call_approval = bool(
-                        definition and definition.requires_per_call_approval
+                        definition
+                        and (
+                            definition.requires_per_call_approval
+                            or (
+                                context.workspace_root
+                                and definition.side_effect in {"filesystem_write", "process"}
+                            )
+                        )
                     )
                     fingerprint = definition.approval_fingerprint() if definition else ""
                     can_grant = bool(
                         definition
-                        and not definition.requires_per_call_approval
+                        and not requires_per_call_approval
                         and definition.allows_standing_grant
                     )
                     session_approved = can_grant and self.grants.allows(

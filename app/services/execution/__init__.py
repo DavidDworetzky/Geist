@@ -16,6 +16,10 @@ from app.services.execution.factory import (
     create_session_manager,
 )
 from app.services.execution.local import LocalExecutionEnvironment
+from app.services.execution.sandbox import (
+    NativeSandboxExecutionEnvironment,
+    describe_native_sandbox_capabilities,
+)
 
 
 __all__ = [
@@ -23,6 +27,8 @@ __all__ = [
     "ExecutionEnvironment",
     "ExecutionResult",
     "LocalExecutionEnvironment",
+    "NativeSandboxExecutionEnvironment",
     "create_execution_environment",
     "create_session_manager",
+    "describe_native_sandbox_capabilities",
 ]
