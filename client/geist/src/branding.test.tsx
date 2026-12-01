@@ -1,10 +1,16 @@
 import React from 'react';
 import { act, render, screen } from '@testing-library/react';
 import { BrandingProvider, GeistBranding, useBranding } from './branding';
+import ChatTextArea from './Components/ChatTextArea';
 
 function BrandingProbe(): JSX.Element {
   const branding = useBranding();
-  return <span data-testid="product-name">{branding.productName}</span>;
+  return (
+    <>
+      <span data-testid="product-name">{branding.productName}</span>
+      <span data-testid="logo-url">{branding.logoUrl}</span>
+    </>
+  );
 }
 
 describe('BrandingProvider', () => {
@@ -34,10 +40,12 @@ describe('BrandingProvider', () => {
     render(
       <BrandingProvider>
         <BrandingProbe />
+        <ChatTextArea chatHistory={[]} />
       </BrandingProvider>
     );
 
     expect(screen.getByTestId('product-name')).toHaveTextContent('Geist');
+    expect(screen.getByTestId('logo-url')).toHaveTextContent('/logo192.png');
 
     const runtimeBranding: GeistBranding = {
       productName: 'Hosted Geist',
@@ -53,6 +61,7 @@ describe('BrandingProvider', () => {
     });
 
     expect(screen.getByTestId('product-name')).toHaveTextContent('Hosted Geist');
+    expect(screen.getByText('Chat with Hosted Geist')).toBeInTheDocument();
 
     await act(async () => {
       resolveFetch({ ok: false } as Response);
@@ -61,6 +70,12 @@ describe('BrandingProvider', () => {
 
     expect(screen.getByTestId('product-name')).toHaveTextContent('Hosted Geist');
     expect(document.documentElement.style.getPropertyValue('--geist-color-bg')).toBe('#1a0b2e');
+  });
+
+  it.each([undefined, '', '   '])('falls back to Geist for an unusable product name (%p)', (productName) => {
+    window.__GEIST_BRANDING__ = { productName };
+    render(<BrandingProvider><ChatTextArea chatHistory={[]} /></BrandingProvider>);
+    expect(screen.getByText('Chat with Geist')).toBeInTheDocument();
   });
 
   it('uses runtime branding on the first render when Electron injected it before mount', () => {

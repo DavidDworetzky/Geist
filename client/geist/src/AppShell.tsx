@@ -1,8 +1,13 @@
 import React, { ReactNode, useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
-import useLocalArtifacts from './Hooks/useLocalArtifacts';
+import useLocalArtifacts, {
+  installProgress,
+  isArtifactInstalling,
+  LocalArtifact,
+} from './Hooks/useLocalArtifacts';
 import useUserSettings from './Hooks/useUserSettings';
 import { useBranding } from './branding';
+import BrandMark from './Components/BrandMark';
 
 interface ShellProps {
   children: ReactNode;
@@ -29,7 +34,7 @@ const navItems: NavItem[] = [
   {
     name: 'Models',
     path: '/models',
-    description: 'Providers',
+    description: 'Local and online',
     icon: (
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <path d="M12 2.5 20.25 7v10L12 21.5 3.75 17V7L12 2.5Zm0 2.28L6.26 7.9 12 11.02l5.74-3.12L12 4.78Zm-6.25 5v6.04L11 18.7v-6.04L5.75 9.78Zm7.25 8.92 5.25-2.88V9.78L13 12.66v6.04Z" />
@@ -47,6 +52,16 @@ const navItems: NavItem[] = [
     ),
   },
   {
+    name: 'Tools',
+    path: '/tools',
+    description: 'Tools and MCPs',
+    icon: (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M8.5 3a3.5 3.5 0 1 0 0 7h1v4h-1a3.5 3.5 0 1 0 3.35 4.5h2.3A3.5 3.5 0 1 0 17.5 14h-1v-4h1A3.5 3.5 0 1 0 14.15 5.5h-2.3A3.5 3.5 0 0 0 8.5 3Zm0 2a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Zm7 2.5h-3v9h3v-1h2a1.5 1.5 0 1 1-1.5 1.5v-1h-4v1a1.5 1.5 0 1 1-1.5-1.5h1v-9h-1v1A1.5 1.5 0 1 1 12 6h4v-1a1.5 1.5 0 1 1 1.5 1.5h-2v1Z" />
+      </svg>
+    ),
+  },
+  {
     name: 'Files',
     path: '/files',
     description: 'Local context',
@@ -58,26 +73,11 @@ const navItems: NavItem[] = [
   },
 ];
 
-function BrandMark(): JSX.Element {
-  const branding = useBranding();
-
-  if (branding.logoUrl) {
-    return <img src={branding.logoUrl} alt="" className="brand-mark-image" />;
-  }
-
-  return (
-    <svg className="brand-mark-svg" viewBox="0 0 48 48" aria-hidden="true">
-      <path d="M24 3.5 41.75 13.75v20.5L24 44.5 6.25 34.25v-20.5L24 3.5Z" />
-      <path d="M24 12.5 34 18.25v11.5L24 35.5l-10-5.75v-11.5L24 12.5Z" />
-      <path d="M24 18.5 29 21.35v5.3l-5 2.85-5-2.85v-5.3L24 18.5Z" />
-    </svg>
-  );
-}
-
 function pageTitle(pathname: string): string {
   if (pathname.startsWith('/workflows')) return 'Workflows';
   if (pathname.startsWith('/files')) return 'Files';
   if (pathname.startsWith('/models')) return 'Models';
+  if (pathname.startsWith('/tools')) return 'Tools';
   if (pathname.startsWith('/settings')) return 'Settings';
   return 'Chat';
 }
@@ -88,35 +88,55 @@ function RuntimeSummary(): JSX.Element {
   const {
     artifacts,
     loading: artifactsLoading,
+    loaded: artifactsLoaded,
     error: artifactsError,
     refreshLocalArtifacts,
     activateArtifact,
-  } = useLocalArtifacts({ enabled: mode === 'local' });
+    downloadArtifact,
+  } = useLocalArtifacts({
+    enabled: mode === 'local',
+    pollWhileBusy: true,
+  });
   const [pendingArtifactId, setPendingArtifactId] = useState<string | null>(null);
   const [savingModel, setSavingModel] = useState(false);
   const [modelSaveError, setModelSaveError] = useState<string | null>(null);
-  const installedArtifacts = artifacts.filter(
-    artifact => artifact.status === 'installed' && artifact.supported !== false,
+  const compatibleArtifacts = artifacts.filter(artifact => artifact.supported !== false);
+
+  const model = mode === 'online'
+    ? settings?.default_online_model
+    : settings?.default_local_model;
+  const configuredArtifact = settings
+    ? compatibleArtifacts.find(
+      artifact => artifact.id === settings.default_local_artifact_id,
+    ) ?? compatibleArtifacts.find(
+      artifact => artifact.model_id === settings.default_local_model,
+    )
+    : undefined;
+  const pendingArtifact = compatibleArtifacts.find(artifact => artifact.id === pendingArtifactId);
+  const selectedArtifact = pendingArtifact ?? configuredArtifact;
+  const installingArtifact = isArtifactInstalling(configuredArtifact)
+    ? configuredArtifact
+    : undefined;
+  const anyArtifactInstalling = compatibleArtifacts.some(isArtifactInstalling);
+  const installState = installProgress(installingArtifact);
+  const selectionStartsInstall = Boolean(
+    savingModel && pendingArtifact && pendingArtifact.status !== 'installed',
   );
+  const catalogLoading = mode === 'local' && artifactsLoading && !artifactsLoaded;
+  const modelControlBusy = catalogLoading || savingModel;
+  const selectedArtifactId = pendingArtifactId ?? selectedArtifact?.id ?? '';
+  const noCompatibleModels = artifactsLoaded && compatibleArtifacts.length === 0;
 
   if (loading) {
-    return <span className="runtime-chip">Runtime loading</span>;
+    return <span className="runtime-chip">Loading…</span>;
   }
 
   if (!settings) {
     return <span className="runtime-chip runtime-chip-warning">Settings unavailable</span>;
   }
 
-  const model = mode === 'online' ? settings.default_online_model : settings.default_local_model;
-  const activeArtifact = installedArtifacts.find(
-    artifact => artifact.id === settings.default_local_artifact_id,
-  ) ?? installedArtifacts.find(
-    artifact => artifact.model_id === settings.default_local_model,
-  );
-  const selectedArtifactId = pendingArtifactId ?? activeArtifact?.id ?? '';
-
   const handleLocalModelChange = async (event: React.ChangeEvent<HTMLSelectElement>) => {
-    const nextArtifact = installedArtifacts.find(artifact => artifact.id === event.target.value);
+    const nextArtifact = compatibleArtifacts.find(artifact => artifact.id === event.target.value);
     if (!nextArtifact) return;
 
     setPendingArtifactId(nextArtifact.id);
@@ -124,12 +144,24 @@ function RuntimeSummary(): JSX.Element {
     setModelSaveError(null);
 
     try {
+      if (nextArtifact.status !== 'installed' && !isArtifactInstalling(nextArtifact)) {
+        await downloadArtifact(nextArtifact);
+      }
       await activateArtifact(nextArtifact);
-    } catch {
-      setModelSaveError('Model switch failed');
+    } catch (error) {
+      setModelSaveError(error instanceof Error ? error.message : 'Could not select model.');
     } finally {
       setPendingArtifactId(null);
       setSavingModel(false);
+    }
+  };
+
+  const retryInstall = async (artifact: LocalArtifact) => {
+    setModelSaveError(null);
+    try {
+      await downloadArtifact(artifact);
+    } catch (error) {
+      setModelSaveError(error instanceof Error ? error.message : 'Could not install model.');
     }
   };
 
@@ -140,37 +172,87 @@ function RuntimeSummary(): JSX.Element {
         <span className="runtime-chip">{settings.default_online_provider}</span>
       )}
       {mode === 'local' ? (
-        <select
-          aria-label="Local model"
-          aria-invalid={modelSaveError ? 'true' : undefined}
-          className="runtime-model runtime-model-select"
-          disabled={artifactsLoading || savingModel || installedArtifacts.length === 0}
-          onChange={handleLocalModelChange}
-          title={activeArtifact?.display_name ?? model ?? 'No model selected'}
-          value={selectedArtifactId}
-        >
-          {!activeArtifact && (
-            <option value="" disabled>
-              {artifactsLoading ? 'Loading installed models…' : model || 'No model selected'}
-            </option>
+        <div className="runtime-model-control">
+          <select
+            aria-busy={modelControlBusy || anyArtifactInstalling || undefined}
+            aria-label="Local model"
+            aria-invalid={modelSaveError ? 'true' : undefined}
+            className="runtime-model runtime-model-select"
+            disabled={modelControlBusy || anyArtifactInstalling || noCompatibleModels}
+            onChange={handleLocalModelChange}
+            title={selectedArtifact?.display_name ?? model ?? 'No model selected'}
+            value={selectedArtifactId}
+          >
+            {!selectedArtifact && (
+              <option value="" disabled>
+                {catalogLoading
+                  ? 'Loading model catalogue…'
+                  : noCompatibleModels ? 'No local models' : 'Select model'}
+              </option>
+            )}
+            {compatibleArtifacts.map((artifact) => (
+              <option key={artifact.id} value={artifact.id}>
+                {artifact.display_name}
+              </option>
+            ))}
+          </select>
+          {modelControlBusy && (
+            <span className="runtime-model-loading-chip" role="status">
+              <span className="runtime-model-spinner" aria-hidden="true" />
+              {catalogLoading ? 'Loading models' : selectionStartsInstall ? 'Installing…' : 'Selecting…'}
+            </span>
           )}
-          {installedArtifacts.map((artifact) => (
-            <option key={artifact.id} value={artifact.id}>
-              {artifact.display_name}
-            </option>
-          ))}
-        </select>
+          {!modelControlBusy && installingArtifact && (
+            <span className="runtime-model-loading-chip" role="status">
+              <span className="runtime-model-spinner" aria-hidden="true" />
+              {installState.label}
+              {installState.percent !== null && (
+                <progress
+                  aria-label={`${installingArtifact.display_name} installation progress`}
+                  max="100"
+                  value={installState.percent}
+                />
+              )}
+            </span>
+          )}
+        </div>
       ) : (
         <span className="runtime-model" title={model}>{model || 'No model selected'}</span>
       )}
-      {mode === 'local' && modelSaveError && (
-        <span className="runtime-model-error" role="alert" title={modelSaveError}>
-          {modelSaveError}
+      {mode === 'local' && !modelControlBusy && selectedArtifact
+        && !installingArtifact && selectedArtifact.status !== 'installed' && (
+        <>
+          <span
+            className={selectedArtifact.status === 'failed'
+              ? 'runtime-model-error'
+              : 'runtime-model-state'}
+            role="status"
+          >
+            {selectedArtifact.status === 'failed' ? 'Install failed' : 'Not installed'}
+          </span>
+          {(selectedArtifact.status === 'failed' || modelSaveError) && (
+            <button
+              className="button button-secondary button-small"
+              onClick={() => void retryInstall(selectedArtifact)}
+              type="button"
+            >
+              Retry
+            </button>
+          )}
+        </>
+      )}
+      {mode === 'local' && (modelSaveError || selectedArtifact?.error) && (
+        <span
+          className="runtime-model-error"
+          role="alert"
+          title={modelSaveError ?? selectedArtifact?.error ?? undefined}
+        >
+          {modelSaveError ?? selectedArtifact?.error}
         </span>
       )}
       {mode === 'local' && artifactsError && (
         <>
-          <span className="runtime-model-error" role="alert">Installed models unavailable</span>
+          <span className="runtime-model-error" role="alert">Models unavailable</span>
           <button
             className="button button-secondary button-small"
             onClick={() => void refreshLocalArtifacts()}
@@ -196,7 +278,7 @@ export default function AppShell({ children }: ShellProps): JSX.Element {
           <BrandMark />
           <span className="brand-text">
             <span className="brand-name">{productName}</span>
-            <span className="brand-subtitle">Private Local AI workbench</span>
+            <span className="brand-subtitle">Private Local AI harness</span>
           </span>
         </NavLink>
 
@@ -221,7 +303,6 @@ export default function AppShell({ children }: ShellProps): JSX.Element {
       <section className="workspace">
         <header className="topbar">
           <div>
-            <p className="topbar-eyebrow">Runtime</p>
             <h1>{pageTitle(location.pathname)}</h1>
           </div>
           <RuntimeSummary />
