@@ -40,8 +40,13 @@ def _permissions_from_stored(raw: object) -> AgentPermissionsSettings:
 
 
 def _to_user_settings_response(settings_model: UserSettingsModel) -> UserSettingsResponse:
+    from app.services.provider_credentials import ProviderCredentialService
+
     payload = vars(settings_model).copy()
     payload["agent_permissions"] = _permissions_from_stored(settings_model.agent_permissions)
+    payload["backup_providers"] = ProviderCredentialService.sanitize_backup_providers_for_response(
+        settings_model.backup_providers or []
+    )
     response = UserSettingsResponse.model_validate(payload)
     return response.model_copy(
         update={"default_local_model": canonicalize_local_model_id(response.default_local_model)}
@@ -173,6 +178,15 @@ class UserSettingsService:
             update_dict["agent_permissions"] = normalize_agent_permissions(
                 update_dict["agent_permissions"]
             )
+        if "backup_providers" in update_dict and isinstance(update_dict["backup_providers"], list):
+            from app.services.provider_credentials import ProviderCredentialService
+
+            update_dict["backup_providers"] = (
+                ProviderCredentialService.scrub_backup_provider_secrets(
+                    workspace_id,
+                    update_dict["backup_providers"],
+                )
+            )
         if (
             "default_local_model" in update_dict
             and "default_local_artifact_id" not in update_dict
@@ -214,6 +228,24 @@ class UserSettingsService:
             elif "default_local_model" in update_dict or selected_artifact_id:
                 update_dict["default_agent_type"] = "local"
                 logger.info("Auto-inferred agent_type='local' based on local model update")
+
+        from app.services.privacy_policy import PrivacyPolicyError, normalize_privacy_mode
+
+        if "privacy_mode" in update_dict:
+            update_dict["privacy_mode"] = normalize_privacy_mode(update_dict["privacy_mode"])
+        next_privacy_mode = update_dict.get(
+            "privacy_mode", getattr(current_settings, "privacy_mode", "standard")
+        )
+        next_agent_type = update_dict.get("default_agent_type", current_settings.default_agent_type)
+        if next_privacy_mode == "local_only":
+            if update_dict.get("default_agent_type") == "online":
+                raise PrivacyPolicyError(
+                    "Cannot switch to an online cloud model while Local-Only privacy mode is enabled.",
+                    code="local_only_blocks_cloud_inference",
+                    privacy_mode="local_only",
+                )
+            if next_agent_type != "local":
+                update_dict["default_agent_type"] = "local"
 
         settings_model = update_user_settings(workspace_id, update_dict)
         if settings_model:
@@ -264,8 +296,22 @@ class UserSettingsService:
 
         # Create agent factory config
         factory_config = AgentFactoryConfig.from_user_settings(settings, overrides)
+        if factory_config.agent_type == "online":
+            from app.services.privacy_policy import enforce_online_inference_policy
 
-        logger.info(f"Creating agent with config: {factory_config}")
+            enforce_online_inference_policy(
+                factory_config.endpoint or "",
+                privacy_mode=settings.privacy_mode,
+                provider_id=settings.default_online_provider,
+            )
+
+        logger.info(
+            "Creating agent: agent_type=%s model=%s endpoint=%s runner_type=%s",
+            factory_config.agent_type,
+            factory_config.model,
+            factory_config.endpoint,
+            factory_config.runner_type,
+        )
 
         factory_kwargs: dict[str, Any] = {
             "agent_type": factory_config.agent_type,
