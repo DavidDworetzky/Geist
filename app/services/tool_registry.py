@@ -415,6 +415,17 @@ class ToolRegistry:
                 content=f"Tool is not enabled: {call.name}",
                 error="tool_disabled",
             )
+        from app.services.privacy_policy import PrivacyPolicyError, enforce_tool_privacy_policy
+
+        try:
+            enforce_tool_privacy_policy(call.name, arguments=call.arguments)
+        except PrivacyPolicyError as error:
+            return ToolResult(
+                call=call,
+                status="failed",
+                content=str(error),
+                error=error.code,
+            )
         if definition.availability is not None and not definition.availability(context):
             return ToolResult(
                 call=call,
@@ -1001,10 +1012,11 @@ def build_default_tool_registry(
         )
 
     if execution_environment is not None and workspace is not None and workspace.available:
+        execution_workspace = workspace
 
         def _execution_available(context: ToolContext) -> bool:
             if context.workspace_root:
-                return True
+                return execution_workspace.is_available_for(context)
             if isinstance(execution_environment, DockerExecutionEnvironment):
                 return execution_environment.is_available()
             return True
@@ -1031,12 +1043,17 @@ def build_default_tool_registry(
             )
         )
     elif workspace is not None:
+        native_workspace = workspace
 
         class _NativeWorkspaceTerminalSource:
             name = "native_workspace_terminal"
 
             def definitions(self, context: ToolContext | None = None) -> list[ToolDefinition]:
-                if context is None or not context.workspace_root:
+                if (
+                    context is None
+                    or not context.workspace_root
+                    or not native_workspace.is_available_for(context)
+                ):
                     return []
                 return [
                     ToolDefinition(

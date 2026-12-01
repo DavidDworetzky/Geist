@@ -57,7 +57,7 @@ class CodingWorkspace:
     def is_available_for(self, context: ToolContext | None = None) -> bool:
         """Return True when either a static workspace/session or a per-chat host root is active."""
         if context is not None and context.workspace_root:
-            return True
+            return Path(context.workspace_root).is_dir()
         return self.available
 
     @property
@@ -145,6 +145,7 @@ class CodingWorkspace:
     ) -> Any:
         before_bytes: bytes | None = None
         existed_before = False
+        snapshot_ok = True
         if operation in {"write_file", "edit_file"} and isinstance(arguments.get("path"), str):
             try:
                 target = adapter._resolve(arguments["path"], allow_missing=True)
@@ -152,8 +153,8 @@ class CodingWorkspace:
                     existed_before = True
                     before_bytes = target.read_bytes()
             except (OSError, ValueError):
-                before_bytes = None
-                existed_before = False
+                # Without a trustworthy preimage a revert could delete a pre-existing file.
+                snapshot_ok = False
 
         result = getattr(adapter, operation)(**arguments)
 
@@ -161,7 +162,7 @@ class CodingWorkspace:
             from app.services.file_revert_service import file_revert_registry
 
             call_id = context.current_call_id or f"{operation}:{result.get('path', '')}"
-            file_revert_registry.record(
+            recorded = snapshot_ok and file_revert_registry.record(
                 workspace_id=context.workspace_id,
                 run_id=context.run_id,
                 call_id=call_id,
@@ -172,7 +173,7 @@ class CodingWorkspace:
                 before_sha256=result.get("before_sha256"),
                 after_sha256=str(result["after_sha256"]),
             )
-            result["revertible"] = True
+            result["revertible"] = recorded
         return result
 
     def _execution_environment_for_context(
@@ -186,11 +187,6 @@ class CodingWorkspace:
             ):
                 return self.environment
             if (
-                isinstance(self.environment, LocalExecutionEnvironment)
-                and self.environment.workdir == resolved_root
-            ):
-                return self.environment
-            if (
                 isinstance(self.environment, NativeSandboxExecutionEnvironment)
                 and self.environment.workdir == resolved_root
             ):
@@ -199,7 +195,17 @@ class CodingWorkspace:
         return self.environment
 
     def run(self, context: ToolContext, command: str, timeout_seconds: int) -> ExecutionResult:
-        environment = self._execution_environment_for_context(context)
+        try:
+            environment = self._execution_environment_for_context(context)
+        except ValueError:
+            # The bound workspace root was moved or deleted after it was selected.
+            return ExecutionResult(
+                exit_code=126,
+                stdout="",
+                stderr="BLOCKED: The selected workspace folder is no longer available.",
+                duration_seconds=0.0,
+                blocked=True,
+            )
         if environment is None:
             raise RuntimeError("Terminal execution is not configured")
         if environment is self.environment and self.sessions:

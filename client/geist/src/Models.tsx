@@ -58,6 +58,10 @@ export default function Models(): JSX.Element {
   } = useLocalArtifacts({ pollWhileBusy: true });
   const [localActionError, setLocalActionError] = useState<string | null>(null);
   const [localAction, setLocalAction] = useState<string | null>(null);
+  const [pendingCloudSwitch, setPendingCloudSwitch] = useState<{
+    provider: string;
+    model: ModelInfo;
+  } | null>(null);
   const [providerActionError, setProviderActionError] = useState<string | null>(null);
   const [providerAction, setProviderAction] = useState<string | null>(null);
   const [expandedProviders, setExpandedProviders] = useState<Set<string> | null>(null);
@@ -145,7 +149,7 @@ export default function Models(): JSX.Element {
     }
   };
 
-  const selectProviderModel = async (provider: string, model: ModelInfo) => {
+  const commitProviderModel = async (provider: string, model: ModelInfo) => {
     const actionId = `${provider}-${model.id}`;
     setProviderAction(actionId);
     setProviderActionError(null);
@@ -162,6 +166,20 @@ export default function Models(): JSX.Element {
     } finally {
       setProviderAction(null);
     }
+  };
+
+  const selectProviderModel = async (provider: string, model: ModelInfo) => {
+    if (settings?.privacy_mode === 'local_only') {
+      setProviderActionError(
+        'Local-Only privacy mode is enabled. Disable Local-Only mode in Settings > Privacy & Data Protection before switching to a cloud model.',
+      );
+      return;
+    }
+    if (settings?.privacy_mode === 'strict_zdr' && settings?.default_agent_type === 'local') {
+      setPendingCloudSwitch({ provider, model });
+      return;
+    }
+    await commitProviderModel(provider, model);
   };
 
   const toggleProvider = (provider: string) => {
@@ -490,6 +508,44 @@ export default function Models(): JSX.Element {
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {pendingCloudSwitch && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cloud-switch-warning-title"
+          className="notice notice-warning"
+          style={{ marginTop: '1rem', padding: '1rem' }}
+        >
+          <h3 id="cloud-switch-warning-title">Switch to external cloud model?</h3>
+          <p>
+            You are switching from local inference to {pendingCloudSwitch.model.name} (
+            {pendingCloudSwitch.provider}) while Strict ZDR privacy mode is active.
+            Future prompts will be sent to this external provider (only OpenRouter with
+            Zero Data Retention enforcement is permitted under Strict ZDR).
+          </p>
+          <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.75rem' }}>
+            <button
+              type="button"
+              className="button button-small"
+              onClick={() => {
+                const target = pendingCloudSwitch;
+                setPendingCloudSwitch(null);
+                void commitProviderModel(target.provider, target.model);
+              }}
+            >
+              Confirm cloud switch
+            </button>
+            <button
+              type="button"
+              className="button button-secondary button-small"
+              onClick={() => setPendingCloudSwitch(null)}
+            >
+              Cancel
+            </button>
+          </div>
         </div>
       )}
     </section>
