@@ -1,4 +1,4 @@
-export type StagePanelIconName = 'plus' | 'maximize' | 'search' | 'folder' | 'memory' | 'memory-off' | 'chevron' | 'more' | 'close' | 'workflow' | 'edit' | 'check' | 'save' | 'play';
+export type StagePanelIconName = 'plus' | 'maximize' | 'search' | 'folder' | 'memory' | 'memory-off' | 'shield' | 'chevron' | 'more' | 'close' | 'workflow' | 'edit' | 'check' | 'save' | 'play';
 
 export default function StagePanelIcon({ name }: { name: StagePanelIconName }): JSX.Element {
   if (name === 'plus') {
@@ -69,6 +69,24 @@ export default function StagePanelIcon({ name }: { name: StagePanelIconName }): 
         <path d="M4.5 5.5v6c0 1.38 3.36 2.5 7.5 2.5s7.5-1.12 7.5-2.5v-6" />
         <path d="M4.5 11.5v6c0 1.38 3.36 2.5 7.5 2.5s7.5-1.12 7.5-2.5v-6" />
         <path d="m4 4 16 16" strokeWidth="2.4" />
+      </svg>
+    );
+  }
+
+  if (name === 'shield') {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+        data-icon="shield"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        style={{ fill: 'none' }}
+      >
+        <path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" />
       </svg>
     );
   }

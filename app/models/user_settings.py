@@ -101,6 +101,10 @@ class UserSettingsBase(BaseModel):
         default_factory=AgentPermissionsSettings,
         description="Agent tool approval settings",
     )
+    privacy_mode: Literal["standard", "strict_zdr", "local_only"] = Field(
+        default="standard",
+        description="Workspace privacy posture: standard, strict_zdr, or local_only",
+    )
 
 
 class UserSettingsCreate(UserSettingsBase):
@@ -131,6 +135,7 @@ class UserSettingsUpdate(BaseModel):
     backup_providers: list[dict[str, Any]] | None = None
     ui_preferences: dict[str, Any] | None = None
     agent_permissions: AgentPermissionsSettings | None = None
+    privacy_mode: Literal["standard", "strict_zdr", "local_only"] | None = None
 
 
 class UserSettingsResponse(UserSettingsBase):
