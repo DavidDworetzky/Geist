@@ -23,6 +23,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.params import Param
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
@@ -95,18 +96,36 @@ def _get_voice_orchestrator() -> Any | None:
         return None
 
 
+def _unwrap_param(value: Any) -> Any:
+    """Unwrap FastAPI Query/Param default objects when endpoints are called directly in tests."""
+    return value.default if isinstance(value, Param) else value
+
+
+def _create_voice_agent(
+    agent_context: AgentContext | None,
+    overrides: AgentConfigRequest,
+) -> BaseAgent:
+    """Create a voice agent, building default context on the same worker thread."""
+    context = agent_context if agent_context is not None else get_default_agent_context()
+    return UserSettingsService.create_agent_from_default_workspace(context, overrides)
+
+
 async def get_agent_for_session(
     agent_type: str,
-    agent_context: AgentContext,
+    agent_context: AgentContext | None = None,
     max_tokens: int | None = None,
     temperature: float | None = None,
     top_p: float | None = None,
 ) -> BaseAgent:
     """Get or create an agent for the voice session.
 
+    When ``agent_context`` is omitted, both ``get_default_agent_context()`` and
+    ``UserSettingsService.create_agent_from_default_workspace()`` execute in the
+    same threadpool worker to avoid cross-thread handoff of ORM/session state.
+
     Args:
         agent_type: Type of agent (``"online"`` or ``"local"``).
-        agent_context: Agent context.
+        agent_context: Optional pre-built agent context.
         max_tokens: Optional max tokens override.
         temperature: Optional temperature override.
         top_p: Optional top-p override.
@@ -121,10 +140,7 @@ async def get_agent_for_session(
         top_p=top_p,
     )
 
-    agent = await run_in_threadpool(
-        UserSettingsService.create_agent_from_default_workspace, agent_context, overrides
-    )
-    return agent
+    return await run_in_threadpool(_create_voice_agent, agent_context, overrides)
 
 
 def _build_provider_kwargs(
@@ -271,7 +287,9 @@ async def voice_stream_websocket(
     enable_tools: bool = Query(True, description="Enable tool orchestration for voice turns"),
     tts_provider: str = Query(
         "sesame",
-        description="TTS provider (sesame, openai, kokoro, kokoro_pytorch, qwen3, magpie, or cosyvoice2)",
+        description=(
+            "TTS provider (sesame, openai, kokoro, kokoro_pytorch, qwen3, magpie, or cosyvoice2)"
+        ),
     ),
     tts_model: str | None = Query(None, description="TTS model ID override"),
     tts_voice: str | None = Query(None, description="TTS voice override"),
@@ -293,6 +311,19 @@ async def voice_stream_websocket(
 
     from app.services.voice_session import VoiceSessionService
 
+    agent_type = _unwrap_param(agent_type)
+    stt_provider = _unwrap_param(stt_provider)
+    stt_model = _unwrap_param(stt_model)
+    stt_language = _unwrap_param(stt_language)
+    vad_provider = _unwrap_param(vad_provider)
+    enable_tools = bool(_unwrap_param(enable_tools))
+    tts_provider = _unwrap_param(tts_provider)
+    tts_model = _unwrap_param(tts_model)
+    tts_voice = _unwrap_param(tts_voice)
+    tts_language = _unwrap_param(tts_language)
+    tts_instruct = _unwrap_param(tts_instruct)
+    tts_speed = _unwrap_param(tts_speed)
+
     logger.info(
         "Voice WebSocket connection attempt: "
         "session_id=%s, agent_type=%s, stt=%s, stt_model=%s, stt_lang=%s, "
@@ -309,19 +340,6 @@ async def voice_stream_websocket(
     )
     await websocket.accept()
     logger.info("Voice WebSocket accepted: session_id=%s, agent_type=%s", session_id, agent_type)
-
-    if not _acquire_voice_stream_slot():
-        await websocket.send_json(
-            {
-                "type": "error",
-                "message": (
-                    "Maximum concurrent voice sessions reached. "
-                    "End an active voice session and retry."
-                ),
-            }
-        )
-        await websocket.close(code=1013)
-        return
 
     voice_service: VoiceSessionService | None = None
     stop_requested: bool = False
@@ -377,9 +395,21 @@ async def voice_stream_websocket(
         except Exception:
             logger.debug("Partial STT unavailable", exc_info=True)
 
+    if not _acquire_voice_stream_slot():
+        await websocket.send_json(
+            {
+                "type": "error",
+                "message": (
+                    "Maximum concurrent voice sessions reached. "
+                    "End an active voice session and retry."
+                ),
+            }
+        )
+        await websocket.close(code=1013)
+        return
+
     try:
-        agent_context = await run_in_threadpool(get_default_agent_context)
-        agent = await get_agent_for_session(agent_type=agent_type, agent_context=agent_context)
+        agent = await get_agent_for_session(agent_type=agent_type)
 
         provider_kwargs = _build_provider_kwargs(
             stt_provider=stt_provider,
@@ -442,7 +472,7 @@ async def voice_stream_websocket(
                     if response_task is not None and not response_task.done():
                         continue
                     audio_chunk = data["bytes"]
-                    voice_service.add_audio_chunk(audio_chunk)
+                    await run_in_threadpool(voice_service.add_audio_chunk, audio_chunk)
                     if voice_service.check_phrase_boundary():
                         await cancel_turn()
                         audio = voice_service.take_audio()
@@ -502,20 +532,31 @@ async def voice_upload(
     tts_speed: float | None = Query(None),
 ) -> dict[str, Any]:
     """HTTP fallback endpoint for voice interaction."""
+    agent_type = _unwrap_param(agent_type)
+    stt_provider = _unwrap_param(stt_provider)
+    stt_model = _unwrap_param(stt_model)
+    stt_language = _unwrap_param(stt_language)
+    vad_provider = _unwrap_param(vad_provider)
+    tts_provider = _unwrap_param(tts_provider)
+    tts_model = _unwrap_param(tts_model)
+    tts_voice = _unwrap_param(tts_voice)
+    tts_language = _unwrap_param(tts_language)
+    tts_instruct = _unwrap_param(tts_instruct)
+    tts_speed = _unwrap_param(tts_speed)
+
+    voice_service = None
     if not _acquire_voice_stream_slot():
         raise HTTPException(
             status_code=503,
             detail="Maximum concurrent voice sessions reached. Retry after an active session ends.",
         )
 
-    voice_service = None
     try:
         import numpy as np
 
         from app.services.voice_session import VoiceSessionService
 
-        agent_context = await run_in_threadpool(get_default_agent_context)
-        agent = await get_agent_for_session(agent_type, agent_context)
+        agent = await get_agent_for_session(agent_type=agent_type)
 
         provider_kwargs = _build_provider_kwargs(
             stt_provider=stt_provider,
@@ -546,16 +587,19 @@ async def voice_upload(
         full_text = ""
         audio_chunks = []
 
-        async for response in voice_service.process_with_agent(
-            transcript=transcript,
-            chat_id=session_id,
-            system_prompt=DEFAULT_PROMPT,
-            use_streaming=False,
-        ):
-            if response["type"] == "text_complete":
-                full_text = response["text"]
-            elif response["type"] == "audio_chunk":
-                audio_chunks.append(response["audio"])
+        async with aclosing(
+            voice_service.process_with_agent(
+                transcript=transcript,
+                chat_id=session_id,
+                system_prompt=DEFAULT_PROMPT,
+                use_streaming=False,
+            )
+        ) as responses:
+            async for response in responses:
+                if response["type"] == "text_complete":
+                    full_text = response["text"]
+                elif response["type"] == "audio_chunk":
+                    audio_chunks.append(response["audio"])
 
         combined_audio = b"".join(audio_chunks)
         audio_base64 = base64.b64encode(combined_audio).decode()

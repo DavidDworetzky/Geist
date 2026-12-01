@@ -311,12 +311,101 @@ def test_voice_stream_and_upload_concurrency_slot_caps(monkeypatch: pytest.Monke
         assert response.status_code == 503
 
         # WebSocket /stream sends error JSON and closes with 1013.
+        from starlette.websockets import WebSocketDisconnect
+
         with client.websocket_connect("/api/v1/voice/stream?session_id=1") as ws:
             msg = ws.receive_json()
             assert msg["type"] == "error"
             assert "Maximum concurrent voice sessions" in msg["message"]
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_json()
+            assert closed.value.code == 1013
     finally:
         voice_endpoint._release_voice_stream_slot()
+
+
+@pytest.mark.asyncio
+async def test_get_agent_for_session_builds_context_and_agent_on_same_worker_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Context lookup and workspace agent creation execute in one worker thread, off the loop."""
+    loop_thread = threading.get_ident()
+    observed: dict[str, int] = {}
+    sentinel_context = object()
+    sentinel_agent = object()
+
+    def fake_context():
+        observed["context"] = threading.get_ident()
+        return sentinel_context
+
+    def fake_create(context, overrides):
+        assert context is sentinel_context
+        observed["create"] = threading.get_ident()
+        return sentinel_agent
+
+    monkeypatch.setattr(voice_endpoint, "get_default_agent_context", fake_context)
+    monkeypatch.setattr(
+        voice_endpoint.UserSettingsService,
+        "create_agent_from_default_workspace",
+        staticmethod(fake_create),
+    )
+
+    agent = await voice_endpoint.get_agent_for_session(agent_type="local")
+    assert agent is sentinel_agent
+    assert observed["context"] == observed["create"]
+    assert observed["context"] != loop_thread
+
+
+def test_voice_stream_offloads_add_audio_chunk_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Voice WebSocket offloads add_audio_chunk (and neural VAD) off the event loop thread."""
+    app = FastAPI()
+    app.include_router(voice_endpoint.router, prefix="/api/v1/voice")
+    recorded_threads: list[int] = []
+    event_loop_threads: list[int] = []
+
+    class ThreadRecordingVoiceService:
+        def __init__(self, **kwargs) -> None:
+            self.sample_rate = 16000
+            self.buffered_samples = 0
+            self.audio_buffer: list[np.ndarray] = []
+
+        def add_audio_chunk(self, chunk: bytes) -> None:
+            recorded_threads.append(threading.get_ident())
+
+        def check_phrase_boundary(self) -> bool:
+            return False
+
+        def cancel_active_turn(self) -> None:
+            return
+
+        def reset(self) -> None:
+            return
+
+        def close(self) -> None:
+            return
+
+    async def fake_get_agent(*args, **kwargs):
+        event_loop_threads.append(threading.get_ident())
+        return MagicMock()
+
+    monkeypatch.setattr(voice_endpoint, "get_agent_for_session", fake_get_agent)
+    monkeypatch.setattr(voice_endpoint, "_get_voice_orchestrator", lambda: None)
+    monkeypatch.setattr(
+        "app.services.voice_session.VoiceSessionService", ThreadRecordingVoiceService
+    )
+
+    client = TestClient(app)
+    with client.websocket_connect("/api/v1/voice/stream?session_id=1&enable_tools=false") as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        ws.send_bytes((np.ones(1600, dtype=np.int16) * 500).tobytes())
+        ws.send_json({"type": "stop"})
+        assert ws.receive_json() == {"type": "stopped"}
+
+    assert len(recorded_threads) == 1
+    assert len(event_loop_threads) == 1
+    assert recorded_threads[0] != event_loop_threads[0]
 
 
 def test_local_live_voice_relay_slot_cap(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -6,8 +6,6 @@ import logging
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from adapters.inert_adapter import InertAdapter
 from adapters.shared_model_cache import SharedModel, get_shared_model
 from app.services.local_models import LocalModelManager, get_local_model_manager
@@ -136,6 +134,7 @@ class TransformersWhisperAdapter(InertAdapter):
         Returns:
             Transcribed text string.
         """
+        import numpy as np
         import torch
 
         self.load()
