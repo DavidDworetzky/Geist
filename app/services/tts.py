@@ -6,21 +6,27 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import sys
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, cast
 
+from adapters.shared_model_cache import SharedModel, get_shared_model
 from app.services.voice_catalog import (
+    DEFAULT_COSYVOICE2_MODEL,
     DEFAULT_KOKORO_TTS_MODEL,
     DEFAULT_QWEN3_TTS_MODEL,
     KOKORO_DEFAULT_VOICE,
+    KOKORO_LANG_CODES,
     KOKORO_MLX_ARTIFACT_ID,
+    KOKORO_PYTORCH_PROVIDER,
     MAGPIE_ARTIFACT_ID,
     MAGPIE_TTS_MODEL,
     QWEN3_MLX_ARTIFACT_ID,
     SUPPORTED_TTS_PROVIDERS,
+    allowed_voices_for_tts_model,
 )
 from app.services.voice_catalog import (
     get_supported_tts_providers as get_supported_tts_providers,
@@ -569,47 +575,353 @@ class MagpieTTSProvider(TTSProvider):
         return self._sample_rate
 
 
+class KokoroPyTorchTTSProvider(TTSProvider):
+    """Cross-platform Kokoro-82M provider through the pip ``kokoro`` runtime (CPU/CUDA).
+
+    Lightweight enough for CPU; streams audio per text segment as the
+    pipeline produces it. The pipeline is shared across sessions via
+    ``adapters.shared_model_cache``.
+    """
+
+    def __init__(
+        self,
+        voice: str = KOKORO_DEFAULT_VOICE,
+        language: str = "en",
+        speed: float = 1.0,
+        device: str | None = None,
+    ) -> None:
+        """Initialize the PyTorch Kokoro provider with allowlist validation.
+
+        Args:
+            voice: Allowlisted Kokoro voice identifier (never a filesystem path or blend).
+            language: Supported language code from ``KOKORO_LANG_CODES``.
+            speed: Speech speed multiplier in ``[0.5, 2.0]``.
+            device: Optional PyTorch device override (e.g. ``"cpu"`` or ``"cuda"``).
+        """
+        # KPipeline treats voice strings ending in ".pt" as local paths it
+        # torch.loads, and comma-separated strings as blends, so only the
+        # published voice ids may reach it.
+        allowed_voices = allowed_voices_for_tts_model(
+            KOKORO_PYTORCH_PROVIDER, DEFAULT_KOKORO_TTS_MODEL
+        )
+        if voice not in allowed_voices:
+            raise ValueError(
+                f"Voice '{voice}' is not a supported Kokoro voice. "
+                f"Supported voices: {allowed_voices}"
+            )
+        if language.lower() not in KOKORO_LANG_CODES:
+            raise ValueError(
+                f"Language '{language}' is not supported by Kokoro. "
+                f"Supported languages: {sorted(KOKORO_LANG_CODES)}"
+            )
+        if not 0.5 <= speed <= 2.0:
+            raise ValueError("Kokoro speed must be between 0.5 and 2.0")
+        self.voice = voice
+        self.language = language.lower()
+        self.speed = speed
+        self.device = device
+        self._shared: SharedModel | None = None
+        self._sample_rate = 24000
+        self.logger = logging.getLogger(__name__)
+
+    def _load_pipeline(self, lang_code: str) -> Any:
+        try:
+            from kokoro import KPipeline
+        except ImportError as error:
+            raise RuntimeError(
+                f"The {KOKORO_PYTORCH_PROVIDER} TTS provider requires the optional "
+                "'kokoro' package (pip install kokoro==0.9.4). Install it or "
+                "select another tts_provider. "
+                f"Import failed with: {error}"
+            ) from error
+
+        self.logger.info("Initializing Kokoro PyTorch TTS (lang_code=%s)", lang_code)
+        return KPipeline(
+            lang_code=lang_code, repo_id=DEFAULT_KOKORO_TTS_MODEL, device=self.device
+        )
+
+    def _ensure_initialized(self) -> None:
+        if self._shared is not None:
+            return
+
+        lang_code = KOKORO_LANG_CODES[self.language]
+        self._shared = get_shared_model(
+            (KOKORO_PYTORCH_PROVIDER, lang_code, self.device),
+            lambda: self._load_pipeline(lang_code),
+        )
+
+    @staticmethod
+    def _segment_audio(item: Any) -> torch.Tensor:
+        import numpy as np
+        import torch
+
+        audio = getattr(item, "audio", None)
+        if audio is None and isinstance(item, tuple | list) and len(item) >= 3:
+            audio = item[2]
+        if audio is None:
+            raise RuntimeError("Kokoro pipeline returned a segment with no audio")
+        if isinstance(audio, np.ndarray):
+            audio = torch.from_numpy(audio)
+        return cast(torch.Tensor, audio.detach().cpu().float().squeeze())
+
+    def _segments(self, text: str) -> Iterator[torch.Tensor]:
+        self._ensure_initialized()
+        shared = self._shared
+        if shared is None:
+            raise RuntimeError("Kokoro TTS pipeline failed to initialize")
+
+        # Lock per segment so a slow consumer never stalls other sessions.
+        with shared.lock:
+            results = iter(shared.model(text, voice=self.voice, speed=self.speed))
+        try:
+            while True:
+                with shared.lock:
+                    item = next(results, None)
+                if item is None:
+                    return
+                yield self._segment_audio(item)
+        finally:
+            close = getattr(results, "close", None)
+            if callable(close):
+                with shared.lock:
+                    close()
+
+    def synthesize(self, text: str, speaker: int = 0) -> torch.Tensor:
+        """Synthesize speech from text by concatenating Kokoro segments."""
+        del speaker
+        import torch
+
+        segments = list(self._segments(text))
+        if not segments:
+            return torch.zeros(0)
+        return torch.cat(segments)
+
+    def synthesize_streaming(
+        self, text: str, speaker: int = 0, chunk_size_ms: int = 100
+    ) -> Iterator[bytes]:
+        """Stream 16-bit mono PCM chunks per Kokoro text segment."""
+        del speaker
+        import numpy as np
+
+        chunk_samples = int(self._sample_rate * chunk_size_ms / 1000)
+
+        for segment in self._segments(text):
+            audio_np = np.clip(segment.numpy(), -1.0, 1.0)
+            audio_int16 = (audio_np * 32767).astype(np.int16)
+            for i in range(0, len(audio_int16), chunk_samples):
+                yield audio_int16[i : i + chunk_samples].tobytes()
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+
+class CosyVoice2TTSProvider(TTSProvider):
+    """Experimental TTS provider using CosyVoice2 with native low-latency streaming.
+
+    Requires the optional ``cosyvoice`` package from the FunAudioLLM/CosyVoice
+    repository (intentionally undeclared in ``pyproject.toml``). Because
+    CosyVoice2-0.5B is zero-shot, the reference voice comes exclusively from
+    server environment variables (``COSYVOICE2_PROMPT_AUDIO`` and
+    ``COSYVOICE2_PROMPT_TEXT``), never from client input. Falls back to
+    pretrained speaker ids when the loaded model ships any.
+    """
+
+    def __init__(
+        self,
+        model: str = DEFAULT_COSYVOICE2_MODEL,
+        voice: str = "default",
+        speed: float = 1.0,
+        sample_rate: int = 24000,
+    ) -> None:
+        """Initialize the CosyVoice2 TTS provider.
+
+        Args:
+            model: Allowlisted CosyVoice2 model identifier.
+            voice: Optional pretrained speaker id when the model ships SFT speakers.
+            speed: Speech speed multiplier.
+            sample_rate: Fallback output sample rate before engine initialization.
+        """
+        self.model = model
+        self.voice = voice
+        self.speed = speed
+        self._sample_rate = sample_rate
+        self._shared: SharedModel | None = None
+        self._prompt_speech: torch.Tensor | None = None
+        self._prompt_text: str | None = None
+        self.logger = logging.getLogger(__name__)
+
+    def _ensure_initialized(self) -> None:
+        if self._shared is not None:
+            return
+
+        try:
+            from cosyvoice.cli.cosyvoice import CosyVoice2
+        except ImportError as error:
+            raise RuntimeError(
+                "The cosyvoice2 TTS provider requires the optional 'cosyvoice' "
+                "package from the FunAudioLLM/CosyVoice repository and is "
+                "experimental. Install it or select another tts_provider. "
+                f"Import failed with: {error}"
+            ) from error
+
+        from huggingface_hub import snapshot_download
+
+        def load_engine() -> Any:
+            self.logger.info("Initializing CosyVoice2 TTS: %s", self.model)
+            return CosyVoice2(snapshot_download(self.model))
+
+        self._shared = get_shared_model(("cosyvoice2", self.model), load_engine)
+        self._sample_rate = int(getattr(self._shared.model, "sample_rate", self._sample_rate))
+        self._load_prompt_voice()
+
+    def _load_prompt_voice(self) -> None:
+        """Load the server-configured reference voice for zero-shot synthesis."""
+        prompt_audio = os.getenv("COSYVOICE2_PROMPT_AUDIO")
+        prompt_text = os.getenv("COSYVOICE2_PROMPT_TEXT")
+        if not prompt_audio or not prompt_text:
+            return
+
+        import torch
+        import torchaudio
+
+        waveform, source_rate = torchaudio.load(prompt_audio)
+        waveform = torch.mean(waveform, dim=0, keepdim=True)
+        if source_rate != 16000:
+            waveform = torchaudio.functional.resample(waveform, source_rate, 16000)
+        self._prompt_speech = waveform
+        self._prompt_text = prompt_text
+
+    def _stream_outputs(self, text: str, stream: bool) -> Iterator[torch.Tensor]:
+        self._ensure_initialized()
+        shared = self._shared
+        if shared is None:
+            raise RuntimeError("CosyVoice2 engine failed to initialize")
+        engine = shared.model
+
+        with shared.lock:
+            if self._prompt_speech is not None and self._prompt_text is not None:
+                outputs = iter(
+                    engine.inference_zero_shot(
+                        text,
+                        self._prompt_text,
+                        self._prompt_speech,
+                        stream=stream,
+                        speed=self.speed,
+                    )
+                )
+            else:
+                available = []
+                if hasattr(engine, "list_available_spks"):
+                    available = list(engine.list_available_spks() or [])
+                if not available:
+                    raise RuntimeError(
+                        "CosyVoice2-0.5B has no pretrained speakers; configure "
+                        "COSYVOICE2_PROMPT_AUDIO and COSYVOICE2_PROMPT_TEXT with a "
+                        "reference voice sample for zero-shot synthesis."
+                    )
+                spk_id = self.voice if self.voice in available else available[0]
+                outputs = iter(engine.inference_sft(text, spk_id, stream=stream, speed=self.speed))
+
+        try:
+            while True:
+                with shared.lock:
+                    output = next(outputs, None)
+                if output is None:
+                    return
+                speech = output["tts_speech"] if isinstance(output, dict) else output
+                yield cast("torch.Tensor", speech.detach().cpu().float().squeeze())
+        finally:
+            close = getattr(outputs, "close", None)
+            if callable(close):
+                with shared.lock:
+                    close()
+
+    def synthesize(self, text: str, speaker: int = 0) -> torch.Tensor:
+        """Synthesize speech from text using CosyVoice2."""
+        del speaker
+        import torch
+
+        segments = list(self._stream_outputs(text, stream=False))
+        if not segments:
+            return torch.zeros(0)
+        return torch.cat(segments)
+
+    def synthesize_streaming(
+        self, text: str, speaker: int = 0, chunk_size_ms: int = 100
+    ) -> Iterator[bytes]:
+        """Stream native incremental PCM chunks from CosyVoice2."""
+        del speaker, chunk_size_ms
+        import numpy as np
+
+        for segment in self._stream_outputs(text, stream=True):
+            audio_np = np.clip(segment.numpy(), -1.0, 1.0)
+            audio_int16 = (audio_np * 32767).astype(np.int16)
+            yield audio_int16.tobytes()
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+
 def create_tts_provider(provider_type: str = "sesame", **kwargs) -> TTSProvider:
     """
     Factory function to create TTS provider.
 
     Args:
-        provider_type: Type of provider ("sesame", "openai", "kokoro", "qwen3", or "magpie")
+        provider_type: Type of provider ("sesame", "openai", "kokoro",
+            "kokoro_pytorch", "qwen3", "magpie", or "cosyvoice2")
         **kwargs: Provider-specific arguments
 
     Returns:
         TTSProvider: Initialized TTS provider
     """
-    if provider_type.lower() == "sesame":
+    normalized = provider_type.lower()
+    if normalized == "sesame":
         import torch
 
         device = kwargs.get("device", "cuda" if torch.cuda.is_available() else "cpu")
         return SesameTTSProvider(device=device)
-    elif provider_type.lower() == "openai":
+    elif normalized == "openai":
         api_key = kwargs.get("api_key")
         if not api_key:
             raise ValueError("api_key required for OpenAI TTS provider")
         model = _validate_tts_model("openai", kwargs.get("model", "gpt-4o-mini-tts"))
         voice = kwargs.get("voice", "alloy")
         return OpenAITTSProvider(api_key=api_key, model=model, voice=voice)
-    elif provider_type.lower() == "kokoro":
+    elif normalized == "kokoro":
         return KokoroMLXTTSProvider(
             model=_validate_tts_model("kokoro", kwargs.get("model", DEFAULT_KOKORO_TTS_MODEL)),
             voice=kwargs.get("voice", KOKORO_DEFAULT_VOICE),
             language=kwargs.get("language", "a"),
             speed=float(kwargs.get("speed", 1.0)),
         )
-    elif provider_type.lower() in {"qwen", "qwen3"}:
+    elif normalized == KOKORO_PYTORCH_PROVIDER:
+        _validate_tts_model(KOKORO_PYTORCH_PROVIDER, kwargs.get("model", DEFAULT_KOKORO_TTS_MODEL))
+        return KokoroPyTorchTTSProvider(
+            voice=kwargs.get("voice", KOKORO_DEFAULT_VOICE),
+            language=kwargs.get("language", "en"),
+            speed=float(kwargs.get("speed", 1.0)),
+            device=kwargs.get("device"),
+        )
+    elif normalized in {"qwen", "qwen3"}:
         return Qwen3MLXTTSProvider(
             model=_validate_tts_model("qwen3", kwargs.get("model", DEFAULT_QWEN3_TTS_MODEL)),
             voice=kwargs.get("voice", "Aiden"),
             language=kwargs.get("language", "English"),
         )
-    elif provider_type.lower() == "magpie":
+    elif normalized == "magpie":
         return MagpieTTSProvider(
             model=_validate_tts_model("magpie", kwargs.get("model", MAGPIE_TTS_MODEL)),
             voice=kwargs.get("voice", "John"),
             language=kwargs.get("language", "en-US"),
+        )
+    elif normalized == "cosyvoice2":
+        return CosyVoice2TTSProvider(
+            model=_validate_tts_model("cosyvoice2", kwargs.get("model", DEFAULT_COSYVOICE2_MODEL)),
+            voice=kwargs.get("voice", "default"),
+            speed=float(kwargs.get("speed", 1.0)),
+            sample_rate=int(kwargs.get("sample_rate", 24000)),
         )
     else:
         raise ValueError(f"Unknown TTS provider: {provider_type}")
