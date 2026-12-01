@@ -23,6 +23,7 @@ export type PrivacyMode = 'standard' | 'strict_zdr' | 'local_only';
 export interface AgentPermissions {
   mode: AgentPermissionMode;
   always_allow: string[];
+  disabled_tools?: string[];
 }
 
 export interface UserSettings {
@@ -209,6 +210,10 @@ export function UserSettingsProvider({ children }: { children: ReactNode }): JSX
     </UserSettingsContext.Provider>
   );
 }
+
+export const useOptionalUserSettings = (): UseUserSettingsReturn | null => {
+  return useContext(UserSettingsContext);
+};
 
 export const useUserSettings = (): UseUserSettingsReturn => {
   const context = useContext(UserSettingsContext);

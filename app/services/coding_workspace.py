@@ -25,9 +25,13 @@ class CodingWorkspace:
         self.environment = environment
         root = configured_workspace_root()
         if isinstance(environment, DockerExecutionEnvironment) and environment.workspace != root:
-            raise ValueError("Construct the execution environment with the configured workspace root")
+            raise ValueError(
+                "Construct the execution environment with the configured workspace root"
+            )
         if isinstance(environment, LocalExecutionEnvironment) and environment.workdir != root:
-            raise ValueError("Construct the execution environment with the configured workspace root")
+            raise ValueError(
+                "Construct the execution environment with the configured workspace root"
+            )
         self.files = WorkspaceFileAdapter(root) if root else None
         self.sessions = None
         self.namespace = ""
@@ -40,14 +44,19 @@ class CodingWorkspace:
 
     @property
     def available(self) -> bool:
+        if isinstance(self.environment, DockerExecutionEnvironment):
+            if self.environment.is_available():
+                return True
+            return self.files is not None
         return self.sessions is not None or self.files is not None
 
     @property
     def requires_per_call_approval(self) -> bool:
-        return self.sessions is None or bool(
-            isinstance(self.environment, DockerExecutionEnvironment)
-            and self.environment.has_host_access
-        )
+        if isinstance(self.environment, DockerExecutionEnvironment):
+            if not self.environment.is_available():
+                return True
+            return self.environment.has_host_access
+        return self.sessions is None
 
     def scope(self, context: ToolContext) -> str:
         identity = (
@@ -61,12 +70,17 @@ class CodingWorkspace:
     ) -> Any:
         if operation not in {"list_files", "read_file", "search_text", "write_file", "edit_file"}:
             raise ValueError("Unsupported workspace operation")
-        if self.sessions is None:
+        use_container_session = self.sessions is not None and (
+            not isinstance(self.environment, DockerExecutionEnvironment)
+            or self.environment.is_available()
+        )
+        if not use_container_session:
             if self.files is None:
                 raise WorkspaceOperationError(
                     "Select an explicit GEIST_WORKSPACE_ROOT to use host file tools."
                 )
             return getattr(self.files, operation)(**arguments)
+        assert self.sessions is not None
         # Send the same standard-library adapter over stdin; large edits never
         # become shell arguments, and model input is decoded strictly as JSON.
         source = Path(workspace_file_adapter.__file__).read_text(encoding="utf-8")

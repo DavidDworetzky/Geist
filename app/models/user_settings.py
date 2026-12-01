@@ -18,8 +18,12 @@ from agents.models.tool_calling import (
 )
 
 
-class AgentPermissionsSettings(BaseModel):
-    """User-configurable approval posture for agentic tool execution."""
+class AgentPermissionsUpdate(BaseModel):
+    """Writable agent approval settings accepted on generic user-settings updates.
+
+    ``disabled_tools`` is intentionally omitted here so saving Settings never
+    overwrites tool toggles managed via ``PUT /agent/tools/{tool_name}``.
+    """
 
     mode: PermissionMode = Field(
         default=PERMISSION_MODE_DEFAULT,
@@ -36,6 +40,20 @@ class AgentPermissionsSettings(BaseModel):
         default=[],
         max_length=MAX_ALWAYS_ALLOWED_TOOLS,
         description="Eligible static built-in tool names that skip approval; runtime-discovered tools and mandatory fresh-approval tools cannot redeem these grants",
+    )
+
+
+class AgentPermissionsSettings(AgentPermissionsUpdate):
+    """User-configurable approval posture and read-only disabled-tool state."""
+
+    disabled_tools: list[
+        Annotated[
+            str, Field(min_length=1, max_length=MAX_PERMISSION_TOOL_NAME_LENGTH, pattern=r"\S")
+        ]
+    ] = Field(
+        default=[],
+        max_length=MAX_ALWAYS_ALLOWED_TOOLS,
+        description="User-facing tool names explicitly disabled in the Tools catalogue",
     )
 
 
@@ -134,7 +152,7 @@ class UserSettingsUpdate(BaseModel):
     default_presence_penalty: float | None = None
     backup_providers: list[dict[str, Any]] | None = None
     ui_preferences: dict[str, Any] | None = None
-    agent_permissions: AgentPermissionsSettings | None = None
+    agent_permissions: AgentPermissionsUpdate | None = None
     privacy_mode: Literal["standard", "strict_zdr", "local_only"] | None = None
 
 
