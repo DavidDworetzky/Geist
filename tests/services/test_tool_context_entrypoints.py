@@ -9,6 +9,7 @@ is only allowed for read-only catalogue listings.
 import ast
 from pathlib import Path
 
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CATALOG_RUN_IDS = {"catalog", "mcp-catalog"}
 BUILDER_FILE = Path("app/services/agent_permissions.py")
