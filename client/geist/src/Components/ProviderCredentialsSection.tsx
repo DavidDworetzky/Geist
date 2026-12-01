@@ -50,9 +50,9 @@ const ProviderCredentialsSection: React.FC = () => {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.detail || `Failed to load provider credentials (${response.status})`);
       }
-      const data: ProviderCredentialsListResponse = await response.json();
-      setStorageBackend(data.storage_backend);
-      setProviders(data.providers);
+      const data: Partial<ProviderCredentialsListResponse> = await response.json();
+      setStorageBackend(data?.storage_backend || 'unavailable');
+      setProviders(Array.isArray(data?.providers) ? data.providers : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load provider credentials');
     } finally {

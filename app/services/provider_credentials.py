@@ -251,8 +251,9 @@ class MasterKeyVaultBackend:
         )
         temp_path = Path(temp_name)
         try:
-            if os.name != "nt":
-                os.fchmod(descriptor, 0o600)
+            fchmod = getattr(os, "fchmod", None)
+            if os.name != "nt" and callable(fchmod):
+                fchmod(descriptor, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 handle.write(payload)
             os.replace(temp_path, self._vault_path)
@@ -458,8 +459,11 @@ class WindowsDPAPIBackend:
         class DataBlob(ctypes.Structure):
             _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
-        crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            raise RuntimeError("Windows DPAPI is unavailable on this platform")
+        crypt32 = windll.crypt32
+        kernel32 = windll.kernel32
         buf = ctypes.create_string_buffer(data, len(data))
         in_blob = DataBlob(len(data), buf)
         out_blob = DataBlob()
