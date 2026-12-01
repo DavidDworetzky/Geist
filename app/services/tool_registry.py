@@ -127,12 +127,15 @@ class WorkspaceSearchArguments(StrictToolArguments):
     path: str = Field(default="", max_length=1024)
     pattern: str = Field(default="*", min_length=1, max_length=256)
     case_sensitive: bool = False
+    is_regex: bool = False
+    context_lines: int = Field(default=0, ge=0, le=10)
     limit: int = Field(default=100, ge=1, le=500)
 
 
 class WorkspaceWriteArguments(StrictToolArguments):
     path: str = Field(min_length=1, max_length=1024)
     content: str = Field(max_length=200_000)
+    expected_sha256: str | None = Field(default=None, max_length=64)
 
 
 class WorkspaceEditArguments(StrictToolArguments):
@@ -140,6 +143,17 @@ class WorkspaceEditArguments(StrictToolArguments):
     old_text: str = Field(min_length=1, max_length=100_000)
     new_text: str = Field(max_length=100_000)
     expected_replacements: int = Field(default=1, ge=1, le=100)
+    expected_sha256: str | None = Field(default=None, max_length=64)
+
+
+class WorkspaceGitStatusArguments(StrictToolArguments):
+    pass
+
+
+class WorkspaceGitDiffArguments(StrictToolArguments):
+    path: str = Field(default="", max_length=1024)
+    staged: bool = False
+    max_chars: int = Field(default=50_000, ge=1, le=100_000)
 
 
 class EmailSendArguments(StrictToolArguments):
@@ -229,6 +243,7 @@ class ToolRegistry:
         self._definitions: dict[str, ToolDefinition] = {}
         self._sources: list[ToolSource] = []
         self.session_manager: DockerSessionManager | None = None
+        self.coding_workspace: CodingWorkspace | None = None
         self._explicitly_enabled = explicitly_enabled or set()
         self._max_concurrent_executions = max_concurrent_executions
         self._lifecycle_lock = threading.RLock()
@@ -452,6 +467,7 @@ class ToolRegistry:
 
         handler = definition.handler
         assert handler is not None  # guaranteed by ToolDefinition.__post_init__
+        handler_context = replace(context, current_call_id=call.id)
         with self._lifecycle_lock:
             if self._closed:
                 return ToolResult(
@@ -460,7 +476,7 @@ class ToolRegistry:
                     content="Tool execution is stopped",
                     error="tool_execution_stopped",
                 )
-            future = self._executor.submit(handler, context, arguments)
+            future = self._executor.submit(handler, handler_context, arguments)
             self._pending_futures.add(future)
             future.add_done_callback(self._forget_future)
         try:
@@ -495,6 +511,7 @@ class ToolRegistry:
             summary=(output.summary or content[:500])[:500],
             artifacts=output.artifacts,
             error=output.error,
+            preview=output.preview,
         )
 
 
@@ -514,6 +531,7 @@ def build_default_tool_registry(
         execution_environment = create_execution_environment()
         workspace = CodingWorkspace(execution_environment)
         registry.session_manager = workspace.sessions
+        registry.coding_workspace = workspace
     except ValueError as error:
         logger.error("Coding tools disabled: %s", error)
         execution_environment = None
@@ -692,6 +710,17 @@ def build_default_tool_registry(
             summary=f"Found {len(matches)} matching lines",
         )
 
+    def _mutation_preview(result: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "path": result.get("path"),
+            "diff": result.get("diff", ""),
+            "diff_truncated": bool(result.get("diff_truncated", False)),
+            "before_sha256": result.get("before_sha256"),
+            "after_sha256": result.get("after_sha256"),
+            "existed_before": bool(result.get("existed_before", False)),
+            "revertible": bool(result.get("revertible", False)),
+        }
+
     def workspace_write(
         context: ToolContext, arguments: WorkspaceWriteArguments
     ) -> ToolExecutionOutput:
@@ -700,6 +729,7 @@ def build_default_tool_registry(
         return ToolExecutionOutput(
             content=json.dumps(result, ensure_ascii=False),
             summary=f"Wrote {result['path']}",
+            preview=_mutation_preview(result),
         )
 
     def workspace_edit(
@@ -710,6 +740,37 @@ def build_default_tool_registry(
         return ToolExecutionOutput(
             content=json.dumps(result, ensure_ascii=False),
             summary=f"Edited {result['path']} ({result['replacements']} replacement(s))",
+            preview=_mutation_preview(result),
+        )
+
+    def workspace_git_status(
+        context: ToolContext, arguments: WorkspaceGitStatusArguments
+    ) -> ToolExecutionOutput:
+        del arguments
+        assert workspace is not None
+        result = workspace.file_operation(context, "git_status", {})
+        branch = result.get("branch") or "HEAD"
+        entries = result.get("entries") or []
+        summary = (
+            f"Git clean on {branch}"
+            if result.get("clean")
+            else f"Git {branch}: {len(entries)} changed path(s)"
+        )
+        return ToolExecutionOutput(
+            content=json.dumps(result, ensure_ascii=False),
+            summary=summary,
+        )
+
+    def workspace_git_diff(
+        context: ToolContext, arguments: WorkspaceGitDiffArguments
+    ) -> ToolExecutionOutput:
+        assert workspace is not None
+        result = workspace.file_operation(context, "git_diff", arguments.model_dump())
+        target_label = result.get("path") or "workspace"
+        staged_label = " (staged)" if result.get("staged") else ""
+        return ToolExecutionOutput(
+            content=json.dumps(result, ensure_ascii=False),
+            summary=f"Git diff for {target_label}{staged_label}",
         )
 
     def email_send(context: ToolContext, arguments: EmailSendArguments) -> ToolExecutionOutput:
@@ -821,11 +882,41 @@ def build_default_tool_registry(
             name="workspace.search",
             description=(
                 "Search source and text files beneath the coding workspace, like a "
-                "bounded rg/grep using a literal query."
+                "bounded rg/grep. Supports literal or regex mode and optional context lines."
             ),
             arguments_model=WorkspaceSearchArguments,
             handler=workspace_search,
             source_adapter="WorkspaceFileAdapter.search_text",
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="workspace.git_status",
+            description=(
+                "Inspect read-only git branch and working tree status in the coding "
+                "workspace, excluding sensitive credential paths."
+            ),
+            arguments_model=WorkspaceGitStatusArguments,
+            handler=workspace_git_status,
+            side_effect="read",
+            source_adapter="WorkspaceFileAdapter.git_status",
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="workspace.git_diff",
+            description=(
+                "Inspect a read-only unified git diff for the coding workspace or a "
+                "specific relative path, excluding sensitive credential files."
+            ),
+            arguments_model=WorkspaceGitDiffArguments,
+            handler=workspace_git_diff,
+            side_effect="read",
+            source_adapter="WorkspaceFileAdapter.git_diff",
             availability=lambda context: workspace is not None
             and workspace.is_available_for(context),
         )

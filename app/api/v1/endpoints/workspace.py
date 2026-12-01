@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from adapters.workspace_file_adapter import WorkspaceFileAdapter
 from app.security.operator import (
     OperatorCapability,
     OperatorPrincipal,
@@ -98,3 +99,30 @@ def validate_workspace_root_endpoint(
         "workspace_root": resolved,
         "sandbox": describe_native_sandbox_capabilities(),
     }
+
+
+@router.get("/files")
+def list_workspace_files_endpoint(
+    chat_id: int | None = Query(default=None, ge=1),
+    query: str = Query(default="", max_length=256),
+    limit: int = Query(default=100, ge=1, le=500),
+    operator: OperatorPrincipal = Depends(_require_tools_manage),
+) -> dict[str, Any]:
+    """Return bounded, sensitive-filtered file paths in the active workspace for @file autocomplete."""
+    active_root, _source = workspace_root_registry.resolve_workspace_root(
+        operator.workspace_id, chat_id=chat_id
+    )
+    if not active_root:
+        return {"workspace_root": None, "files": []}
+    try:
+        adapter = WorkspaceFileAdapter(active_root)
+        candidates = adapter.list_files(limit=2000 if query.strip() else limit)
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    needle = query.strip().lower()
+    if needle:
+        filtered = [path for path in candidates if needle in path.lower()][:limit]
+    else:
+        filtered = candidates[:limit]
+    return {"workspace_root": active_root, "files": filtered}

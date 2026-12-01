@@ -49,6 +49,7 @@ from app.logging_redaction import install_log_redaction
 from app.loopback_security import install_loopback_security
 from app.models.completion import (
     CompleteTextParams,
+    FileRevertParams,
     InitializeAgentParams,
     RunInstructionParams,
     ToolApprovalParams,
@@ -869,6 +870,31 @@ def create_app(
             "call_id": params.call_id,
             "decision": params.decision,
         }
+
+    @agent_router.post("/runs/{run_id}/revert")
+    def revert_run_file_edits(
+        run_id: str,
+        params: FileRevertParams,
+        operator: OperatorPrincipal = Depends(_require_tool_operator),
+    ):
+        from app.services.file_revert_service import (
+            FileRevertConflictError,
+            file_revert_registry,
+        )
+
+        try:
+            return file_revert_registry.revert(
+                operator.workspace_id,
+                run_id,
+                call_id=params.call_id,
+                force=params.force,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except FileRevertConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     @agent_router.post("/runs/{run_id}/instructions")
     def add_run_instruction(
