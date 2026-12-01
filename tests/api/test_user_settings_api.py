@@ -120,7 +120,7 @@ async def test_compute_update_routes_run_service_off_event_loop(path: str) -> No
 
 def test_settings_routes_cannot_select_a_numeric_owner():
     paths = {route.path for route in router.routes}
-    assert paths == {"/", "/reset", "/agent-config/preview"}
+    assert paths == {"/", "/reset", "/privacy-status", "/agent-config/preview"}
 
 
 @pytest.mark.asyncio
