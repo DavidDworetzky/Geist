@@ -780,6 +780,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         parameter_count="2.4T",
         activated_parameters="71B",
         unsupported_parameters=("n",),
+        aliases=("qwen/qwen4-max-20261115",),
         local=False,
         performance_note=(
             "Stable Alibaba flagship route with optional default-on reasoning, native "
@@ -1083,6 +1084,8 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
     # trillion-parameter load.
     if "qwen3.8-max" in value:
         return get_model_spec("qwen/qwen3.8-max")
+    if "qwen4-max" in value:
+        return get_model_spec("qwen/qwen4-max")
     if "moonshotai/kimi-k2" in value:
         return get_model_spec("kimi-k2.5")
     if "zai-org/glm-5" in value:

@@ -244,6 +244,19 @@ def test_qwen_max_id_variants_route_to_openrouter_not_local_qwen():
         assert spec.local is False
 
 
+@pytest.mark.parametrize(
+    "model_id",
+    ["qwen/qwen4-max-20261115", "qwen4-max", "alibaba/qwen4-max", "Qwen/Qwen4-Max"],
+)
+def test_qwen4_max_variants_never_fall_back_to_a_local_qwen(model_id):
+    spec = infer_model_spec(model_id)
+
+    assert spec is not None
+    assert spec.id == "qwen/qwen4-max"
+    assert spec.provider == "openrouter"
+    assert spec.local is False
+
+
 def test_openrouter_qwen4_max_metadata_is_explicit_and_server_backed():
     qwen = get_model_spec("qwen/qwen4-max")
 
@@ -837,6 +850,8 @@ def test_existing_llama_id_preserves_optimized_runner():
         "qwen/qwen3.8-max",
         "qwen3.8-max",
         "qwen/qwen4-max",
+        "qwen/qwen4-max-20261115",
+        "qwen4-max",
         "qwen/qwen3.8-flash",
         "deepseek/deepseek-v4.1-flash-1017",
         "deepseek/deepseek-v4.1-flash",
@@ -919,6 +934,8 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "qwen/qwen3.8-max",
         "qwen3.8-max",
         "qwen/qwen4-max",
+        "qwen/qwen4-max-20261115",
+        "qwen4-max",
         "qwen/qwen3.8-flash",
         "deepseek/deepseek-v4.1-flash-1017",
         "deepseek/deepseek-v4.1-flash",
