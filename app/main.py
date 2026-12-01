@@ -12,7 +12,7 @@ from typing import Any, cast
 import anyio
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
@@ -67,6 +67,7 @@ from app.security.middleware import OperatorAuthenticationMiddleware
 from app.security.operator import (
     OperatorCapability,
     OperatorPrincipal,
+    get_operator_principal,
     require_operator_capability,
 )
 from app.services.chat_orchestrator import ChatOrchestrator, ChatStreamEvent, RunControlRegistry
@@ -480,6 +481,22 @@ def resolved_agentic_mode(params: CompleteTextParams, user_id: int) -> bool:
     return bool(settings.agentic_mode_enabled)
 
 
+def authorize_requested_workspace_root(params: CompleteTextParams, request: Request) -> None:
+    """Reject completion requests that bind a host workspace root without TOOLS_MANAGE.
+
+    Runs before any streaming response starts so failures surface as plain HTTP errors.
+    """
+    if params.workspace_root is None or not params.workspace_root.strip():
+        return
+    principal = get_operator_principal(request)
+    if not principal.has_capability(OperatorCapability.TOOLS_MANAGE):
+        raise HTTPException(status_code=403, detail="Operator capability is required")
+    try:
+        validate_workspace_root(params.workspace_root)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
 def resolved_workspace_root(
     params: CompleteTextParams,
     chat_id: int | None,
@@ -758,8 +775,9 @@ def create_app(
 
     # Agent routes using agent_router
     @agent_router.post("/complete_text_new")
-    def complete_text_new_agents(params: CompleteTextParams) -> AgentCompletion:
+    def complete_text_new_agents(params: CompleteTextParams, request: Request) -> AgentCompletion:
         """Complete text using new agent architecture (LocalAgent/OnlineAgent)."""
+        authorize_requested_workspace_root(params, request)
         from app.models.user_settings import AgentConfigRequest
 
         # Create agent config overrides from params
@@ -782,11 +800,13 @@ def create_app(
         return run_chat_completion(params, agent=agent)
 
     @agent_router.post("/complete_text")
-    def complete_text_endpoint(params: CompleteTextParams) -> AgentCompletion:
+    def complete_text_endpoint(params: CompleteTextParams, request: Request) -> AgentCompletion:
+        authorize_requested_workspace_root(params, request)
         return run_chat_completion(params)
 
     @agent_router.post("/complete_text_stream")
-    async def complete_text_stream_endpoint(params: CompleteTextParams):
+    async def complete_text_stream_endpoint(params: CompleteTextParams, request: Request):
+        await run_in_threadpool(authorize_requested_workspace_root, params, request)
         return StreamingResponse(
             async_stream_chat_completion(params),
             media_type="text/event-stream",
@@ -795,8 +815,9 @@ def create_app(
 
     @agent_router.post("/complete_text_stream/{session_id}")
     async def update_chat_session_and_stream_complete_text(
-        params: CompleteTextParams, session_id: int
+        params: CompleteTextParams, session_id: int, request: Request
     ):
+        await run_in_threadpool(authorize_requested_workspace_root, params, request)
         return StreamingResponse(
             async_stream_chat_completion(params, chat_id=session_id),
             media_type="text/event-stream",
@@ -804,7 +825,10 @@ def create_app(
         )
 
     @agent_router.post("/complete_text/{session_id}")
-    def update_chat_session_and_complete_text(params: CompleteTextParams, session_id: int):
+    def update_chat_session_and_complete_text(
+        params: CompleteTextParams, session_id: int, request: Request
+    ):
+        authorize_requested_workspace_root(params, request)
         return run_chat_completion(params, chat_id=session_id)
 
     @agent_router.post("/runs/{run_id}/cancel")

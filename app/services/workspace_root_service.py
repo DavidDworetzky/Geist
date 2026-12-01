@@ -92,6 +92,10 @@ def validate_workspace_root(raw_path: str) -> str:
         raise ValueError(
             "Home directory cannot be used directly as a workspace root; choose a project subdirectory"
         )
+    if home_dir is not None and home_dir.is_relative_to(resolved):
+        raise ValueError(
+            "Directories containing the home directory cannot be used as a workspace root"
+        )
 
     lowered_parts = [part.lower() for part in resolved.parts]
     for segment in _SENSITIVE_DIR_SEGMENTS:
@@ -109,6 +113,16 @@ def validate_workspace_root(raw_path: str) -> str:
             )
 
     return resolved_str
+
+
+def _revalidated_root(stored: str | None) -> str | None:
+    """Return a persisted root only if it still passes validation (it may have been swapped)."""
+    if not stored:
+        return None
+    try:
+        return validate_workspace_root(stored)
+    except ValueError:
+        return None
 
 
 class _SuppressInvalidInt:
@@ -247,18 +261,14 @@ class WorkspaceRootRegistry:
         with self._lock:
             self._ensure_loaded_locked()
             stored = self._chats.get((workspace_id, chat_id))
-        if stored and Path(stored).is_dir():
-            return stored
-        return None
+        return _revalidated_root(stored)
 
     def get_default_workspace_root(self, workspace_id: int) -> str | None:
         """Return the operator-selected default workspace root if still valid."""
         with self._lock:
             self._ensure_loaded_locked()
             stored = self._defaults.get(workspace_id)
-        if stored and Path(stored).is_dir():
-            return stored
-        return None
+        return _revalidated_root(stored)
 
     def resolve_workspace_root(
         self,
