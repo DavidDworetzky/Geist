@@ -53,7 +53,9 @@ def transcribe_dictation(
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
             raise HTTPException(503, "Set OPENAI_API_KEY on the server to use Whisper dictation.")
-        return WhisperAdapter(api_key=api_key).transcribe(audio, language=stt_language)
+        if stt_language and stt_language != "auto":
+            return WhisperAdapter(api_key=api_key).transcribe(audio, language=stt_language)
+        return WhisperAdapter(api_key=api_key).transcribe(audio)
 
     import numpy as np
 

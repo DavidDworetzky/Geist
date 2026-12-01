@@ -13,6 +13,7 @@ import threading
 from collections import deque
 from collections.abc import AsyncGenerator, Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from typing import Any
 
 import numpy as np
@@ -131,6 +132,7 @@ class VoiceSessionService:
         )
 
         # Audio buffer
+        self._audio_lock = threading.Lock()
         self.audio_buffer: deque[np.ndarray] = deque()
         self._pre_roll: deque[np.ndarray] = deque(maxlen=2)
         self.transcript_buffer = ""
@@ -143,6 +145,8 @@ class VoiceSessionService:
         self._response_iterators: set[Generator[dict[str, Any], None, None]] = set()
         self._cancellation_lock = threading.Lock()
         self._active_cancellation: threading.Event | None = None
+        self._active_cancellations: set[threading.Event] = set()
+        self._pending_cancellations: deque[threading.Event] = deque()
 
         self.logger = logging.getLogger(__name__)
 
@@ -155,7 +159,7 @@ class VoiceSessionService:
         return self.vad.is_speech(audio_chunk)
 
     def add_audio_chunk(self, audio_chunk: bytes) -> str | None:
-        """Buffer PCM without running inference on the capture/control thread.
+        """Buffer PCM without running STT inference on the capture/control thread.
 
         Args:
             audio_chunk: Raw audio bytes (PCM 16-bit signed integer, mono).
@@ -168,22 +172,23 @@ class VoiceSessionService:
         if len(audio_chunk) % 2:
             raise ValueError("Audio must contain complete PCM16 samples")
         audio_np = np.frombuffer(audio_chunk, dtype=np.int16).astype(np.float32) / 32768.0
-        if self._detect_speech(audio_np):
-            if not self.has_speech:
-                self.audio_buffer.extend(self._pre_roll)
-                self.buffered_samples += sum(len(chunk) for chunk in self._pre_roll)
-                self._pre_roll.clear()
-            self.has_speech = True
-            self.silence_samples = 0
-            self.silence_frames = 0
-        else:
-            self.silence_samples += len(audio_np)
-            self.silence_frames += 1
-        if self.has_speech:
-            self.audio_buffer.append(audio_np)
-            self.buffered_samples += len(audio_np)
-        else:
-            self._pre_roll.append(audio_np)
+        with self._audio_lock:
+            if self._detect_speech(audio_np):
+                if not self.has_speech:
+                    self.audio_buffer.extend(self._pre_roll)
+                    self.buffered_samples += sum(len(chunk) for chunk in self._pre_roll)
+                    self._pre_roll.clear()
+                self.has_speech = True
+                self.silence_samples = 0
+                self.silence_frames = 0
+            else:
+                self.silence_samples += len(audio_np)
+                self.silence_frames += 1
+            if self.has_speech:
+                self.audio_buffer.append(audio_np)
+                self.buffered_samples += len(audio_np)
+            else:
+                self._pre_roll.append(audio_np)
         return None
 
     def check_phrase_boundary(self) -> bool:
@@ -192,18 +197,20 @@ class VoiceSessionService:
         Returns:
             True if a phrase boundary was detected.
         """
-        return self.has_speech and (
-            self.silence_samples * 1000 >= self.sample_rate * self.silence_duration_ms
-            or self.buffered_samples >= self.sample_rate * 30
-        )
+        with self._audio_lock:
+            return self.has_speech and (
+                self.silence_samples * 1000 >= self.sample_rate * self.silence_duration_ms
+                or self.buffered_samples >= self.sample_rate * 30
+            )
 
     def take_audio(self) -> np.ndarray:
         """Return all buffered audio samples for the current utterance and reset buffer state."""
-        audio = (
-            np.concatenate(list(self.audio_buffer))
-            if self.audio_buffer
-            else np.array([], dtype=np.float32)
-        )
+        with self._audio_lock:
+            audio = (
+                np.concatenate(list(self.audio_buffer))
+                if self.audio_buffer
+                else np.array([], dtype=np.float32)
+            )
         self.reset()
         return audio
 
@@ -223,10 +230,22 @@ class VoiceSessionService:
         return str(await self._run(self.stt.transcribe, audio, language=target_language))
 
     def cancel_active_turn(self) -> None:
-        """Signal cooperative cancellation for any in-flight orchestrator run or approval wait."""
+        """Signal cooperative cancellation for any in-flight LLM, TTS, or orchestrator turn."""
         with self._cancellation_lock:
+            for event in list(self._active_cancellations):
+                event.set()
             if self._active_cancellation is not None:
                 self._active_cancellation.set()
+
+    def _claim_turn_cancellation(self) -> threading.Event:
+        """Claim the cancellation token prepared by ``process_with_agent`` for this turn."""
+        with self._cancellation_lock:
+            if self._pending_cancellations:
+                return self._pending_cancellations.popleft()
+            cancellation = threading.Event()
+            self._active_cancellations.add(cancellation)
+            self._active_cancellation = cancellation
+            return cancellation
 
     async def _run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
         if self._closed:
@@ -243,39 +262,59 @@ class VoiceSessionService:
         use_streaming: bool = True,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Process a user transcript asynchronously and yield response/tool/audio events."""
-        # Advance on one worker thread: bounded to a single event, with no GPU
-        # work on the event loop. Closing is queued behind any in-flight step.
+        # Advance on one dedicated worker thread: keeps blocking LLM/TTS off the
+        # event loop, preserves single-thread affinity for generator creation and
+        # consumption, and propagates cooperative cancellation + generator close.
         if self._closed:
             raise RuntimeError("Voice session is closed")
+        cancellation = threading.Event()
+        with self._cancellation_lock:
+            self._active_cancellations.add(cancellation)
+            self._pending_cancellations.append(cancellation)
+            self._active_cancellation = cancellation
         iterator = self._process_with_agent(transcript, chat_id, system_prompt, use_streaming)
         self._response_iterators.add(iterator)
         sentinel = object()
         try:
             while True:
+                if cancellation.is_set():
+                    return
                 event = await self._run(next, iterator, sentinel)
-                if event is sentinel:
+                if event is sentinel or cancellation.is_set():
                     return
                 yield event
         finally:
-            self.cancel_active_turn()
+            cancellation.set()
+            with self._cancellation_lock:
+                self._active_cancellations.discard(cancellation)
+                with suppress(ValueError):
+                    self._pending_cancellations.remove(cancellation)
+                if self._active_cancellation is cancellation:
+                    self._active_cancellation = None
             if iterator in self._response_iterators:
                 self._response_iterators.remove(iterator)
-                self._worker.submit(iterator.close)
+                if not self._closed:
+                    with suppress(RuntimeError):
+                        self._worker.submit(iterator.close)
 
     def _process_with_orchestrator(
         self,
         transcript: str,
         chat_id: int | None,
         system_prompt: str | None,
+        *,
+        cancellation: threading.Event | None = None,
     ) -> Generator[dict[str, Any], None, None]:
         """Route a spoken turn through ``ChatOrchestrator`` with mandatory UI approval gates.
 
         Forwards structured tool lifecycle events to the WebSocket client while
         synthesizing only natural-language assistant prose to TTS.
         """
-        cancellation = threading.Event()
-        with self._cancellation_lock:
-            self._active_cancellation = cancellation
+        if cancellation is None:
+            cancellation = threading.Event()
+            with self._cancellation_lock:
+                self._active_cancellations.add(cancellation)
+                self._active_cancellation = cancellation
 
         run_id: str | None = None
         text_started = False
@@ -326,7 +365,11 @@ class VoiceSessionService:
                     for segment in segments:
                         if cancellation.is_set():
                             break
-                        audio_started = yield from self._synthesize_events(segment, audio_started)
+                        audio_started = yield from self._synthesize_events(
+                            segment, audio_started, cancellation=cancellation
+                        )
+                        if cancellation.is_set():
+                            break
                 elif kind == "tool_call":
                     # Never feed raw tool call JSON/arguments into TTS.
                     yield {
@@ -371,9 +414,14 @@ class VoiceSessionService:
                     for segment in tail_segments:
                         if cancellation.is_set():
                             break
-                        audio_started = yield from self._synthesize_events(segment, audio_started)
-                    emitted_terminal_audio = True
-                    yield {"type": "audio_complete"}
+                        audio_started = yield from self._synthesize_events(
+                            segment, audio_started, cancellation=cancellation
+                        )
+                        if cancellation.is_set():
+                            break
+                    if not cancellation.is_set():
+                        emitted_terminal_audio = True
+                        yield {"type": "audio_complete"}
                 elif kind == "cancelled":
                     yield {
                         "type": "cancelled",
@@ -396,13 +444,21 @@ class VoiceSessionService:
                     yield {"type": "text_complete", "text": full_text}
                 tail_segments, _ = _ready_tts_segments(pending_tts_text, final=True)
                 for segment in tail_segments:
-                    audio_started = yield from self._synthesize_events(segment, audio_started)
-                yield {"type": "audio_complete"}
+                    if cancellation.is_set():
+                        break
+                    audio_started = yield from self._synthesize_events(
+                        segment, audio_started, cancellation=cancellation
+                    )
+                    if cancellation.is_set():
+                        break
+                if not cancellation.is_set():
+                    yield {"type": "audio_complete"}
         finally:
             close = getattr(stream, "close", None)
             if callable(close):
                 close()
             with self._cancellation_lock:
+                self._active_cancellations.discard(cancellation)
                 if self._active_cancellation is cancellation:
                     self._active_cancellation = None
 
@@ -414,12 +470,17 @@ class VoiceSessionService:
         use_streaming: bool = True,
     ) -> Generator[dict[str, Any], None, None]:
         """Process transcript with the orchestrator or agent and yield response events."""
+        cancellation = self._claim_turn_cancellation()
         try:
+            if cancellation.is_set():
+                return
+
             if self.orchestrator is not None and self.enable_tools:
                 yield from self._process_with_orchestrator(
                     transcript=transcript,
                     chat_id=chat_id,
                     system_prompt=system_prompt,
+                    cancellation=cancellation,
                 )
                 return
 
@@ -431,26 +492,48 @@ class VoiceSessionService:
                     full_text = ""
                     pending_tts_text = ""
                     audio_started = False
-                    for chunk in self.agent.stream_complete_text(
+                    llm_stream = self.agent.stream_complete_text(
                         prompt=transcript, chat_id=chat_id, system_prompt=system_prompt
-                    ):
-                        full_text += chunk
-                        pending_tts_text += chunk
-                        yield {"type": "text_chunk", "text": chunk}
+                    )
+                    try:
+                        for chunk in llm_stream:
+                            if cancellation.is_set():
+                                return
+                            full_text += chunk
+                            pending_tts_text += chunk
+                            yield {"type": "text_chunk", "text": chunk}
 
-                        segments, pending_tts_text = _ready_tts_segments(pending_tts_text)
-                        for segment in segments:
-                            audio_started = yield from self._synthesize_events(
-                                segment, audio_started
-                            )
+                            segments, pending_tts_text = _ready_tts_segments(pending_tts_text)
+                            for segment in segments:
+                                if cancellation.is_set():
+                                    return
+                                audio_started = yield from self._synthesize_events(
+                                    segment, audio_started, cancellation=cancellation
+                                )
+                                if cancellation.is_set():
+                                    return
+                    finally:
+                        close = getattr(llm_stream, "close", None)
+                        if callable(close):
+                            close()
+
+                    if cancellation.is_set():
+                        return
 
                     yield {"type": "text_complete", "text": full_text}
 
                     tail_segments, _ = _ready_tts_segments(pending_tts_text, final=True)
                     for segment in tail_segments:
-                        audio_started = yield from self._synthesize_events(segment, audio_started)
+                        if cancellation.is_set():
+                            return
+                        audio_started = yield from self._synthesize_events(
+                            segment, audio_started, cancellation=cancellation
+                        )
+                        if cancellation.is_set():
+                            return
 
-                    yield {"type": "audio_complete"}
+                    if not cancellation.is_set():
+                        yield {"type": "audio_complete"}
 
                 except NotImplementedError:
                     # Fall back to non-streaming
@@ -458,10 +541,15 @@ class VoiceSessionService:
                     use_streaming = False
 
             if not use_streaming:
+                if cancellation.is_set():
+                    return
+
                 # Non-streaming path
                 completion = self.agent.complete_text(
                     prompt=transcript, chat_id=chat_id, system_prompt=system_prompt
                 )
+                if cancellation.is_set():
+                    return
 
                 # Extract text from completion
                 if hasattr(completion, "choices") and completion.choices:
@@ -478,21 +566,36 @@ class VoiceSessionService:
                 yield {"type": "text_complete", "text": response_text}
 
                 # Generate TTS
-                yield from self._synthesize_events(response_text)
+                yield from self._synthesize_events(response_text, cancellation=cancellation)
 
-                yield {"type": "audio_complete"}
+                if not cancellation.is_set():
+                    yield {"type": "audio_complete"}
 
         except Exception as error:
-            self.logger.error("Agent processing failed: %s", error)
-            yield {"type": "error", "message": str(error)}
+            if not cancellation.is_set():
+                self.logger.error("Agent processing failed: %s", error)
+                yield {"type": "error", "message": str(error)}
+        finally:
+            with self._cancellation_lock:
+                self._active_cancellations.discard(cancellation)
+                if self._active_cancellation is cancellation:
+                    self._active_cancellation = None
 
     def _synthesize_events(
-        self, text: str, started: bool = False
+        self,
+        text: str,
+        started: bool = False,
+        *,
+        cancellation: threading.Event | None = None,
     ) -> Generator[dict[str, Any], None, bool]:
         """Yield PCM events for one segment; announce the format once per turn."""
+        if cancellation is not None and cancellation.is_set():
+            return started
         stream = self.tts.synthesize_streaming(text)
         try:
             for chunk in stream:
+                if cancellation is not None and cancellation.is_set():
+                    break
                 if not started:
                     # Providers learn the actual rate during initialization.
                     yield {
@@ -502,6 +605,8 @@ class VoiceSessionService:
                         "channels": 1,
                     }
                     started = True
+                if cancellation is not None and cancellation.is_set():
+                    break
                 yield {"type": "audio_chunk", "audio": chunk}
         finally:
             close = getattr(stream, "close", None)
@@ -511,14 +616,15 @@ class VoiceSessionService:
 
     def reset(self) -> None:
         """Reset audio buffers and VAD state."""
-        self.audio_buffer.clear()
-        self._pre_roll.clear()
-        self.transcript_buffer = ""
-        self.silence_frames = 0
-        self.silence_samples = 0
-        self.buffered_samples = 0
-        self.has_speech = False
-        self.vad.reset()
+        with self._audio_lock:
+            self.audio_buffer.clear()
+            self._pre_roll.clear()
+            self.transcript_buffer = ""
+            self.silence_frames = 0
+            self.silence_samples = 0
+            self.buffered_samples = 0
+            self.has_speech = False
+            self.vad.reset()
         self.logger.info("Voice session reset")
 
     def close(self) -> None:
@@ -528,10 +634,12 @@ class VoiceSessionService:
         self._closed = True
         self.cancel_active_turn()
         self.reset()
-        for iterator in self._response_iterators:
-            self._worker.submit(iterator.close)
+        for iterator in list(self._response_iterators):
+            with suppress(RuntimeError):
+                self._worker.submit(iterator.close)
         self._response_iterators.clear()
         close = getattr(self.tts, "close", None)
         if callable(close):
-            self._worker.submit(close)
+            with suppress(RuntimeError):
+                self._worker.submit(close)
         self._worker.shutdown(wait=False)

@@ -408,3 +408,191 @@ class TestVoiceSessionServiceIntegration:
         # Get final transcript
         transcript = await voice_service.transcribe(voice_service.take_audio())
         assert transcript == "test transcript"
+
+
+@pytest.mark.asyncio
+async def test_process_with_agent_does_not_block_event_loop(voice_service, mock_agent, mock_tts):
+    """Blocking LLM and TTS iterators must run off the asyncio event loop."""
+    import time
+
+    def slow_llm(**kwargs):
+        time.sleep(0.05)
+        yield "Hello "
+        time.sleep(0.05)
+        yield "world"
+
+    def slow_tts(text):
+        time.sleep(0.05)
+        yield b"pcm1"
+
+    mock_agent.stream_complete_text.side_effect = slow_llm
+    mock_tts.synthesize_streaming.side_effect = slow_tts
+
+    ticks = 0
+    done = asyncio.Event()
+
+    async def heartbeat():
+        nonlocal ticks
+        while not done.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    task = asyncio.create_task(heartbeat())
+    try:
+        events = [
+            event
+            async for event in voice_service.process_with_agent(
+                transcript="hi",
+                use_streaming=True,
+            )
+        ]
+    finally:
+        done.set()
+        await task
+
+    assert ticks >= 3
+    assert any(
+        event["type"] == "text_complete" and event["text"] == "Hello world" for event in events
+    )
+    assert any(event["type"] == "audio_chunk" and event["audio"] == b"pcm1" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_stops_streaming_llm_and_closes_generator(
+    voice_service, mock_agent, mock_tts
+):
+    """Cancelling a streaming turn stops LLM iteration, closes the generator, and skips TTS."""
+    first_chunk_emitted = threading.Event()
+    llm_closed = threading.Event()
+    produced_chunks: list[str] = []
+
+    def slow_llm(**kwargs):
+        try:
+            produced_chunks.append("chunk-1")
+            first_chunk_emitted.set()
+            yield "chunk-1 "
+            for index in range(2, 20):
+                produced_chunks.append(f"chunk-{index}")
+                yield f"chunk-{index}. "
+        finally:
+            llm_closed.set()
+
+    mock_agent.stream_complete_text.side_effect = slow_llm
+
+    stream = voice_service.process_with_agent("hello", use_streaming=True)
+    received = []
+    try:
+        received.append(await anext(stream))  # text_start
+        received.append(await anext(stream))  # text_chunk ("chunk-1 ")
+        assert first_chunk_emitted.is_set()
+        voice_service.cancel_active_turn()
+        remaining = [event async for event in stream]
+        received.extend(remaining)
+    finally:
+        await stream.aclose()
+
+    assert await asyncio.to_thread(llm_closed.wait, 2.0)
+    assert len(produced_chunks) <= 2
+    assert mock_tts.synthesize_streaming.call_count == 0
+    assert not any(event["type"] == "audio_chunk" for event in received)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_stops_non_streaming_before_tts(voice_service, mock_agent, mock_tts):
+    """Cancelling during blocking complete_text prevents TTS from running afterward."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_complete(**kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        return Mock(choices=[Mock(message=Mock(content="Should never be spoken."))])
+
+    mock_agent.complete_text.side_effect = slow_complete
+    events = []
+
+    async def consume():
+        async for event in voice_service.process_with_agent("hello", use_streaming=False):
+            events.append(event)
+
+    task = asyncio.create_task(consume())
+    try:
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        voice_service.cancel_active_turn()
+        release.set()
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        release.set()
+
+    mock_tts.synthesize_streaming.assert_not_called()
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_cancellation_stops_multi_chunk_tts_between_chunks(
+    voice_service, mock_agent, mock_tts
+):
+    """Cancelling mid-TTS stops generating further audio chunks and closes the TTS generator."""
+    tts_closed = threading.Event()
+    produced_chunks: list[bytes] = []
+
+    def multi_chunk_tts(text):
+        try:
+            for index in range(10):
+                chunk = f"pcm-{index}".encode()
+                produced_chunks.append(chunk)
+                yield chunk
+        finally:
+            tts_closed.set()
+
+    mock_agent.stream_complete_text.return_value = iter(["Hello."])
+    mock_tts.synthesize_streaming.side_effect = multi_chunk_tts
+
+    stream = voice_service.process_with_agent("hello", use_streaming=True)
+    audio_events = []
+    try:
+        async for event in stream:
+            if event["type"] == "audio_chunk":
+                audio_events.append(event)
+                voice_service.cancel_active_turn()
+    finally:
+        await stream.aclose()
+
+    assert await asyncio.to_thread(tts_closed.wait, 2.0)
+    assert len(audio_events) == 1
+    assert len(produced_chunks) <= 2
+
+
+@pytest.mark.asyncio
+async def test_process_with_agent_uses_single_worker_thread_for_stream_and_tts(
+    voice_service, mock_agent, mock_tts
+):
+    """LLM/TTS iterators are created, consumed, and closed on the same worker thread."""
+    loop_thread = threading.get_ident()
+    threads: dict[str, int] = {}
+
+    def llm(**kwargs):
+        threads["llm_start"] = threading.get_ident()
+        try:
+            yield "Hello there."
+            threads["llm_after_yield"] = threading.get_ident()
+        finally:
+            threads["llm_close"] = threading.get_ident()
+
+    def tts(text):
+        threads["tts_start"] = threading.get_ident()
+        try:
+            yield b"pcm1"
+            threads["tts_after_yield"] = threading.get_ident()
+        finally:
+            threads["tts_close"] = threading.get_ident()
+
+    mock_agent.stream_complete_text.side_effect = llm
+    mock_tts.synthesize_streaming.side_effect = tts
+
+    events = [event async for event in voice_service.process_with_agent("hi", use_streaming=True)]
+    assert any(event["type"] == "audio_complete" for event in events)
+
+    unique_threads = set(threads.values())
+    assert len(unique_threads) == 1
+    assert next(iter(unique_threads)) != loop_thread

@@ -152,70 +152,72 @@ async def relay_local_voice(websocket: WebSocket, selected: LocalVoiceBackend) -
         )
         await websocket.close(code=1013)
         return
-    frame_bytes = selected.transport.frame_samples * 4
-    ready = False
-    upstream = None
     tasks: list[asyncio.Task] = []
-
-    async def receive() -> None:
-        while True:
-            message = await websocket.receive()
-            if message["type"] == "websocket.disconnect":
-                return
-            audio = message.get("bytes")
-            if not ready or upstream is None or audio is None or len(audio) != frame_bytes:
-                raise ValueError("Invalid local voice input frame")
-            await asyncio.wait_for(upstream.send(audio), timeout=1)
-
-    async def send() -> None:
-        nonlocal ready, upstream
-        assert selected.url is not None
-        async with connect(
-            selected.url,
-            proxy=None,
-            compression=None,
-            open_timeout=10,
-            close_timeout=2,
-            max_size=max(frame_bytes, 24576),
-            max_queue=4,
-            write_limit=frame_bytes * 4,
-        ) as connection:
-            upstream = connection
-            while True:
-                message = await asyncio.wait_for(
-                    connection.recv(), timeout=IDLE_TIMEOUT if ready else READY_TIMEOUT
-                )
-                if isinstance(message, bytes):
-                    if not ready or len(message) != frame_bytes:
-                        raise ValueError("Invalid local voice output frame")
-                    await asyncio.wait_for(websocket.send_bytes(message), timeout=1)
-                    continue
-                event = json.loads(message)
-                kind = event.get("type")
-                if kind == "ready" and not ready:
-                    if (
-                        event.get("protocol") != selected.transport.protocol
-                        or event.get("sample_rate") != selected.transport.sample_rate
-                        or event.get("frame_samples") != selected.transport.frame_samples
-                    ):
-                        raise ValueError(
-                            "Local voice server audio format does not match configuration"
-                        )
-                    ready = True
-                    await websocket.send_json({"type": "ready"})
-                elif kind == "transcript" and ready:
-                    role, text = event.get("role", "assistant"), event.get("text")
-                    if (
-                        role not in {"user", "assistant"}
-                        or not isinstance(text, str)
-                        or len(text) > 4000
-                    ):
-                        raise ValueError("Invalid local voice transcript")
-                    await websocket.send_json({"type": "transcript", "role": role, "text": text})
-                else:
-                    raise ValueError("Local voice server error or invalid event")
-
     try:
+        frame_bytes = selected.transport.frame_samples * 4
+        ready = False
+        upstream = None
+
+        async def receive() -> None:
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    return
+                audio = message.get("bytes")
+                if not ready or upstream is None or audio is None or len(audio) != frame_bytes:
+                    raise ValueError("Invalid local voice input frame")
+                await asyncio.wait_for(upstream.send(audio), timeout=1)
+
+        async def send() -> None:
+            nonlocal ready, upstream
+            assert selected.url is not None
+            async with connect(
+                selected.url,
+                proxy=None,
+                compression=None,
+                open_timeout=10,
+                close_timeout=2,
+                max_size=max(frame_bytes, 24576),
+                max_queue=4,
+                write_limit=frame_bytes * 4,
+            ) as connection:
+                upstream = connection
+                while True:
+                    message = await asyncio.wait_for(
+                        connection.recv(), timeout=IDLE_TIMEOUT if ready else READY_TIMEOUT
+                    )
+                    if isinstance(message, bytes):
+                        if not ready or len(message) != frame_bytes:
+                            raise ValueError("Invalid local voice output frame")
+                        await asyncio.wait_for(websocket.send_bytes(message), timeout=1)
+                        continue
+                    event = json.loads(message)
+                    kind = event.get("type")
+                    if kind == "ready" and not ready:
+                        if (
+                            event.get("protocol") != selected.transport.protocol
+                            or event.get("sample_rate") != selected.transport.sample_rate
+                            or event.get("frame_samples") != selected.transport.frame_samples
+                        ):
+                            raise ValueError(
+                                "Local voice server audio format does not match configuration"
+                            )
+                        ready = True
+                        await websocket.send_json({"type": "ready"})
+                    elif kind == "transcript" and ready:
+                        role, text = event.get("role", "assistant"), event.get("text")
+                        if (
+                            role not in {"user", "assistant"}
+                            or not isinstance(text, str)
+                            or len(text) > 4000
+                        ):
+                            raise ValueError("Invalid local voice transcript")
+                        await websocket.send_json(
+                            {"type": "transcript", "role": role, "text": text}
+                        )
+                    else:
+                        raise ValueError("Local voice server error or invalid event")
+
         tasks = [asyncio.create_task(receive()), asyncio.create_task(send())]
         done, _ = await asyncio.wait(
             tasks, timeout=CALL_TIMEOUT, return_when=asyncio.FIRST_COMPLETED
