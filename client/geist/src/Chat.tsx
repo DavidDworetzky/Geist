@@ -7,6 +7,7 @@ import useLocalRuntimeReadiness from './Hooks/useLocalRuntimeReadiness';
 import useLocalArtifacts, { isArtifactInstalling } from './Hooks/useLocalArtifacts';
 import useChatMemory, { MemoryScope } from './Hooks/useChatMemory';
 import useOverflowObserver from './Hooks/useOverflowObserver';
+import useChatWorkspace from './Hooks/useChatWorkspace';
 import ChatTextArea from './Components/ChatTextArea';
 import EnhancedChatInput from './Components/EnhancedChatInput';
 import ChatMemoryControls from './Components/ChatMemoryControls';
@@ -789,6 +790,37 @@ const Chat = () => {
     }
   }, []);
 
+  const activeWorkspaceChatId = routeChatId ?? state_chat_id ?? null;
+  const {
+    workspaceRoot,
+    workspaceFiles,
+    changeWorkspaceRoot: handleWorkspaceRootChange,
+  } = useChatWorkspace(activeWorkspaceChatId);
+
+  const handleRevertToolCall = useCallback(async (
+    runId: string,
+    callId: string,
+    force = false,
+  ) => {
+    const response = await fetch(`/agent/runs/${encodeURIComponent(runId)}/revert`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ call_id: callId, force }),
+    });
+    if (!response.ok) {
+      let detail = `Revert failed (${response.status})`;
+      try {
+        const body = await response.json();
+        if (typeof body?.detail === 'string') detail = body.detail;
+      } catch {
+        // Use fallback status text.
+      }
+      const error = new Error(detail);
+      if (response.status === 409) error.name = 'RevertConflict';
+      throw error;
+    }
+  }, []);
+
   return (
     <div className={`ChatContainer chat-drawer-${chatDrawerState}${hasChatScrollbar ? ' chat-scrollbar-visible' : ''}`}>
       {failureKey && dismissedFailure !== failureKey && modelFailureStatus && (
@@ -807,6 +839,7 @@ const Chat = () => {
                 chatHistory={displayedHistory}
                 isLoading={isLoading}
                 onToolApproval={handleToolApproval}
+                onRevertToolCall={handleRevertToolCall}
               />
             </div>
             {showJumpToLatest && chatDrawerState !== 'expanded' && (
@@ -1255,6 +1288,9 @@ const Chat = () => {
                 rows={3}
                 sessionId={routeChatId ?? state_chat_id ?? 1}
                 enableVoice={!isLoading}
+                workspaceRoot={workspaceRoot}
+                onWorkspaceRootChange={handleWorkspaceRootChange}
+                workspaceFiles={workspaceFiles}
                 secondaryAction={isLoading && (
                   <button
                     className="button chat-stop-button"
