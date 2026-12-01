@@ -142,6 +142,22 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note="Use non-thinking mode for lower latency when reasoning is unnecessary.",
     ),
     ModelSpec(
+        "mlabonne/Qwen3-4B-abliterated",
+        "Qwen 3 4B Abliterated (Local)",
+        "qwen",
+        context_window=40960,
+        max_output_tokens=8192,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="4.51.0",
+        parameter_count="4B",
+        performance_note=(
+            "Abliterated Qwen 3 4B with refusal directions removed (Apache-2.0). "
+            "Curated Q4_K_M GGUF via llama.cpp; use non-thinking mode for lower "
+            "latency when reasoning is unnecessary."
+        ),
+    ),
+    ModelSpec(
         "Qwen/Qwen3-8B",
         "Qwen 3 8B (Local)",
         "qwen",
@@ -152,6 +168,21 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         min_transformers_version="4.51.0",
         parameter_count="8B",
         performance_note="Use 4-bit weights and non-thinking mode for lower local latency.",
+    ),
+    ModelSpec(
+        "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        "Qwen 3 8B Abliterated v2 (Local)",
+        "qwen",
+        context_window=40960,
+        max_output_tokens=8192,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="4.51.0",
+        parameter_count="8B",
+        performance_note=(
+            "Abliterated Qwen 3 8B with refusal directions removed (Apache-2.0). "
+            "Use 4-bit MLX MXFP4 or Q4_K_M GGUF weights and non-thinking mode for lower local latency."
+        ),
     ),
     ModelSpec(
         "Qwen/Qwen3.8-27B",
@@ -171,6 +202,23 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+        "Qwen 3.8 27B Abliterated (Local, MLX 4-bit)",
+        "qwen",
+        backend="mlx_llama",
+        context_window=262144,
+        max_output_tokens=131072,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="5.8.0",
+        parameter_count="27B",
+        performance_note=(
+            "Abliterated Qwen 3.8 27B with refusal directions removed (Apache-2.0). "
+            "Text-only local inference on Apple Silicon using the curated 4-bit MLX "
+            "snapshot, or Q4_K_M GGUF via llama.cpp."
+        ),
+    ),
+    ModelSpec(
         "thinkingmachines/Inkling-2-Mini",
         "Inkling 2 Mini (Local, MLX)",
         "inkling",
@@ -185,6 +233,23 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note=(
             "Looped 24-layer (48-visit) MoE for Apple Silicon (32 GB+ unified memory). "
             "Runs the official NVFP4/MXFP8 checkpoint or mlx-community/Inkling-2-Mini-4bit "
+            "through Geist's in-repo MLX implementation."
+        ),
+    ),
+    ModelSpec(
+        "OpenUncensored/Inkling-2-Mini-Uncensored",
+        "Inkling 2 Mini Uncensored (Local, MLX)",
+        "inkling",
+        backend="mlx_llama",
+        context_window=1048576,
+        max_output_tokens=16384,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        parameter_count="26.4B",
+        activated_parameters="3.4B",
+        performance_note=(
+            "Abliterated Inkling 2 Mini with refusal directions removed (Apache-2.0). "
+            "Looped 24-layer (48-visit) MoE for Apple Silicon (32 GB+ unified memory) "
             "through Geist's in-repo MLX implementation."
         ),
     ),
@@ -899,6 +964,27 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "meta/muse-spark-1.3-contributor",
+        "Muse Spark 1.3 Contributor",
+        "muse",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=943718,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        unsupported_parameters=("n", "frequency_penalty", "presence_penalty", "stop"),
+        mandatory_reasoning_effort="medium",
+        local=False,
+        performance_note=(
+            "Low-cost Meta contributor tier with mandatory reasoning. Prompts and "
+            "outputs may be used to improve Meta products, and Meta retains requests "
+            "for 30 days; do not use for confidential workloads."
+        ),
+    ),
+    ModelSpec(
         "muse-spark-1.1",
         "Muse Spark 1.1",
         "muse",
@@ -1024,6 +1110,21 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
                 "at least 32B total parameters."
             ),
         )
+    curated_artifact_repos = {
+        "bartowski/mlabonne_qwen3-4b-abliterated-gguf": "mlabonne/Qwen3-4B-abliterated",
+        "mlx-community/qwen3-8b-abliterated-v2-mxfp4": "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        "mradermacher/huihui-qwen3-8b-abliterated-v2-gguf": (
+            "huihui-ai/Huihui-Qwen3-8B-abliterated-v2"
+        ),
+        "daguoagi/huihui-qwen3.8-27b-abliterated-mlx-4bit": (
+            "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+        ),
+        "mradermacher/huihui-qwen3.8-27b-abliterated-gguf": (
+            "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+        ),
+    }
+    if value in curated_artifact_repos:
+        return get_model_spec(curated_artifact_repos[value])
     prefix_map = (
         (("qwen/", "qwen", "deepseek-r1-distill-qwen"), "Qwen/Qwen3-4B"),
         (("thinkingmachines/inkling", "inkling-2", "inkling2"), "thinkingmachines/Inkling-2-Mini"),
