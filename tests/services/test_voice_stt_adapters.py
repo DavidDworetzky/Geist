@@ -92,7 +92,7 @@ def test_mms_switch_back_to_english_reloads_english_adapter(mms_env):
         for call in calls.mock_calls
         if call[0] in {"model.load_adapter", "tokenizer.set_target_lang"}
     ]
-    assert [(name, args, kwargs) for name, args, kwargs in switch_calls] == [
+    assert [tuple(call) for call in switch_calls] == [
         ("tokenizer.set_target_lang", ("eng",), {}),
         ("model.load_adapter", ("spa",), {"local_files_only": True}),
         ("tokenizer.set_target_lang", ("spa",), {}),
