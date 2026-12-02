@@ -101,6 +101,62 @@ def _unwrap_param(value: Any) -> Any:
     return value.default if isinstance(value, Param) else value
 
 
+def _resolve_voice_turn_settings(
+    session_id: int,
+    memory_enabled: bool | None,
+    memory_mode: str | None,
+    folder_id: int | None,
+) -> dict[str, Any]:
+    """Resolve the workspace and chat privacy settings a voice turn must share with chat.
+
+    Stored chat settings win, exactly as for typed chat turns. For a chat that has no
+    stored row yet, the client's current settings apply; anything the client omits
+    falls back to memory off and private so a voice turn is never less private than
+    the chat it belongs to.
+    """
+    from app.main import (
+        chat_system_prompt,
+        intent_router_enabled,
+        resolved_agentic_mode,
+        resolved_memory_settings,
+    )
+    from app.models.completion import CompleteTextParams
+    from app.models.database.geist_user import get_default_workspace
+    from app.services.memory_context import build_memory_context
+
+    workspace_id = get_default_workspace().workspace_id
+    params = CompleteTextParams(
+        prompt="",
+        memory_enabled=False if memory_enabled is None else memory_enabled,
+        memory_mode=memory_mode or "private",
+        folder_id=folder_id,
+    )
+    resolved_enabled, resolved_mode, resolved_folder = resolved_memory_settings(
+        params, session_id, workspace_id
+    )
+
+    def system_prompt_builder(transcript: str) -> str:
+        memory_context = build_memory_context(
+            workspace_id,
+            transcript,
+            chat_session_id=session_id,
+            memory_enabled=resolved_enabled,
+            memory_mode=resolved_mode,
+            folder_id=resolved_folder,
+        )
+        return str(chat_system_prompt(True, memory_context))
+
+    return {
+        "workspace_id": workspace_id,
+        "memory_enabled": resolved_enabled,
+        "memory_mode": resolved_mode,
+        "folder_id": resolved_folder,
+        "agentic_mode": resolved_agentic_mode(params, workspace_id),
+        "enable_intent_router": intent_router_enabled(workspace_id),
+        "system_prompt_builder": system_prompt_builder,
+    }
+
+
 def _create_voice_agent(
     agent_context: AgentContext | None,
     overrides: AgentConfigRequest,
@@ -296,6 +352,11 @@ async def voice_stream_websocket(
     tts_language: str | None = Query(None, description="TTS language code override"),
     tts_instruct: str | None = Query(None, description="TTS style/instruction prompt"),
     tts_speed: float | None = Query(None, description="TTS speed multiplier"),
+    memory_enabled: bool | None = Query(None, description="Chat memory setting"),
+    memory_mode: Literal["public", "private"] | None = Query(
+        None, description="Chat memory visibility"
+    ),
+    folder_id: int | None = Query(None, description="Chat private memory folder"),
 ) -> None:
     """WebSocket endpoint for real-time voice streaming.
 
@@ -323,6 +384,9 @@ async def voice_stream_websocket(
     tts_language = _unwrap_param(tts_language)
     tts_instruct = _unwrap_param(tts_instruct)
     tts_speed = _unwrap_param(tts_speed)
+    memory_enabled = _unwrap_param(memory_enabled)
+    memory_mode = _unwrap_param(memory_mode)
+    folder_id = _unwrap_param(folder_id)
 
     logger.info(
         "Voice WebSocket connection attempt: "
@@ -421,6 +485,9 @@ async def voice_stream_websocket(
             tts_instruct=tts_instruct,
             tts_speed=tts_speed,
         )
+        turn_settings = await run_in_threadpool(
+            _resolve_voice_turn_settings, session_id, memory_enabled, memory_mode, folder_id
+        )
         orchestrator = _get_voice_orchestrator() if enable_tools else None
         voice_service = await run_in_threadpool(
             lambda: VoiceSessionService(
@@ -431,6 +498,7 @@ async def voice_stream_websocket(
                 vad_provider=vad_provider,
                 orchestrator=orchestrator,
                 enable_tools=enable_tools,
+                **turn_settings,
                 **provider_kwargs,
             )
         )
@@ -530,6 +598,9 @@ async def voice_upload(
     tts_language: str | None = Query(None),
     tts_instruct: str | None = Query(None),
     tts_speed: float | None = Query(None),
+    memory_enabled: bool | None = Query(None),
+    memory_mode: Literal["public", "private"] | None = Query(None),
+    folder_id: int | None = Query(None),
 ) -> dict[str, Any]:
     """HTTP fallback endpoint for voice interaction."""
     agent_type = _unwrap_param(agent_type)
@@ -543,6 +614,9 @@ async def voice_upload(
     tts_language = _unwrap_param(tts_language)
     tts_instruct = _unwrap_param(tts_instruct)
     tts_speed = _unwrap_param(tts_speed)
+    memory_enabled = _unwrap_param(memory_enabled)
+    memory_mode = _unwrap_param(memory_mode)
+    folder_id = _unwrap_param(folder_id)
 
     voice_service = None
     if not _acquire_voice_stream_slot():
@@ -569,6 +643,9 @@ async def voice_upload(
             tts_speed=tts_speed,
         )
 
+        turn_settings = await run_in_threadpool(
+            _resolve_voice_turn_settings, session_id, memory_enabled, memory_mode, folder_id
+        )
         voice_service = await run_in_threadpool(
             lambda: VoiceSessionService(
                 agent=agent,
@@ -577,6 +654,7 @@ async def voice_upload(
                 stt_language=stt_language,
                 vad_provider=vad_provider,
                 enable_tools=False,
+                **turn_settings,
                 **provider_kwargs,
             )
         )

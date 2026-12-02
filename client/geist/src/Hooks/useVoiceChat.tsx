@@ -8,6 +8,7 @@ import {
   PipelineVoiceSession,
 } from '../Utils/pipelineVoiceSession';
 import { ToolCallResult } from '../chatTypes';
+import { ChatMemorySettings } from './useChatMemory';
 
 interface UseVoiceChatProps {
   sessionId: number;
@@ -21,6 +22,7 @@ interface UseVoiceChatProps {
   ttsModel?: string;
   ttsVoice?: string;
   ttsLanguage?: string;
+  memorySettings?: Pick<ChatMemorySettings, 'memory_enabled' | 'memory_mode' | 'folder_id'>;
   onLiveStart?: () => void;
   onLiveDelegate?: (transcript: string, signal: AbortSignal) => Promise<string>;
   onTranscriptFinal?: (text: string) => void;
@@ -91,6 +93,7 @@ const useVoiceChat = (props: UseVoiceChatProps) => {
       setIsProcessing(false);
       setAudioLevel(0);
       setStatus('');
+      setPipelineTools({ runId: null, toolCalls: [] });
     };
     const onError = (error: string) => propsRef.current.onError?.(error);
     const onReady = () => { setIsProcessing(false); setStatus(LISTENING); };
@@ -107,6 +110,9 @@ const useVoiceChat = (props: UseVoiceChatProps) => {
         ttsModel: current.ttsModel,
         ttsVoice: current.ttsVoice,
         ttsLanguage: current.ttsLanguage,
+        memoryEnabled: current.memorySettings?.memory_enabled,
+        memoryMode: current.memorySettings?.memory_mode,
+        folderId: current.memorySettings?.folder_id,
         onReady,
         onUserText: setPartialTranscript,
         onAssistantText: setAssistantText,
