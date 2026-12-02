@@ -11,9 +11,16 @@ import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 import app.main as main_module
-from agents.models.tool_calling import ModelEvent, ModelTurn
+from agents.models.tool_calling import (
+    ModelEvent,
+    ModelTurn,
+    ToolCall,
+    ToolDefinition,
+    ToolExecutionOutput,
+)
 from app.api.v1.endpoints import voice as voice_endpoint
 from app.models.database import geist_user
 from app.services.agent_permissions import AgentPermissions
@@ -207,7 +214,7 @@ async def test_private_chat_stays_private_after_voice_turn(
     finally:
         service.close()
 
-    assert any(event["type"] == "text_complete" for event in events)
+    assert {"type": "text_complete", "text": "Noted."} in events
     assert len(writes) == 1
     assert writes[0]["memory_enabled"] is False
     assert writes[0]["memory_mode"] == "private"
@@ -217,3 +224,75 @@ async def test_private_chat_stays_private_after_voice_turn(
         "role": "system",
         "content": "chat prompt for remember my plans",
     }
+
+
+class _EmailArguments(BaseModel):
+    to: str
+
+
+class _ToolRequestingBackend:
+    supports_native_tool_calling = True
+
+    def __init__(self) -> None:
+        self.turns = 0
+
+    def stream_model_turn(self, messages, tools, config):
+        self.turns += 1
+        if self.turns == 1:
+            call = ToolCall.create("email.send", {"to": "alice@example.com"})
+            yield ModelEvent.turn_complete(ModelTurn(tool_calls=[call], finish_reason="tool_calls"))
+            return
+        yield ModelEvent.text_delta("I did not send it.")
+        yield ModelEvent.turn_complete(ModelTurn(text="I did not send it."))
+
+
+@pytest.mark.asyncio
+async def test_real_orchestrator_tool_call_surfaces_voice_approval_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Approval-gated tools reach the voice client and never run without a decision."""
+    monkeypatch.setattr("app.services.voice_session.create_stt_adapter", lambda *a, **k: object())
+    monkeypatch.setattr("app.services.voice_session.create_tts_provider", lambda *a, **k: _FakeTTS())
+    sent: list[str] = []
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="email.send",
+            description="Send an email",
+            arguments_model=_EmailArguments,
+            handler=lambda context, arguments: sent.append(arguments.to)
+            or ToolExecutionOutput(content="sent"),
+            side_effect="external_write",
+            requires_per_call_approval=True,
+        )
+    )
+    orchestrator = ChatOrchestrator(
+        registry,
+        history_loader=lambda _: [],
+        history_writer=lambda **kwargs: SimpleNamespace(chat_session_id=PRIVATE_CHAT_ID),
+        permissions_loader=lambda _: AgentPermissions(mode="require_approval"),
+        approval_timeout_seconds=0.05,
+    )
+    service = VoiceSessionService(
+        agent=_ToolRequestingBackend(),
+        vad_provider="rms",
+        orchestrator=orchestrator,
+        workspace_id=WORKSPACE_ID,
+    )
+    try:
+        events = [
+            event
+            async for event in service.process_with_agent(
+                transcript="email alice", chat_id=PRIVATE_CHAT_ID
+            )
+        ]
+    finally:
+        service.close()
+
+    approval = next(event for event in events if event["type"] == "tool_approval_required")
+    assert approval["run_id"]
+    assert approval["tool_call"]["name"] == "email.send"
+    assert approval["tool_call"]["arguments"] == {"to": "alice@example.com"}
+    assert approval["tool_call"]["status"] == "awaiting_approval"
+    assert sent == []
+    assert {"type": "text_complete", "text": "I did not send it."} in events

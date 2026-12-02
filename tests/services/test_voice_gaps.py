@@ -102,7 +102,7 @@ async def test_pipeline_voice_orchestrator_tools_exclude_raw_payloads_from_tts(
                     "status": "succeeded",
                 },
             )
-            yield ChatStreamEvent("text_delta", {"text": "It is 78 degrees in Austin. "})
+            yield ChatStreamEvent("delta", {"text": "It is 78 degrees in Austin. "})
             yield ChatStreamEvent("final", {"message": "It is 78 degrees in Austin."})
 
     service = VoiceSessionService(
