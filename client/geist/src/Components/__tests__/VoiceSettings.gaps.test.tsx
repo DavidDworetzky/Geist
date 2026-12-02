@@ -1,6 +1,6 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
-import VoiceSettings, { VoiceSelection } from '../VoiceSettings';
+import VoiceSettings, { VoiceSelection, supportedSttLanguage } from '../VoiceSettings';
 import { resolveVoiceSelection } from '../../Hooks/useVoiceSelection';
 import { VoiceModelsResponse } from '../../Hooks/useVoiceModels';
 
@@ -144,5 +144,29 @@ describe('VoiceSettings STT, language, and barge-in controls', () => {
       sttLanguage: 'fr',
       bargeInEnabled: true,
     });
+  });
+});
+
+describe('supportedSttLanguage', () => {
+  const mms = {
+    id: 'facebook/mms-1b-all',
+    display_name: 'MMS',
+    sample_rate: 16000,
+    languages: [{ code: 'en', display_name: 'English' }, { code: 'es', display_name: 'Spanish' }],
+  };
+
+  it('keeps a language the new model supports', () => {
+    expect(supportedSttLanguage(mms, 'es')).toBe('es');
+  });
+
+  it('falls back when the new model lacks the language or auto-detect', () => {
+    expect(supportedSttLanguage(mms, 'ja')).toBe('en');
+    expect(supportedSttLanguage(mms, 'auto')).toBe('en');
+  });
+
+  it('falls back to auto-detect for models with the default language list', () => {
+    const whisper = { id: 'whisper-1', display_name: 'Whisper', sample_rate: 16000 };
+    expect(supportedSttLanguage(whisper, 'tlh')).toBe('auto');
+    expect(supportedSttLanguage(whisper, 'fr')).toBe('fr');
   });
 });
