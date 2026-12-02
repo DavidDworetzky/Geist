@@ -38,7 +38,7 @@ it('shows tool arguments, expanded, before the user approves', () => {
 });
 
 it('renders markup inside arguments as inert text', () => {
-  const { container } = render(
+  render(
     <LiveCallPanel
       active
       status=""
@@ -50,8 +50,9 @@ it('renders markup inside arguments as inert text', () => {
       onToolApproval={jest.fn()}
     />,
   );
-  expect(container.querySelector('img')).toBeNull();
-  expect(screen.getByLabelText('send_email arguments')).toHaveTextContent('<img src=x onerror=alert(1)>');
+  const args = screen.getByLabelText('send_email arguments');
+  expect(args.querySelector('img')).toBeNull();
+  expect(args).toHaveTextContent('<img src=x onerror=alert(1)>');
 });
 
 it('truncates long arguments behind an explicit expand control', () => {
