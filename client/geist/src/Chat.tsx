@@ -93,7 +93,11 @@ const Chat = () => {
   const [userInput, setUserInput] = useState('');
   const [fileContextInfo, setFileContextInfo] = useState<string>('');
   const [localInstallRetryError, setLocalInstallRetryError] = useState<string | null>(null);
-  const { settings: userSettings, updateSettings: updateUserSettings } = useUserSettings();
+  const {
+    settings: userSettings,
+    loading: userSettingsLoading,
+    updateSettings: updateUserSettings,
+  } = useUserSettings();
   const [isPrivacyUpdating, setIsPrivacyUpdating] = useState(false);
   const [privacyError, setPrivacyError] = useState<string | null>(null);
   const activePrivacyMode: PrivacyMode = userSettings?.privacy_mode ?? 'standard';
@@ -1254,6 +1258,8 @@ const Chat = () => {
                 handleKeyDown={handleKeyDown}
                 rows={3}
                 sessionId={routeChatId ?? state_chat_id ?? 1}
+                agentType={userSettings?.default_agent_type}
+                agentSettingsLoading={userSettingsLoading}
                 enableVoice={!isLoading}
                 secondaryAction={isLoading && (
                   <button
