@@ -10,6 +10,13 @@ from app.models.database.job import Job
 from app.models.database.mcp_oauth import McpOAuthConnection
 from app.models.database.mcp_server import McpServer
 from app.models.database.memory import MemoryEmbedding, MemoryFolder, MemoryRecord
+from app.models.database.memory_event import (
+    MemoryEvent,
+    MemoryEventHead,
+    MemoryEventKey,
+    MemoryEventPayload,
+    MemoryProjectionCheckpoint,
+)
 from app.models.database.provider_credential import ProviderCredential
 from app.models.database.user_settings import UserSettings
 from app.models.database.workflow import Workflow, WorkflowRun, WorkflowStep, WorkflowStepResult
