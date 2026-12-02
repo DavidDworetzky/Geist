@@ -6,6 +6,7 @@ tool-orchestrated LLM turns, and TTS.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import logging
 import re
@@ -28,6 +29,13 @@ from app.services.vad import VADProvider, create_vad
 logger = logging.getLogger(__name__)
 SEGMENT_BOUNDARY = re.compile(r"[.!?](?:[\"')\]]+)?\s+")
 MAX_UNPUNCTUATED_SEGMENT = 180
+
+
+def _event_payload(payload: Any) -> dict[str, Any]:
+    """Return an orchestrator event payload as a plain dict, as the chat SSE stream does."""
+    if dataclasses.is_dataclass(payload) and not isinstance(payload, type):
+        payload = dataclasses.asdict(payload)
+    return payload if isinstance(payload, dict) else {}
 
 
 def _ready_tts_segments(text: str, *, final: bool = False) -> tuple[list[str], str]:
@@ -372,7 +380,7 @@ class VoiceSessionService:
                 if cancellation.is_set():
                     break
                 kind = stream_event.event
-                payload = stream_event.payload if isinstance(stream_event.payload, dict) else {}
+                payload = _event_payload(stream_event.payload)
 
                 if kind == "run_started":
                     run_id = payload.get("run_id")
@@ -381,7 +389,7 @@ class VoiceSessionService:
                         "run_id": run_id,
                         "chat_id": payload.get("chat_id", chat_id),
                     }
-                elif kind == "text_delta":
+                elif kind == "delta":
                     delta = str(payload.get("text") or "")
                     if not delta:
                         continue
