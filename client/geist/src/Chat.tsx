@@ -1261,6 +1261,7 @@ const Chat = () => {
                 agentType={userSettings?.default_agent_type}
                 agentSettingsLoading={userSettingsLoading}
                 voiceAgentSettings={userSettings}
+                memorySettings={memorySettings}
                 enableVoice={!isLoading}
                 secondaryAction={isLoading && (
                   <button

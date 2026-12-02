@@ -112,6 +112,7 @@ async def test_pipeline_voice_orchestrator_tools_exclude_raw_payloads_from_tts(
         vad_provider="rms",
         orchestrator=FakeOrchestrator(),
         enable_tools=True,
+        workspace_id=1,
     )
     try:
         events = [
@@ -172,6 +173,7 @@ async def test_pipeline_voice_approval_gate_cancels_on_interrupt(
         vad_provider="rms",
         orchestrator=ApprovalBlockingOrchestrator(),
         enable_tools=True,
+        workspace_id=1,
     )
     collected: list[dict] = []
 

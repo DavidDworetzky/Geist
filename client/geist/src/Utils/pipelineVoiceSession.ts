@@ -27,6 +27,9 @@ export interface PipelineVoiceOptions {
   ttsModel?: string;
   ttsVoice?: string;
   ttsLanguage?: string;
+  memoryEnabled?: boolean;
+  memoryMode?: 'public' | 'private';
+  folderId?: number | null;
   onReady: () => void;
   onUserText: (text: string) => void;
   onAssistantText: (text: string) => void;
@@ -175,6 +178,9 @@ export class PipelineVoiceSession {
         tts_model: options.ttsModel,
         tts_voice: options.ttsVoice,
         tts_language: options.ttsLanguage,
+        memory_enabled: options.memoryEnabled,
+        memory_mode: options.memoryMode,
+        folder_id: options.folderId ?? undefined,
       })) {
         if (value !== undefined) params.set(key, String(value));
       }
