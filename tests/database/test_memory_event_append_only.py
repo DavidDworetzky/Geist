@@ -58,18 +58,21 @@ def _seed_event_rows(conn, *, user_id: int, event_id: str) -> tuple[int, int]:
             "payload_hash, hash_alg, prev_hash, event_hash"
             ") VALUES ("
             ":event_id, :uid, 1, 'chat.turn.recorded', 1, :now, :now, 'exact', 'thread', "
-            "'user', 'chat', 'user', 'public', :ph, 'sha256:v1', :prev, :eh"
+            "'user', 'chat', 'user', 'public', :ph, :hash_alg, :prev, :eh"
             ") RETURNING seq"
         ),
-        {"event_id": event_id, "uid": user_id, "now": now, "ph": "a" * 64, "prev": "0" * 64, "eh": "b" * 64},
+        {
+            "event_id": event_id, "uid": user_id, "now": now,
+            "ph": "a" * 64, "hash_alg": "sha256:v1", "prev": "0" * 64, "eh": "b" * 64,
+        },
     ).scalar_one()
     dek_id = conn.execute(
-        text("INSERT INTO memory_event_key (user_id, subject, wrapped_dek, created_at) VALUES (:uid, 'thread:1', 'enc:v1:stub', :now) RETURNING dek_id"),
-        {"uid": user_id, "now": now},
+        text("INSERT INTO memory_event_key (user_id, subject, wrapped_dek, created_at) VALUES (:uid, :subject, :wrapped_dek, :now) RETURNING dek_id"),
+        {"uid": user_id, "subject": "thread:1", "wrapped_dek": "enc:v1:stub", "now": now},
     ).scalar_one()
     conn.execute(
-        text("INSERT INTO memory_event_payload (seq, dek_id, content_type, payload, payload_size) VALUES (:seq, :dek_id, 'application/json', '{\"ok\":true}', 11)"),
-        {"seq": seq, "dek_id": dek_id},
+        text("INSERT INTO memory_event_payload (seq, dek_id, content_type, payload, payload_size) VALUES (:seq, :dek_id, 'application/json', :payload, 11)"),
+        {"seq": seq, "dek_id": dek_id, "payload": '{"ok":true}'},
     )
     conn.execute(
         text("INSERT INTO memory_event_head (user_id, last_user_seq, last_event_hash, updated_at) VALUES (:uid, 1, :eh, :now)"),
@@ -95,7 +98,7 @@ def _assert_raw_sql_guards(conn, *, user_id: int, seq: int, dek_id: int) -> None
     _expect_blocked(conn, "DELETE FROM memory_event WHERE seq = :seq", {"seq": seq}, "append-only")
 
     _expect_blocked(conn, "DELETE FROM memory_event_payload WHERE seq = :seq", {"seq": seq}, "cannot be deleted")
-    _expect_blocked(conn, "UPDATE memory_event_payload SET payload = '{\"tampered\":1}' WHERE seq = :seq", {"seq": seq}, "one-way purge")
+    _expect_blocked(conn, "UPDATE memory_event_payload SET payload = :payload WHERE seq = :seq", {"payload": '{"tampered":1}', "seq": seq}, "one-way purge")
     _expect_blocked(conn, "UPDATE memory_event_payload SET payload = NULL, purged_at = :now, payload_size = 0 WHERE seq = :seq", {"now": now, "seq": seq}, "one-way purge")
     with conn.begin_nested():
         conn.execute(text("UPDATE memory_event_payload SET payload = NULL, purged_at = :now WHERE seq = :seq"), {"now": now, "seq": seq})
