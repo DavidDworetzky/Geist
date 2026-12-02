@@ -11,7 +11,7 @@ import logging
 import re
 import threading
 from collections import deque
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Any
@@ -82,8 +82,14 @@ class VoiceSessionService:
         vad_provider: str = "auto",
         silero_vad_threshold: float = 0.5,
         orchestrator: Any | None = None,
-        workspace_id: int = 1,
+        workspace_id: int | None = None,
         enable_tools: bool = True,
+        memory_enabled: bool = False,
+        memory_mode: str = "private",
+        folder_id: int | None = None,
+        agentic_mode: bool = False,
+        enable_intent_router: bool = False,
+        system_prompt_builder: Callable[[str], str] | None = None,
         **provider_kwargs: Any,
     ) -> None:
         """Initialize the voice session service.
@@ -100,9 +106,20 @@ class VoiceSessionService:
             silero_vad_threshold: Speech probability threshold for Silero VAD.
             orchestrator: Optional ``ChatOrchestrator`` for tool-enabled voice turns.
             workspace_id: Workspace identifier for tool orchestration and approvals.
+                Required when tool orchestration is enabled.
             enable_tools: Whether to route turns through ``orchestrator`` when provided.
+            memory_enabled: The chat's memory setting for orchestrated turns.
+                Defaults to off so an unresolved chat is never stored as memory.
+            memory_mode: The chat's memory visibility (``"public"`` or ``"private"``).
+            folder_id: The chat's private memory folder, if any.
+            agentic_mode: Whether orchestrated turns may run the agentic goal loop.
+            enable_intent_router: Whether orchestrated turns use the tool intent router.
+            system_prompt_builder: Builds the per-turn system prompt (including memory
+                context) from the transcript; overrides ``system_prompt`` when set.
             **provider_kwargs: Additional provider-specific keyword arguments.
         """
+        if orchestrator is not None and enable_tools and workspace_id is None:
+            raise ValueError("workspace_id is required for tool-enabled voice sessions")
         self.agent = agent
         self.sample_rate = sample_rate
         self.vad_threshold = vad_threshold
@@ -111,6 +128,12 @@ class VoiceSessionService:
         self.orchestrator = orchestrator
         self.workspace_id = workspace_id
         self.enable_tools = enable_tools
+        self.memory_enabled = memory_enabled
+        self.memory_mode = memory_mode
+        self.folder_id = folder_id
+        self.agentic_mode = agentic_mode
+        self.enable_intent_router = enable_intent_router
+        self.system_prompt_builder = system_prompt_builder
 
         # Resolve fallback language for MMS when stt_language is "auto".
         stt_kwargs = dict(provider_kwargs)
@@ -324,6 +347,8 @@ class VoiceSessionService:
         emitted_terminal_audio = False
 
         assert self.orchestrator is not None
+        if self.system_prompt_builder is not None:
+            system_prompt = self.system_prompt_builder(transcript)
         config = ModelRequestConfig()
         stream = self.orchestrator.stream(
             backend=self.agent,
@@ -333,7 +358,12 @@ class VoiceSessionService:
             config=config,
             system_prompt=system_prompt,
             enable_tools=True,
+            enable_intent_router=self.enable_intent_router,
+            memory_enabled=self.memory_enabled,
+            memory_mode=self.memory_mode,
+            folder_id=self.folder_id,
             interactive=True,
+            agentic_mode=self.agentic_mode,
             cancellation=cancellation,
         )
 

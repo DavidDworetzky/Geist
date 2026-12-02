@@ -8,6 +8,7 @@ import LiveCallPanel from './LiveCallPanel';
 import ChatTextArea from './ChatTextArea';
 import useLiveTools, { submitVoiceToolApproval } from '../Hooks/useLiveTools';
 import { UserSettings } from '../Hooks/useUserSettings';
+import { ChatMemorySettings } from '../Hooks/useChatMemory';
 
 interface EnhancedChatInputProps {
   value: string;
@@ -25,6 +26,7 @@ interface EnhancedChatInputProps {
   modelLoading?: boolean;
   onShowModelError?: () => void;
   voiceAgentSettings?: UserSettings | null;
+  memorySettings?: Pick<ChatMemorySettings, 'memory_enabled' | 'memory_mode' | 'folder_id'>;
 }
 
 interface FileSuggestion extends FileItem {
@@ -47,6 +49,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   modelLoading = false,
   onShowModelError,
   voiceAgentSettings = null,
+  memorySettings,
 }) => {
   const inputStatusId = useId();
   const hasInputStatus = modelLoading || Boolean(onShowModelError);
@@ -83,6 +86,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
     ttsModel: voiceSelection.ttsModel,
     ttsVoice: voiceSelection.ttsVoice,
     ttsLanguage: voiceSelection.ttsLanguage,
+    memorySettings,
     onLiveStart: liveTools.reset,
     onLiveDelegate: voiceAgentSettings ? liveTools.delegate : undefined,
     onTranscriptFinal: (text) => {
@@ -220,7 +224,11 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
           onToolApproval={submitVoiceToolApproval}
           onDelegateLocalTools={
             voiceSelection.ttsProvider === 'local_live' && voiceAgentSettings
-              ? () => void delegateLocalLive()
+              ? () => {
+                delegateLocalLive().catch(error => {
+                  setVoiceError(error instanceof Error ? error.message : 'Could not run tools on the last request.');
+                });
+              }
               : undefined
           }
         />
