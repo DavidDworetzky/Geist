@@ -16,6 +16,7 @@ interface EnhancedChatInputProps {
   handleKeyDown?: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
   sessionId?: number;
   agentType?: string;
+  agentSettingsLoading?: boolean;
   enableVoice?: boolean;
   submitLabel?: string;
   secondaryAction?: React.ReactNode;
@@ -37,6 +38,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   handleKeyDown: externalHandleKeyDown,
   sessionId = 1,
   agentType,
+  agentSettingsLoading = false,
   enableVoice = true,
   submitLabel = 'Send',
   secondaryAction,
@@ -87,7 +89,9 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   if (!voiceReady) {
     voiceUnavailable = catalog.loading ? 'Loading voice models…' : 'Choose an installed voice in voice settings.';
   } else if (pipeline && !agentType) {
-    voiceUnavailable = 'This voice needs your chat settings, which could not be loaded.';
+    voiceUnavailable = agentSettingsLoading
+      ? 'Loading your chat settings…'
+      : 'This voice needs your chat settings, which could not be loaded.';
   } else if (pipeline && disabled) {
     voiceUnavailable = 'This voice needs an available chat model.';
   }
@@ -261,7 +265,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
                 isRecording={isRecording}
                 isProcessing={isProcessing}
                 onClick={() => { setVoiceError(''); toggleRecording(); }}
-                disabled={Boolean(voiceUnavailable) || (voiceSelection.mode === 'dictation' && disabled)}
+                disabled={!isRecording && (Boolean(voiceUnavailable) || (voiceSelection.mode === 'dictation' && disabled))}
                 mode={voiceSelection.mode}
               />
             </>
