@@ -286,6 +286,8 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
         validation_profile="whisper_stt_transformers",
         sample_rate=16_000,
         primary_weight="model.safetensors",
+        primary_weight_size_bytes=1_617_824_864,
+        primary_weight_sha256="542566a422ae4f3fd23f1ba11add198fca01bbf82e66e6a2857b3f608b1eb9d1",
         allow_patterns=(
             "config.json",
             "generation_config.json",

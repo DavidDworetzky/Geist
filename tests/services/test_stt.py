@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -23,6 +25,24 @@ from app.services.stt import (
     default_stt_provider,
     get_supported_stt_providers,
 )
+
+
+FAKE_WEIGHT = b"{}"
+CURATED_WHISPER = next(a for a in CURATED_LOCAL_ARTIFACTS if a.id == LOCAL_WHISPER_ARTIFACT_ID)
+
+
+def _manager_with_fake_whisper_pins(model_home: Path) -> LocalModelManager:
+    """Manager whose Whisper artifact pins the fake snapshot's tiny primary weight."""
+    fake_whisper = dataclasses.replace(
+        CURATED_WHISPER,
+        primary_weight_size_bytes=len(FAKE_WEIGHT),
+        primary_weight_sha256=hashlib.sha256(FAKE_WEIGHT).hexdigest(),
+    )
+    artifacts = tuple(
+        fake_whisper if artifact.id == LOCAL_WHISPER_ARTIFACT_ID else artifact
+        for artifact in CURATED_LOCAL_ARTIFACTS
+    )
+    return LocalModelManager(model_home=model_home, artifacts=artifacts)
 
 
 def _install_fake_whisper_snapshot(manager: LocalModelManager) -> Path:
@@ -69,7 +89,7 @@ def test_curated_local_stt_artifact_excluded_from_llm_catalog(tmp_path: Path) ->
 
 def test_local_whisper_snapshot_verification_detects_missing_files(tmp_path: Path) -> None:
     """Incomplete local Whisper snapshots fail verification and stay not_installed."""
-    manager = LocalModelManager(model_home=tmp_path)
+    manager = _manager_with_fake_whisper_pins(tmp_path)
     target = _install_fake_whisper_snapshot(manager)
     assert manager.status(LOCAL_WHISPER_ARTIFACT_ID)["status"] == "installed"
 
@@ -90,7 +110,7 @@ def test_transformers_whisper_adapter_local_files_only_and_language_routing(
 ) -> None:
     """Local Whisper loads strictly with local_files_only=True and routes auto vs explicit language."""
     clear_shared_models()
-    manager = LocalModelManager(model_home=tmp_path)
+    manager = _manager_with_fake_whisper_pins(tmp_path)
     model_path = _install_fake_whisper_snapshot(manager)
 
     fake_features = MagicMock()
@@ -127,11 +147,71 @@ def test_transformers_whisper_adapter_local_files_only_and_language_routing(
     clear_shared_models()
 
 
+def test_curated_whisper_primary_weight_is_pinned_to_revision() -> None:
+    """Values match the Hugging Face LFS metadata for model.safetensors at the pinned revision."""
+    assert CURATED_WHISPER.revision == "41f01f3fe87f28c78e2fbf8b568835947dd65ed9"
+    assert CURATED_WHISPER.primary_weight == "model.safetensors"
+    assert CURATED_WHISPER.primary_weight_size_bytes == 1_617_824_864
+    assert (
+        CURATED_WHISPER.primary_weight_sha256
+        == "542566a422ae4f3fd23f1ba11add198fca01bbf82e66e6a2857b3f608b1eb9d1"
+    )
+
+
+def test_local_whisper_snapshot_rejects_tampered_primary_weight(tmp_path: Path) -> None:
+    manager = _manager_with_fake_whisper_pins(tmp_path)
+    target = _install_fake_whisper_snapshot(manager)
+    artifact = manager.get_artifact(LOCAL_WHISPER_ARTIFACT_ID)
+    assert LocalModelManager._verify_snapshot(artifact, target) == artifact.revision
+
+    (target / "model.safetensors").write_bytes(b"[]")
+    with pytest.raises(ValueError, match="SHA-256"):
+        LocalModelManager._verify_snapshot(artifact, target)
+    (target / "model.safetensors").write_bytes(b"{}{}")
+    with pytest.raises(ValueError, match="unexpected size"):
+        LocalModelManager._verify_snapshot(artifact, target, verify_weights=False)
+
+
+@pytest.mark.parametrize(
+    "seconds,expected_frames,long_form",
+    [(10, 3000, False), (45, 4500, True), (120, 12000, True)],
+)
+def test_local_whisper_transcribes_audio_past_thirty_seconds(
+    seconds: int, expected_frames: int, long_form: bool
+) -> None:
+    """Clips over 30 s reach generate() untruncated and use long-form decoding."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    from adapters.shared_model_cache import SharedModel
+
+    feature_extractor = transformers.WhisperFeatureExtractor()
+    processor = MagicMock(side_effect=feature_extractor)
+    processor.batch_decode.return_value = [" full transcript "]
+    model = MagicMock()
+    model.generate.return_value = [[1, 2, 3]]
+
+    adapter = TransformersWhisperAdapter(device="cpu")
+    adapter._shared = SharedModel(model=(processor, model, torch.float32))
+    audio = np.zeros(seconds * 16_000, dtype=np.float32)
+
+    assert adapter.transcribe(audio, language="en") == "full transcript"
+    features = model.generate.call_args.args[0]
+    kwargs = model.generate.call_args.kwargs
+    assert features.shape[-1] == expected_frames
+    assert kwargs["language"] == "en"
+    if long_form:
+        assert kwargs["return_timestamps"] is True
+        assert kwargs["attention_mask"].shape[-1] == expected_frames
+        assert processor.call_args.kwargs["truncation"] is False
+    else:
+        assert "attention_mask" not in kwargs
+
+
 def test_default_stt_provider_prefers_installed_local_whisper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Catalog defaults to mms until local_whisper is installed and runtime_ready."""
-    manager = LocalModelManager(model_home=tmp_path)
+    manager = _manager_with_fake_whisper_pins(tmp_path)
     monkeypatch.setattr("app.services.local_models.get_local_model_manager", lambda: manager)
 
     before = get_supported_stt_providers()
