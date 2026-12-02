@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LOCAL_WHISPER_MODEL = "openai/whisper-large-v3-turbo"
 LOCAL_WHISPER_ARTIFACT_ID = "whisper-large-v3-turbo-transformers"
+WHISPER_WINDOW_SAMPLES = 30 * 16_000
 
 
 def normalize_whisper_language(language: str | None) -> str | None:
@@ -147,11 +148,26 @@ class TransformersWhisperAdapter(InertAdapter):
             return ""
 
         normalized_language = normalize_whisper_language(language)
+        long_form = audio.size > WHISPER_WINDOW_SAMPLES
         with self._shared.lock:
             processor, model, dtype = self._shared.model
-            inputs = processor(audio, sampling_rate=16_000, return_tensors="pt")
-            input_features = inputs.input_features.to(device=self.device, dtype=dtype)
             generate_kwargs: dict[str, Any] = {"task": "transcribe"}
+            if long_form:
+                # The feature extractor truncates to one 30 s window by default;
+                # keep every frame and let generate() decode window by window.
+                inputs = processor(
+                    audio,
+                    sampling_rate=16_000,
+                    return_tensors="pt",
+                    truncation=False,
+                    padding="longest",
+                    return_attention_mask=True,
+                )
+                generate_kwargs["attention_mask"] = inputs.attention_mask.to(device=self.device)
+                generate_kwargs["return_timestamps"] = True
+            else:
+                inputs = processor(audio, sampling_rate=16_000, return_tensors="pt")
+            input_features = inputs.input_features.to(device=self.device, dtype=dtype)
             if normalized_language is not None:
                 generate_kwargs["language"] = normalized_language
             with torch.inference_mode():
