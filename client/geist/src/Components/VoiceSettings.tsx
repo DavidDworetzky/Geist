@@ -88,6 +88,14 @@ export const sttModelIsReady = (model: STTModelInfo): boolean => {
   return model.runtime_ready !== false;
 };
 
+/** Keep the chosen speech language only when the newly selected STT model supports it. */
+export const supportedSttLanguage = (model: STTModelInfo | undefined, current: string | undefined): string => {
+  const languages = model?.languages?.length ? model.languages : DEFAULT_STT_LANGUAGES;
+  const wanted = current || 'auto';
+  if (languages.some(language => language.code === wanted)) return wanted;
+  return languages.find(language => language.code === 'auto')?.code ?? languages[0]?.code ?? 'auto';
+};
+
 /** Live chat offers speech-to-speech providers and downloadable local voices. */
 export const isLiveProvider = (provider: TTSProviderInfo): boolean => (
   provider.mode === 'conversation' || provider.models.some(model => Boolean(model.artifact))
@@ -129,6 +137,16 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ selection, onChange, disa
       ...selection,
       sttProvider: matchedProvider.provider,
       sttModel: matchedModel.id,
+      sttLanguage: supportedSttLanguage(matchedModel, selection.sttLanguage),
+    });
+  };
+
+  const selectSttModel = (modelId: string) => {
+    const matchedModel = selectedSttProvider?.models.find(item => item.id === modelId);
+    onChange({
+      ...selection,
+      sttModel: modelId,
+      sttLanguage: supportedSttLanguage(matchedModel, selection.sttLanguage),
     });
   };
 
@@ -159,7 +177,7 @@ const VoiceSettings: React.FC<VoiceSettingsProps> = ({ selection, onChange, disa
           <select
             disabled={disabled}
             value={selection.sttModel || selectedSttProvider.default_model}
-            onChange={event => onChange({ ...selection, sttModel: event.target.value })}
+            onChange={event => selectSttModel(event.target.value)}
           >
             {selectedSttProvider.models.map(option => {
               const ready = sttModelIsReady(option);
