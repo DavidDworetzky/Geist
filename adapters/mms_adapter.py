@@ -87,6 +87,46 @@ class MMSAdapter(InertAdapter):
         """Return supported adapter actions."""
         return ["transcribe"]
 
+    def _load_base_model(self) -> Any:
+        """Load the cached base checkpoint, whose built-in adapter weights are English.
+
+        Passing ``target_lang`` to ``from_pretrained`` invokes an additional adapter
+        loader that does not inherit the offline flag, so adapters load separately.
+        """
+        from transformers import Wav2Vec2ForCTC
+
+        model = Wav2Vec2ForCTC.from_pretrained(self.model_id, local_files_only=True)
+        model.eval()
+        return model
+
+    def _switch_language(self, target_lang: str) -> None:
+        """Swap the shared model's adapter weights, then the tokenizer vocabulary.
+
+        Must be called with ``_MODEL_LOCK`` held. The tokenizer switches only after
+        the adapter loads, so a failed load leaves both on the previous language.
+        """
+        global _MODEL, _PROCESSOR, _ACTIVE_LANGUAGE
+        try:
+            try:
+                _MODEL.load_adapter(target_lang, local_files_only=True)
+            except OSError as error:
+                if target_lang != "eng":
+                    raise RuntimeError(
+                        f"MMS language adapter '{target_lang}' is not cached locally."
+                    ) from error
+                # Downloads cache only the base checkpoint, which already holds the
+                # English adapter, so reload it instead of fetching adapter.eng.
+                _MODEL = self._load_base_model()
+        except RuntimeError:
+            raise
+        except Exception:
+            # A load that failed after reading weights may leave the model half
+            # switched; drop it so the next call reloads a clean base checkpoint.
+            _MODEL = _PROCESSOR = _ACTIVE_LANGUAGE = None
+            raise
+        _PROCESSOR.tokenizer.set_target_lang(target_lang)
+        _ACTIVE_LANGUAGE = target_lang
+
     def transcribe(self, audio_data: Any, language: str | None = "auto") -> str:
         """Transcribe mono 16 kHz float32 audio samples using Meta MMS.
 
@@ -98,7 +138,7 @@ class MMSAdapter(InertAdapter):
             Transcribed text string.
         """
         import torch
-        from transformers import AutoProcessor, Wav2Vec2ForCTC
+        from transformers import AutoProcessor
 
         global _MODEL, _PROCESSOR, _ACTIVE_LANGUAGE
         target_lang = resolve_mms_language(language, fallback=self.default_language)
@@ -108,32 +148,18 @@ class MMSAdapter(InertAdapter):
             if _MODEL is None:
                 try:
                     processor = AutoProcessor.from_pretrained(self.model_id, local_files_only=True)
-                    # The base checkpoint already contains English weights.
-                    # Passing target_lang invokes an additional adapter loader
-                    # that does not inherit from_pretrained's offline flag.
-                    model = Wav2Vec2ForCTC.from_pretrained(self.model_id, local_files_only=True)
+                    model = self._load_base_model()
                 except OSError as error:
                     raise RuntimeError(
                         "MMS speech recognition is not cached. Download it first with "
                         "uv run python scripts/download_models.py --voice_model mms-1b-all"
                     ) from error
                 processor.tokenizer.set_target_lang("eng")
-                model.eval()
                 _PROCESSOR, _MODEL = processor, model
                 _ACTIVE_LANGUAGE = "eng"
 
             if target_lang != _ACTIVE_LANGUAGE:
-                _PROCESSOR.tokenizer.set_target_lang(target_lang)
-                if target_lang != "eng" and hasattr(_MODEL, "load_adapter"):
-                    try:
-                        _MODEL.load_adapter(target_lang, local_files_only=True)
-                    except TypeError:
-                        _MODEL.load_adapter(target_lang)
-                    except OSError as error:
-                        raise RuntimeError(
-                            f"MMS language adapter '{target_lang}' is not cached locally."
-                        ) from error
-                _ACTIVE_LANGUAGE = target_lang
+                self._switch_language(target_lang)
 
             inputs = _PROCESSOR(audio_data, sampling_rate=16_000, return_tensors="pt")
             with torch.inference_mode():
