@@ -504,7 +504,11 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
     userSettings?.default_local_model,
   ]);
 
-  const handleSseEvent = (eventBlock: string, turnPrompt: string, onFinal?: (response: CompleteTextResponse) => void): string | null => {
+  const handleSseEvent = (
+    eventBlock: string,
+    turnPrompt: string,
+    onFinal?: (response: CompleteTextResponse) => void,
+  ): string | null => {
     const parsedEvent = parseSseEventBlock(eventBlock);
     if (!parsedEvent) return null;
 
@@ -589,7 +593,11 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
       memory_mode: 'public' | 'private';
       folder_id: number | null;
     },
-    execution?: { signal?: AbortSignal; agenticMode?: boolean; onFinal?: (response: CompleteTextResponse) => void },
+    execution?: {
+      signal?: AbortSignal;
+      agenticMode?: boolean;
+      onFinal?: (response: CompleteTextResponse) => void;
+    },
   ) => {
     if (execution?.signal?.aborted) return;
     clearPendingText();
@@ -621,8 +629,12 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ prompt, ...params, ...memorySettings,
-          ...(execution?.agenticMode === undefined ? {} : { agentic_mode: execution.agenticMode }) }),
+        body: JSON.stringify({
+          prompt,
+          ...params,
+          ...memorySettings,
+          ...(execution?.agenticMode === undefined ? {} : { agentic_mode: execution.agenticMode }),
+        }),
         signal: abortController.signal,
       });
 

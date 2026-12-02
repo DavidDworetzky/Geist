@@ -58,14 +58,21 @@ export default function Models(): JSX.Element {
   } = useLocalArtifacts({ pollWhileBusy: true });
   const [localActionError, setLocalActionError] = useState<string | null>(null);
   const [localAction, setLocalAction] = useState<string | null>(null);
+  const [pendingCloudSwitch, setPendingCloudSwitch] = useState<{
+    provider: string;
+    model: ModelInfo;
+  } | null>(null);
   const [providerActionError, setProviderActionError] = useState<string | null>(null);
   const [providerAction, setProviderAction] = useState<string | null>(null);
   const [expandedProviders, setExpandedProviders] = useState<Set<string> | null>(null);
   const [activeTab, setActiveTab] = useState<ModelsTab>('local');
 
   const onlineProviders = providers.filter(provider => !NON_ONLINE_PROVIDER_IDS.has(provider));
-  const compatibleLocalArtifacts = localArtifacts.filter(artifact => artifact.supported !== false);
-  const installingLocalArtifact = compatibleLocalArtifacts.find(isArtifactInstalling);
+  const compatibleLocalArtifacts = localArtifacts.filter(artifact => artifact.supported !== false
+    && (!artifact.modality || artifact.modality === 'llm'));
+  const voiceArtifacts = localArtifacts.filter(artifact => artifact.supported !== false
+    && (artifact.modality === 'tts' || artifact.modality === 'stt'));
+  const installingLocalArtifact = localArtifacts.find(isArtifactInstalling);
 
   useEffect(() => {
     if (onlineProviders.length === 0 || settingsLoading) return;
@@ -145,7 +152,7 @@ export default function Models(): JSX.Element {
     }
   };
 
-  const selectProviderModel = async (provider: string, model: ModelInfo) => {
+  const commitProviderModel = async (provider: string, model: ModelInfo) => {
     const actionId = `${provider}-${model.id}`;
     setProviderAction(actionId);
     setProviderActionError(null);
@@ -162,6 +169,20 @@ export default function Models(): JSX.Element {
     } finally {
       setProviderAction(null);
     }
+  };
+
+  const selectProviderModel = async (provider: string, model: ModelInfo) => {
+    if (settings?.privacy_mode === 'local_only') {
+      setProviderActionError(
+        'Local-Only privacy mode is enabled. Disable Local-Only mode in Settings > Privacy & Data Protection before switching to a cloud model.',
+      );
+      return;
+    }
+    if (settings?.privacy_mode === 'strict_zdr' && settings?.default_agent_type === 'local') {
+      setPendingCloudSwitch({ provider, model });
+      return;
+    }
+    await commitProviderModel(provider, model);
   };
 
   const toggleProvider = (provider: string) => {
@@ -361,6 +382,113 @@ export default function Models(): JSX.Element {
           )}
         </div>
           </section>
+
+          {voiceArtifacts.length > 0 && (
+            <section className="provider-panel local-model-panel" aria-labelledby="voice-model-files-heading">
+              <div className="provider-panel-header">
+                <div>
+                  <h3 id="voice-model-files-heading">Voice models</h3>
+                  <p>Download curated low-latency voice models for this computer.</p>
+                </div>
+              </div>
+              <div className="model-table">
+                <div className="model-table-row model-table-heading">
+                  <span>Artifact</span>
+                  <span>Runtime</span>
+                  <span>Status</span>
+                  <span>Actions</span>
+                </div>
+                {voiceArtifacts.map(artifact => {
+                  const busy = isArtifactInstalling(artifact);
+                  const anotherArtifactInstalling = Boolean(
+                    installingLocalArtifact && installingLocalArtifact.id !== artifact.id
+                  );
+                  const total = artifact.total_bytes ?? 0;
+                  return (
+                    <div className="model-table-row" key={artifact.id}>
+                      <span>
+                        <strong>{artifact.display_name}</strong>
+                        <small>
+                          {artifact.modality === 'stt'
+                            ? `Speech-to-text · ${artifact.sample_rate || 16000} Hz`
+                            : `${artifact.default_voice} · ${artifact.sample_rate || 0} Hz`}
+                        </small>
+                        {artifact.license_url ? (
+                          <small>
+                            <a href={artifact.license_url} target="_blank" rel="noreferrer">
+                              {artifact.license || 'Model license'}
+                            </a>
+                          </small>
+                        ) : artifact.license ? <small>{artifact.license}</small> : null}
+                      </span>
+                      <span>
+                        {artifact.runtime === 'mlx_audio'
+                          ? 'MLX Audio'
+                          : artifact.runtime === 'transformers_whisper'
+                            ? 'Transformers (Local)'
+                            : 'NeMo-Speech.cpp'}
+                      </span>
+                      <span>
+                        {artifact.status}
+                        {busy && (
+                          <small>
+                            {artifact.progress_unit === 'files'
+                              ? `${artifact.progress_completed ?? 0} / ${artifact.progress_total ?? '?'} files`
+                              : `${formatBytes(artifact.bytes_downloaded)} / ${formatBytes(total)}`}
+                          </small>
+                        )}
+                        {artifact.status === 'installed' && artifact.runtime_ready === false && (
+                          <small>{artifact.runtime_detail}</small>
+                        )}
+                        {artifact.status === 'installed' && artifact.runtime_ready === true && (
+                          <small>Ready in Voice settings.</small>
+                        )}
+                        {artifact.error && <small>{artifact.error}</small>}
+                      </span>
+                      <span className="settings-inline-actions">
+                        {artifact.status === 'installed' ? (
+                          <button
+                            className="button button-secondary button-small"
+                            disabled={localAction === artifact.id}
+                            onClick={() => void runArtifactAction(artifact.id, 'remove')}
+                          >
+                            Remove
+                          </button>
+                        ) : busy ? (
+                          <button
+                            className="button button-secondary button-small"
+                            disabled={localAction === artifact.id || artifact.status === 'cancelling'}
+                            onClick={() => void runArtifactAction(artifact.id, 'cancel')}
+                          >
+                            {artifact.status === 'cancelling' ? 'Cancelling…' : 'Cancel'}
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              className="button button-secondary button-small"
+                              disabled={localAction === artifact.id || anotherArtifactInstalling}
+                              onClick={() => void installArtifact(artifact)}
+                            >
+                              Download
+                            </button>
+                            {artifact.bytes_downloaded > 0 && (
+                              <button
+                                className="button button-secondary button-small"
+                                disabled={localAction === artifact.id}
+                                onClick={() => void runArtifactAction(artifact.id, 'remove')}
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
         </div>
       )}
 
@@ -490,6 +618,44 @@ export default function Models(): JSX.Element {
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {pendingCloudSwitch && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cloud-switch-warning-title"
+          className="notice notice-warning"
+          style={{ marginTop: '1rem', padding: '1rem' }}
+        >
+          <h3 id="cloud-switch-warning-title">Switch to external cloud model?</h3>
+          <p>
+            You are switching from local inference to {pendingCloudSwitch.model.name} (
+            {pendingCloudSwitch.provider}) while Strict ZDR privacy mode is active.
+            Future prompts will be sent to this external provider (only OpenRouter with
+            Zero Data Retention enforcement is permitted under Strict ZDR).
+          </p>
+          <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.75rem' }}>
+            <button
+              type="button"
+              className="button button-small"
+              onClick={() => {
+                const target = pendingCloudSwitch;
+                setPendingCloudSwitch(null);
+                void commitProviderModel(target.provider, target.model);
+              }}
+            >
+              Confirm cloud switch
+            </button>
+            <button
+              type="button"
+              className="button button-secondary button-small"
+              onClick={() => setPendingCloudSwitch(null)}
+            >
+              Cancel
+            </button>
+          </div>
         </div>
       )}
     </section>

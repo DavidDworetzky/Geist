@@ -122,8 +122,12 @@ export class LiveVoiceSession {
       const response = await fetch('/api/v1/voice/live/session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sdp, model: this.options.model || 'gpt-live-1', voice: this.options.voice || 'marin',
-          tools_enabled: Boolean(this.options.onDelegate) }),
+        body: JSON.stringify({
+          sdp,
+          model: this.options.model || 'gpt-live-1',
+          voice: this.options.voice || 'marin',
+          tools_enabled: Boolean(this.options.onDelegate),
+        }),
         signal: this.abort.signal
       });
       const result = await responseBody(response);

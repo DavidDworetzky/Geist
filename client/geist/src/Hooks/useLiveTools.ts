@@ -2,6 +2,24 @@ import useCompleteText from './useCompleteText';
 import { UserSettings } from './useUserSettings';
 import { CompleteTextResponse, ToolApprovalDecision } from '../chatTypes';
 
+export async function submitVoiceToolApproval(
+  runId: string,
+  callId: string,
+  decision: ToolApprovalDecision,
+): Promise<void> {
+  const response = await fetch(`/agent/runs/${encodeURIComponent(runId)}/tool_approval`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ call_id: callId, decision }),
+  });
+  if (!response.ok) {
+    const error = new Error('Could not submit tool approval.');
+    if (response.status === 422) error.name = 'ApprovalDecisionRejected';
+    if (response.status === 404) error.name = 'ApprovalUnavailable';
+    throw error;
+  }
+}
+
 export default function useLiveTools(settings: UserSettings | null) {
   const chat = useCompleteText(settings);
 
@@ -25,19 +43,13 @@ export default function useLiveTools(settings: UserSettings | null) {
     return text || 'The task returned no spoken answer. Check the on-screen tool activity.';
   };
 
-  const approve = async (runId: string, callId: string, decision: ToolApprovalDecision) => {
-    const response = await fetch(`/agent/runs/${encodeURIComponent(runId)}/tool_approval`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ call_id: callId, decision }),
-    });
-    if (!response.ok) {
-      const error = new Error('Could not submit tool approval.');
-      if (response.status === 422) error.name = 'ApprovalDecisionRejected';
-      if (response.status === 404) error.name = 'ApprovalUnavailable';
-      throw error;
-    }
+  return {
+    delegate,
+    approve: submitVoiceToolApproval,
+    reset: chat.resetChatSession,
+    cancel: chat.cancelGeneration,
+    turn: chat.activeTurn || chat.completedTurn,
+    loading: chat.loading,
+    error: chat.error,
   };
-
-  return { delegate, approve, reset: chat.resetChatSession, cancel: chat.cancelGeneration,
-    turn: chat.activeTurn || chat.completedTurn, loading: chat.loading, error: chat.error };
 }
