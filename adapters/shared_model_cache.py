@@ -24,6 +24,7 @@ class SharedModel:
 
 _models: dict[Hashable, SharedModel] = {}
 _models_lock = threading.Lock()
+_load_locks: dict[Hashable, threading.Lock] = {}
 
 
 def get_shared_model(key: Hashable, loader: Callable[[], Any]) -> SharedModel:
@@ -38,9 +39,18 @@ def get_shared_model(key: Hashable, loader: Callable[[], Any]) -> SharedModel:
     """
     with _models_lock:
         entry = _models.get(key)
+        if entry is not None:
+            return entry
+        load_lock = _load_locks.setdefault(key, threading.Lock())
+    # Loading can take minutes; hold only this key's lock so lookups of other
+    # (or already cached) models are never blocked behind it.
+    with load_lock:
+        with _models_lock:
+            entry = _models.get(key)
         if entry is None:
             entry = SharedModel(model=loader())
-            _models[key] = entry
+            with _models_lock:
+                _models[key] = entry
         return entry
 
 
@@ -48,3 +58,4 @@ def clear_shared_models() -> None:
     """Drop every cached model (used by tests and explicit unloads)."""
     with _models_lock:
         _models.clear()
+        _load_locks.clear()
