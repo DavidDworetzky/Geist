@@ -10,6 +10,16 @@ export interface LanguageOption {
   display_name: string;
 }
 
+export interface VoiceArtifactStatus {
+  id: string;
+  status: string;
+  supported: boolean;
+  runtime_ready: boolean;
+  runtime_detail?: string | null;
+  license?: string | null;
+  license_url?: string | null;
+}
+
 export interface TTSModelInfo {
   id: string;
   display_name: string;
@@ -20,15 +30,7 @@ export interface TTSModelInfo {
   supports_voice_cloning: boolean;
   voices: VoiceOption[];
   languages: LanguageOption[];
-  artifact?: {
-    id: string;
-    status: string;
-    supported: boolean;
-    runtime_ready: boolean;
-    runtime_detail?: string | null;
-    license?: string | null;
-    license_url?: string | null;
-  };
+  artifact?: VoiceArtifactStatus;
 }
 
 export interface TTSProviderInfo {
@@ -41,9 +43,32 @@ export interface TTSProviderInfo {
   models: TTSModelInfo[];
 }
 
+export interface STTModelInfo {
+  id: string;
+  display_name: string;
+  sample_rate: number;
+  supports_auto_language?: boolean;
+  languages?: LanguageOption[];
+  runtime_ready?: boolean;
+  runtime_detail?: string | null;
+  artifact?: VoiceArtifactStatus;
+}
+
+export interface STTProviderInfo {
+  provider: string;
+  display_name: string;
+  type: string;
+  default_model: string;
+  runtime_ready?: boolean;
+  runtime_detail?: string | null;
+  models: STTModelInfo[];
+}
+
 export interface VoiceModelsResponse {
   default_provider: string;
   providers: TTSProviderInfo[];
+  default_stt_provider?: string;
+  stt_providers?: STTProviderInfo[];
 }
 
 export interface UseVoiceModelsReturn {
@@ -53,9 +78,9 @@ export interface UseVoiceModelsReturn {
 }
 
 /**
- * Fetches the supported voice/TTS provider catalog from the backend.
+ * Fetches the supported voice TTS and STT provider catalog from the backend.
  * The fetch is deferred until `enabled` is true so the chat input does not
- * hit the API unless the user actually opens the voice settings panel.
+ * hit the API unless voice controls are active.
  */
 const useVoiceModels = (enabled: boolean): UseVoiceModelsReturn => {
   const [data, setData] = useState<VoiceModelsResponse | null>(null);

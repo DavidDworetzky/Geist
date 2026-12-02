@@ -1260,6 +1260,8 @@ const Chat = () => {
                 sessionId={routeChatId ?? state_chat_id ?? 1}
                 agentType={userSettings?.default_agent_type}
                 agentSettingsLoading={userSettingsLoading}
+                voiceAgentSettings={userSettings}
+                memorySettings={memorySettings}
                 enableVoice={!isLoading}
                 secondaryAction={isLoading && (
                   <button
