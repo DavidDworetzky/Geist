@@ -189,6 +189,85 @@ def test_delayed_pairing_confirmation_reuses_approved_token(tmp_path, monkeypatc
     assert fingerprint not in peers.pending
 
 
+@pytest.mark.asyncio
+async def test_paired_model_selection_and_identity_failures(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    from app import inference_client as peers
+    from app.api.v1.endpoints import models
+    from app.models.user_settings import AgentFactoryConfig, UserSettingsResponse
+
+    monkeypatch.setenv("GEIST_DATA_DIR", str(tmp_path))
+    fingerprint = "b" * 64
+    provider = "geist-host-" + fingerprint
+    path = peers.record_path(fingerprint)
+    path.parent.mkdir()
+    path.write_text(json.dumps({"base": "https://127.0.0.1:8443", "model": "demo", "tools": True}))
+    assert provider in await models.get_providers()
+    assert [entry.id for entry in await models.get_models_by_provider(provider)] == ["demo"]
+    settings = UserSettingsResponse.model_construct(
+        default_agent_type="online", default_online_model="demo", default_online_provider=provider
+    )
+    assert (
+        AgentFactoryConfig.from_user_settings(settings).endpoint == "geist-paired://" + fingerprint
+    )
+    with pytest.raises(ValueError, match="Host model changed"):
+        peers.create_paired_agent(fingerprint, None, "different", {})
+    target = peers.Confirm(host="127.0.0.1", fingerprint=fingerprint)
+    monkeypatch.setattr(peers, "probe", lambda _: ("a" * 64, "test cert"))
+    assert peers.inspect_target(target)["fingerprint"] == "a" * 64
+    with pytest.raises(HTTPException) as mismatch:
+        peers.pair(target)
+    assert mismatch.value.status_code == 409
+
+
+def test_online_agent_refreshes_only_after_configuration_changes(monkeypatch):
+    from agents.agent_type import AgentType
+    from app import main, online_configuration
+
+    key = AgentType.HTTPAGENT
+    monkeypatch.setitem(main.agent_cache, key, None)
+    monkeypatch.setitem(main._agent_cache_signatures, key, None)
+    monkeypatch.setitem(main.agent_mappings, key, object)
+    first = main.get_or_create_agent(key)
+    assert main.get_or_create_agent(key) is first
+    online_configuration.invalidate_online_agent()
+    assert main.get_or_create_agent(key) is not first
+
+
+@pytest.mark.asyncio
+async def test_desktop_restores_normal_lifespan_after_host_failure(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+
+    from app import main
+    from app.inference_desktop import DesktopModes
+
+    events = []
+
+    @asynccontextmanager
+    async def lifespan(app):
+        events.append("normal started")
+        yield
+        events.append("normal stopped")
+
+    async def fail_host(spec, hardware):
+        events.append("host attempted")
+        raise RuntimeError("model unavailable")
+
+    app = FastAPI(lifespan=lifespan)
+    modes = DesktopModes(app, None, None, False)
+    monkeypatch.setattr(main, "_clear_local_agent_cache", lambda: [])
+    monkeypatch.setattr(modes, "host", fail_host)
+    await modes.open_normal()
+    await modes.switch(None, {})
+    assert modes.current is app
+    assert app.state.inference_error == "model unavailable"
+    assert events == ["normal started", "normal stopped", "host attempted", "normal started"]
+    await modes.normal_lifespan.__aexit__(None, None, None)
+
+
 def test_inference_imports_without_database(tmp_path):
     env = dict(
         os.environ,
