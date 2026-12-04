@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 import re
 import secrets
 import socket
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 
 router = APIRouter()
 lock = threading.RLock()
-pending: dict[str, tuple[str, float]] = {}
+pending: dict[str, str] = {}
 SERVICE = "_geist-infer._tcp.local."
 
 
@@ -45,7 +46,13 @@ def address(target):
         ip = ipaddress.ip_address(target.host)
     except ValueError:
         raise HTTPException(400, "Enter a local interface IP address") from None
-    if not ip.is_private or ip.is_multicast or ip.is_unspecified or ip.is_link_local:
+    shared_vpn = ip in ipaddress.ip_network("100.64.0.0/10")
+    if (
+        (not ip.is_private and not shared_vpn)
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_link_local
+    ):
         raise HTTPException(400, "Choose a private LAN or VPN address")
     return f"https://[{ip}]:{target.port}" if ip.version == 6 else f"https://{ip}:{target.port}"
 
@@ -158,16 +165,12 @@ def pair(target: Confirm):
         raise HTTPException(409, "Host identity changed; compare fingerprints again")
     path = record_path(fingerprint)
     with lock:
-        now = time.monotonic()
-        for key in list(pending):
-            if pending[key][1] <= now:
-                del pending[key]
         if path.is_file():
             token = json.loads(path.read_text())["token"]
         else:
             if fingerprint not in pending:
-                pending[fingerprint] = (secrets.token_urlsafe(32), now + 120)
-            token = pending[fingerprint][0]
+                pending[fingerprint] = secrets.token_urlsafe(32)
+            token = pending[fingerprint]
     base = address(target)
     try:
         with transport(cert) as client:
@@ -206,6 +209,11 @@ def pair(target: Confirm):
             }
         ).encode(),
     )
+    with lock:
+        pending.pop(fingerprint, None)
+    from app.online_configuration import invalidate_online_agent
+
+    invalidate_online_agent()
     return {"status": "paired", "model": model["id"], "provider": "geist-host-" + fingerprint}
 
 
@@ -234,7 +242,19 @@ def paired_models():
     directory = default_data_dir() / "inference-clients"
     for path in sorted(directory.glob("*.json")):
         if re.fullmatch("[a-f0-9]{64}", path.stem):
-            record = json.loads(path.read_text())
+            try:
+                record = json.loads(path.read_text())
+                if not (
+                    isinstance(record["model"], str)
+                    and isinstance(record["base"], str)
+                    and isinstance(record["tools"], bool)
+                ):
+                    raise ValueError
+            except (OSError, ValueError, TypeError, KeyError):
+                logging.getLogger(__name__).warning(
+                    "Skipping unreadable inference peer %s", path.name
+                )
+                continue
             provider = "geist-host-" + path.stem
             yield (
                 provider,

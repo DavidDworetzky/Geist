@@ -127,6 +127,68 @@ def test_host_identity_and_revocation(tmp_path):
         assert not Pairings(tmp_path).authorized(token)
 
 
+def test_pairing_reserves_capacity_for_other_peers(tmp_path):
+    from fastapi import HTTPException
+
+    pairs = Pairings(tmp_path)
+    tokens = [secrets.token_urlsafe(32) for _ in range(5)]
+    for token in tokens[:4]:
+        assert pairs.request("Laptop", token, "192.168.0.2") == "pending"
+    assert pairs.request("Laptop", tokens[0], "192.168.0.2") == "pending"
+    with pytest.raises(HTTPException) as blocked:
+        pairs.request("Laptop", tokens[4], "192.168.0.2")
+    assert blocked.value.status_code == 429
+    assert pairs.request("Other", tokens[4], "192.168.0.3") == "pending"
+
+
+def test_peer_inventory_tolerates_bad_records_and_supports_shared_vpn(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    from app.inference_client import Target, address, paired_models, record_path
+
+    monkeypatch.setenv("GEIST_DATA_DIR", str(tmp_path))
+    base = address(Target(host="100.64.1.2"))
+    assert base == "https://100.64.1.2:8443"
+    with pytest.raises(HTTPException):
+        address(Target(host="100.128.1.2"))
+    good = record_path("c" * 64)
+    good.parent.mkdir()
+    good.write_text(json.dumps({"model": "demo", "tools": True, "base": base}))
+    record_path("a" * 64).write_text("{")
+    record_path("b" * 64).write_text("[]")
+    assert [model["id"] for _, model in paired_models()] == ["demo"]
+
+
+def test_delayed_pairing_confirmation_reuses_approved_token(tmp_path, monkeypatch):
+    import httpx
+
+    from app import inference_client as peers
+
+    fingerprint = "d" * 64
+    target = peers.Confirm(host="127.0.0.1", fingerprint=fingerprint)
+    tokens = []
+    now = 0
+
+    def respond(request):
+        if request.url.path == "/pair":
+            tokens.append(request.headers["x-geist-pairing"])
+            status = "paired" if len(tokens) > 1 and tokens[-1] == tokens[0] else "pending"
+            return httpx.Response(200, json={"status": status})
+        return httpx.Response(200, json={"data": [{"id": "demo", "capabilities": {"tools": True}}]})
+
+    monkeypatch.setenv("GEIST_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(peers, "pending", {})
+    monkeypatch.setattr(peers, "probe", lambda _: (fingerprint, "test certificate"))
+    monkeypatch.setattr(peers.time, "monotonic", lambda: now)
+    monkeypatch.setattr(
+        peers, "transport", lambda _: httpx.Client(transport=httpx.MockTransport(respond))
+    )
+    assert peers.pair(target)["status"] == "pending"
+    now = 180
+    assert peers.pair(target)["status"] == "paired"
+    assert fingerprint not in peers.pending
+
+
 def test_inference_imports_without_database(tmp_path):
     env = dict(
         os.environ,

@@ -97,7 +97,7 @@ function PairedModelPicker({ provider, model }: { provider: string; model: strin
       setError('');
     } catch { setError('Could not select inference host.'); }
   }}>
-    {!peers.some(([id]) => id === provider) && <option value={provider}>{model} · Paired host</option>}
+    {!peers.some(([id]) => id === provider) && <option value={provider}>{model} &middot; Paired host</option>}
     {peers.map(([id, entries]) => <option key={id} value={id}>{entries[0]?.name}</option>)}
   </select>{error && <span role="alert">{error}</span>}</>;
 }

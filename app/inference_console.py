@@ -1,6 +1,7 @@
 """Console lifecycle for a dedicated inference host."""
 
 import asyncio
+import errno
 import ipaddress
 import json
 import sys
@@ -19,15 +20,24 @@ def run_host(args) -> int:
     address = ipaddress.ip_address(args.host)
     if address.is_unspecified or address.is_multicast or address.is_link_local:
         raise ValueError("Choose a specific LAN or loopback interface address")
-    from filelock import FileLock, Timeout
-
     directory = default_data_dir() / "inference-host"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        with FileLock(str(directory / "host.lock"), timeout=0):
-            return serve(args, address, directory)
-    except Timeout:
-        raise ValueError("This profile is already hosting inference") from None
+    with (directory / "host.lock").open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            raise ValueError("This profile is already hosting inference") from None
+        return serve(args, address, directory)
 
 
 def serve(args, address, directory) -> int:
@@ -53,6 +63,7 @@ def serve(args, address, directory) -> int:
                     ssl_certfile=str(identity),
                     ssl_keyfile=str(identity),
                     access_log=False,
+                    proxy_headers=False,
                     log_level="critical",
                     timeout_graceful_shutdown=2,
                 )

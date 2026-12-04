@@ -74,7 +74,7 @@ class Pairings:
     def __init__(self, directory: Path):
         self.path = directory / "clients.json"
         self.clients = json.loads(self.path.read_text()) if self.path.exists() else {}
-        self.pending: dict[str, tuple[str, float]] = {}
+        self.pending: dict[str, tuple[str, float, str]] = {}
         self.lock = threading.RLock()
 
     def authorized(self, token: str) -> bool:
@@ -82,7 +82,7 @@ class Pairings:
         with self.lock:
             return digest in self.clients
 
-    def request(self, name: str, token: str) -> str:
+    def request(self, name: str, token: str, source: str) -> str:
         if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", token) or not re.fullmatch(
             r"[\w .-]{1,64}", name
         ):
@@ -93,9 +93,11 @@ class Pairings:
                 return "paired"
             self.pending = {d: p for d, p in self.pending.items() if p[1] > time.monotonic()}
             if digest not in self.pending:
+                if sum(entry[2] == source for entry in self.pending.values()) >= 4:
+                    raise HTTPException(429, "Too many pairing requests from this address")
                 if len(self.pending) >= 16:
                     raise HTTPException(429, "Pairing requests full")
-                self.pending[digest] = (name, time.monotonic() + 120)
+                self.pending[digest] = (name, time.monotonic() + 120, source)
             return "pending"
 
     def decide(self, command: str, code: str) -> bool:
@@ -109,7 +111,7 @@ class Pairings:
             if command == "revoke":
                 del clients[digest]
             else:
-                name, expires = self.pending.pop(digest)
+                name, expires, _ = self.pending.pop(digest)
                 if expires <= time.monotonic() or command != "approve":
                     return False
                 clients[digest] = name
@@ -123,7 +125,7 @@ class Pairings:
                 "paired": {d[:12]: name for d, name in self.clients.items()},
                 "pending": {
                     d[:12]: name
-                    for d, (name, end) in self.pending.items()
+                    for d, (name, end, _) in self.pending.items()
                     if end > time.monotonic()
                 },
             }
@@ -134,7 +136,9 @@ def add_pairing(app, pairings):
     async def pair(request: Request):
         name = request.headers.get("x-geist-client", "")
         token = request.headers.get("x-geist-pairing", "")
-        return {"status": pairings.request(name, token)}
+        return {
+            "status": pairings.request(name, token, request.client.host if request.client else "")
+        }
 
 
 def advertise(address: str, port: int, identity: str):

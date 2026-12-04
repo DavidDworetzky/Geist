@@ -165,12 +165,11 @@ def get_or_create_agent(agent_type: AgentType):
 
     with _agent_cache_lock:
         if agent_type == AgentType.HTTPAGENT:
-            settings = UserSettingsService.get_default_workspace_settings()
-            signature = json.dumps(
-                [settings.default_online_provider, settings.default_online_model]
-            )
+            from app.online_configuration import revision as signature
             previous = _agent_cache_signatures[agent_type]
             if previous is not None and signature != previous:
+                # Active requests retain their agent until completion. OnlineAgent
+                # closes its pooled client when the final reference is released.
                 agent_cache[agent_type] = None
             _agent_cache_signatures[agent_type] = signature
         if agent_cache[agent_type] is None:
