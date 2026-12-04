@@ -119,8 +119,14 @@ async def test_compute_update_routes_run_service_off_event_loop(path: str) -> No
 
 
 def test_settings_routes_cannot_select_a_numeric_owner():
-    paths = {route.path for route in router.routes}
-    assert paths == {"/", "/reset", "/agent-config/preview"}
+    assert router.routes
+    for route in router.routes:
+        assert not route.param_convertors, route.path
+        assert get_current_workspace in [
+            dep.call for dep in route.dependant.dependencies
+        ], route.path
+        query_names = {field.alias for field in route.dependant.query_params}
+        assert query_names.isdisjoint({"user_id", "owner_id", "workspace_id"}), route.path
 
 
 @pytest.mark.asyncio
