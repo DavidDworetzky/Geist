@@ -53,6 +53,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.set_defaults(handler=_serve_command)
 
+    inference = commands.add_parser(
+        "inference-server", help="host one installed model without a Geist database"
+    )
+    inference.add_argument("--model", required=True)
+    inference.add_argument("--host", required=True, help="specific local interface address")
+    inference.add_argument("--port", type=_port_number, default=8443)
+    inference.add_argument("--llama-backend", choices=("auto", "cpu", "gpu"), default="auto")
+    inference.add_argument("--llama-device", action="append", default=[])
+    inference.add_argument("--allow-system-ram", action="store_true")
+    inference.set_defaults(handler=_inference_command)
+
     doctor = commands.add_parser("doctor", help="inspect the native runtime")
     doctor.add_argument("--json", action="store_true", dest="as_json")
     doctor.add_argument("--data-dir")
@@ -76,9 +87,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.handler(args))
-    except (argparse.ArgumentTypeError, FileNotFoundError, OSError, RuntimeError, ValueError) as error:
+    except (
+        argparse.ArgumentTypeError,
+        FileNotFoundError,
+        OSError,
+        RuntimeError,
+        ValueError,
+    ) as error:
         print(f"geist: {error}", file=sys.stderr, flush=True)
         return 2
+
+
+def _inference_command(args: argparse.Namespace) -> int:
+    from app.inference_console import run_host
+
+    return run_host(args)
 
 
 def _serve_command(args: argparse.Namespace) -> int:
@@ -188,7 +211,7 @@ def _run_server(
     )
     server = uvicorn.Server(config)
 
-    if managed_stdio:
+    if managed_stdio and not _is_loopback(host):
         _start_stdin_eof_watcher(server)
 
     def announce_ready() -> None:
@@ -200,7 +223,14 @@ def _run_server(
         print(json.dumps(event, separators=(",", ":")), flush=True)
 
     try:
-        started = asyncio.run(_serve_until_exit(server, bound_socket, announce_ready))
+        if _is_loopback(host):
+            from app.inference_desktop import DesktopModes
+
+            started = asyncio.run(
+                DesktopModes(app, bound_socket, config, managed_stdio).run(announce_ready)
+            )
+        else:
+            started = asyncio.run(_serve_until_exit(server, bound_socket, announce_ready))
     finally:
         bound_socket.close()
     return 0 if started else 1

@@ -167,6 +167,14 @@ def get_or_create_agent(agent_type: AgentType):
         return _get_or_create_local_agent(agent_type)
 
     with _agent_cache_lock:
+        if agent_type == AgentType.HTTPAGENT:
+            from app.online_configuration import revision as signature
+            previous = _agent_cache_signatures[agent_type]
+            if previous is not None and signature != previous:
+                # Active requests retain their agent until completion. OnlineAgent
+                # closes its pooled client when the final reference is released.
+                agent_cache[agent_type] = None
+            _agent_cache_signatures[agent_type] = signature
         if agent_cache[agent_type] is None:
             agent_cache[agent_type] = agent_mappings[agent_type]()
             logger.info("Created new %s agent", agent_type)
@@ -722,6 +730,9 @@ def create_app(
     app.add_middleware(OperatorAuthenticationMiddleware)
     if loopback_only:
         install_loopback_security(app)
+        from app.inference_desktop import router as inference_client_router
+
+        app.include_router(inference_client_router, prefix="/api/v1/inference-hosts")
     app.state.ready = False
     app.state.job_worker = None
     app.state.routine_scheduler = routine_scheduler
