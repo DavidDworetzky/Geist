@@ -389,7 +389,7 @@ def test_openrouter_auto_code_metadata_is_explicit_and_server_backed():
     assert auto_code.supports_function_calling is True
     assert auto_code.supports_reasoning is True
     assert auto_code.supports_streaming is True
-    assert auto_code.recommended is True
+    assert auto_code.recommended is False
     assert auto_code.mandatory_reasoning_effort is None
     assert auto_code.unsupported_parameters == ("n",)
     assert auto_code.performance_note is not None
