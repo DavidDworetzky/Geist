@@ -910,7 +910,6 @@ def test_existing_llama_id_preserves_optimized_runner():
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
         "fireworks/ember-1",
-        "thinkingmachines/inkling-2-mini",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
         "qwen3.8-max",
