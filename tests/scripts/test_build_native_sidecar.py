@@ -229,3 +229,28 @@ def test_deterministic_environment_preserves_explicit_overrides() -> None:
     assert environment["PYTHONHASHSEED"] == "0"
     assert environment["GENERATE_SOURCEMAP"] == "false"
     assert environment["PATH"] == "tools"
+
+
+def test_packaged_native_host_imports_with_setuptools() -> None:
+    """Verify packaged native-host runtime imports cleanly alongside setuptools>=84."""
+    import importlib
+    from importlib import metadata
+
+    pytest.importorskip("PyInstaller")
+
+    setuptools_version = metadata.version("setuptools")
+    assert int(setuptools_version.split(".", 1)[0]) >= 84
+
+    for module_name in (
+        "setuptools",
+        "PyInstaller.__main__",
+        "fastapi",
+        "aiohttp",
+        "requests",
+    ):
+        importlib.import_module(module_name)
+
+    certifi = importlib.import_module("certifi")
+    assert Path(certifi.where()).is_file()
+    assert missing_freezer_modules(detect_target()) == ()
+
