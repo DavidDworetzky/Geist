@@ -202,11 +202,16 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
     oauth_missing = OAUTH_TABLE in missing_tables
     missing_tables.discard(OAUTH_TABLE)
     missing_tables.discard("provider_credential")
+    missing_tables.discard("agent_routine_run")
     routine_gap = ("agent_routine", "run_once_requested")
     missing_column_gaps.difference_update(
         {
             ("agent_routine", "last_status"),
             ("agent_routine", "last_error"),
+            ("agent_routine", "cron_expression"),
+            ("agent_routine", "timezone"),
+            ("agent_routine", "agent_type"),
+            ("agent_routine", "model"),
             ("user_settings", "llama_allow_system_ram"),
             ("user_settings", "privacy_mode"),
             ("chat_session", "local_only_taint"),

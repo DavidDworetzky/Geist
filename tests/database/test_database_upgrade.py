@@ -248,7 +248,7 @@ def test_upgrade_adopts_pre_mcp_schema(tmp_path, missing_permissions, missing_mc
 
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "d2e5f8a1b4c7"
+                "e3f6a9b2c5d8"
             }
             assert connection.execute(text("SELECT COUNT(*) FROM mcp_server")).scalar_one() == 0
     finally:
@@ -273,13 +273,14 @@ def test_versioned_compute_parent_upgrade_adds_permissions(tmp_path):
             connection.execute(text("ALTER TABLE user_settings DROP COLUMN agent_permissions"))
             connection.execute(text("ALTER TABLE user_settings DROP COLUMN agentic_mode_enabled"))
             connection.execute(text("DROP TABLE agent_goal"))
+            connection.execute(text("DROP TABLE agent_routine_run"))
             connection.execute(text("DROP TABLE agent_routine"))
         config = _alembic_config()
         command.stamp(config, "b2c5d7e9f1a3")
         upgrade_database()
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "d2e5f8a1b4c7"
+                "e3f6a9b2c5d8"
             }
             connection.execute(text("SELECT agent_permissions FROM user_settings"))
     finally:
@@ -323,7 +324,7 @@ def test_upgrade_adopts_combined_unversioned_legacy_schema(tmp_path):
 
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "d2e5f8a1b4c7"
+                "e3f6a9b2c5d8"
             }
             assert connection.execute(text("SELECT COUNT(*) FROM mcp_server")).scalar_one() == 0
             row = connection.execute(
@@ -371,7 +372,7 @@ def test_one_off_migration_preserves_existing_disabled_routine(tmp_path):
                 )
             ).one() == ("Existing", "Keep this prompt", 0, "2026-01-01 00:00:00", 0)
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "d2e5f8a1b4c7"
+                "e3f6a9b2c5d8"
             }
     finally:
         Session.remove()
@@ -450,7 +451,7 @@ def test_bare_alembic_upgrade_seeds_default_workspace(tmp_path):
             ).one()
             assert row == ("default", None, "Local Workspace", None, None)
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "d2e5f8a1b4c7"
+                "e3f6a9b2c5d8"
             }
             assert connection.execute(text("SELECT COUNT(*) FROM mcp_server")).scalar_one() == 0
     finally:
@@ -482,7 +483,7 @@ def test_upgrade_adopts_workspace_schema_missing_only_local_artifact(tmp_path):
 
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "d2e5f8a1b4c7"
+                "e3f6a9b2c5d8"
             }
             columns = {
                 row[1] for row in connection.execute(text("PRAGMA table_info(user_settings)"))
@@ -576,7 +577,7 @@ def test_legacy_adoption_preserves_data_and_backup(
 
     _validate_legacy_schema(Base.metadata, engine)
     with engine.connect() as connection:
-        assert MigrationContext.configure(connection).get_current_heads() == ("d2e5f8a1b4c7",)
+        assert MigrationContext.configure(connection).get_current_heads() == ("e3f6a9b2c5d8",)
         assert connection.execute(text("SELECT user_id, workspace_key FROM geist_user")).one() == (
             52,
             "default",
@@ -726,6 +727,7 @@ def test_upgrade_preserves_existing_oauth_connection(legacy_database, versioned)
         if versioned:
             # Reproduce this PR's original schema before the main branch merge.
             connection.execute(text("DROP TABLE agent_goal"))
+            connection.execute(text("DROP TABLE agent_routine_run"))
             connection.execute(text("DROP TABLE agent_routine"))
             for column in (
                 "llama_backend",
@@ -747,7 +749,53 @@ def test_upgrade_preserves_existing_oauth_connection(legacy_database, versioned)
 
     _validate_legacy_schema(Base.metadata, engine)
     with engine.connect() as connection:
-        assert MigrationContext.configure(connection).get_current_heads() == ("d2e5f8a1b4c7",)
+        assert MigrationContext.configure(connection).get_current_heads() == ("e3f6a9b2c5d8",)
         assert connection.execute(
             text("SELECT provider, client_id, credential_id FROM mcp_oauth_connection")
         ).one() == ("google", "test-client", "a" * 32)
+
+
+def test_routine_cron_and_run_history_upgrade_preserves_existing_routines(tmp_path):
+    original_config = DATABASE_CONFIG
+    engine = configure_database(
+        DatabaseConfig(
+            provider="sqlite",
+            database_url=f"sqlite:///{tmp_path / 'routine-cron-upgrade.sqlite3'}",
+        )
+    )
+    importlib.import_module("app.models.database")
+    Base.metadata.create_all(engine)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("DROP TABLE agent_routine_run"))
+            for column in ("cron_expression", "timezone", "agent_type", "model"):
+                connection.execute(text(f"ALTER TABLE agent_routine DROP COLUMN {column}"))
+            connection.execute(
+                text("INSERT INTO geist_user (user_id, workspace_key) VALUES (1, 'default')")
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO agent_routine "
+                    "(user_id, name, prompt, interval_minutes, enabled, run_once_requested) "
+                    "VALUES (1, 'Legacy interval', 'Keep working', 30, 1, 0)"
+                )
+            )
+        config = _alembic_config()
+        command.stamp(config, "d2e5f8a1b4c7")
+        command.upgrade(config, "head")
+
+        with engine.connect() as connection:
+            assert set(MigrationContext.configure(connection).get_current_heads()) == {
+                "e3f6a9b2c5d8"
+            }
+            assert connection.execute(
+                text(
+                    "SELECT name, prompt, interval_minutes, cron_expression, timezone, "
+                    "agent_type, model FROM agent_routine"
+                )
+            ).one() == ("Legacy interval", "Keep working", 30, None, "UTC", None, None)
+            assert connection.execute(text("SELECT COUNT(*) FROM agent_routine_run")).scalar_one() == 0
+    finally:
+        Session.remove()
+        engine.dispose()
+        configure_database(original_config)

@@ -213,13 +213,14 @@ class AgentFactoryConfig(BaseModel):
         agent_type = overrides.agent_type or settings.default_agent_type
 
         if agent_type == "local":
-            model = canonicalize_local_model_id(overrides.model or settings.default_local_model)
+            default_local_model = canonicalize_local_model_id(settings.default_local_model)
+            model = canonicalize_local_model_id(overrides.model or default_local_model)
             # Leave unset so AgentFactory can select a backend from catalog
             # capabilities. Explicit user overrides still take precedence.
             runner_type = overrides.runner_type
             artifact_id = (
                 overrides.artifact_id
-                or settings.default_local_artifact_id
+                or (settings.default_local_artifact_id if model == default_local_model else None)
                 or _installed_local_artifact_id(model)
             )
             device_config: dict[str, Any] = {"artifact_id": artifact_id} if artifact_id else {}

@@ -299,10 +299,15 @@ class UserSettingsService:
         if factory_config.agent_type == "online":
             from app.services.privacy_policy import enforce_online_inference_policy
 
+            effective_provider_id = (
+                None
+                if overrides is not None and overrides.endpoint
+                else settings.default_online_provider
+            )
             enforce_online_inference_policy(
                 factory_config.endpoint or "",
                 privacy_mode=settings.privacy_mode,
-                provider_id=settings.default_online_provider,
+                provider_id=effective_provider_id,
             )
 
         logger.info(

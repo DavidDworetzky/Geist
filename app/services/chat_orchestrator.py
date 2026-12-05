@@ -607,6 +607,7 @@ class ChatOrchestrator:
         agentic_mode: bool = False,
         yield_approval_wait: bool = False,
         cancellation: threading.Event | None = None,
+        operator_capabilities: frozenset[str] = frozenset(),
     ) -> Iterator[ChatStreamEvent]:
         conversation = ConversationState(chat_id=chat_id, user_id=workspace_id)
         conversation.add_system_prompt(system_prompt)
@@ -641,6 +642,7 @@ class ChatOrchestrator:
             permission_mode=permissions.mode,
             always_allow_tools=frozenset(permissions.always_allow),
             agentic_mode=goal_loop_enabled,
+            operator_capabilities=operator_capabilities,
         )
         runtime: GoalRuntime | None = None
         run_instructions: list[dict[str, str]] = []

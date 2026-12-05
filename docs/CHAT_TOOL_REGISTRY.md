@@ -32,6 +32,7 @@ The default registry is intentionally explicit:
 | `terminal.run` | configured execution backend | when configured | Runs coding commands with bounded output/runtime. Isolated, offline sandboxes run directly; host-reaching or networked backends require fresh approval for every command. |
 | `workspace.list_markdown` | `MarkdownFileAdapter.get_files` | no | Paths are contained under `GEIST_MARKDOWN_ROOT`. |
 | `workspace.read_markdown` | `MarkdownFileAdapter.read_file` | no | Paths are contained under `GEIST_MARKDOWN_ROOT`. |
+| `routines.create` | `AgentRoutine.create_routine` | no (opt-in via `GEIST_ENABLED_CHAT_TOOLS`), approval required | Proposes a scheduled routine (interval or five-field cron + IANA time zone) scoped to the active workspace. Requires `OperatorCapability.TOOLS_EXECUTE` and interactive approval; denied during unattended routine runs. |
 | `workspace.write_markdown` | `MarkdownFileAdapter.write_file` | unavailable | Catalogued mapping; blocked until approval/resume and idempotency exist. |
 | `communication.email.send` | `SendGridAdapter.send_email` | unavailable | Catalogued mapping; blocked until approval/resume and idempotency exist. |
 | `communication.sms.send` | `SMSAdapter.send_text` | unavailable | Catalogued mapping; blocked until approval/resume and idempotency exist. |
@@ -276,7 +277,11 @@ email and SMS remain unavailable until their approval/idempotency requirements
 are implemented.
 
 An omitted `agentic_mode` request inherits the stored (default-on) preference;
-explicit true/false overrides it. Scheduled routines explicitly retain direct mode.
+explicit true/false overrides it. Scheduled routines explicitly retain direct mode,
+run unattended with approval-gated tools denied, support fixed-interval or five-field
+cron + IANA time-zone schedules, optional per-routine runtime/model overrides routed
+through workspace settings and privacy policy, and record run history with links to
+each resulting chat session under `GET /api/v1/routines/{routine_id}/runs`.
 `goal_action: "new"` starts a fresh goal in the same chat without destroying the
 previous checkpoint; the default `"resume"` continues an unfinished goal.
 Invalid checkpoints return a recovery error and remain intact until the user
