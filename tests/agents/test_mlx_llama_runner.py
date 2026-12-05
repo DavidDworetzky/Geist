@@ -1066,6 +1066,9 @@ def test_mlx_runtime_imports_with_installed_setuptools():
     from importlib import metadata
 
     mx = pytest.importorskip("mlx.core")
+    if getattr(mx, "__file__", None) is None:
+        pytest.skip("mlx.core is mocked in this test session")
+    pytest.importorskip("mlx_lm")
 
     if (
         importlib.util.find_spec("PyInstaller") is not None
