@@ -704,6 +704,30 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note="Hosted alternative to running the 31B Flash checkpoint on your own server.",
     ),
     ModelSpec(
+        "thinkingmachines/inkling-2-mini",
+        "Inkling 2 Mini",
+        "inkling",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=65536,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        parameter_count="26.4B",
+        activated_parameters="5.4B",
+        unsupported_parameters=("n",),
+        local=False,
+        performance_note=(
+            "Low-cost open-weight looped model with optional default-on reasoning, "
+            "native tools, and structured outputs. The current OpenRouter routes are "
+            "no-training and ZDR-eligible, but one route caps context at 262K; enforce "
+            "ZDR and re-check route policy before confidential workloads."
+        ),
+    ),
+    ModelSpec(
         "fireworks/ember-1",
         "Fireworks Ember-1",
         "ember",
@@ -1024,23 +1048,115 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
 )
 
 
-_MODEL_INDEX = {spec.id.lower(): spec for spec in MODEL_SPECS}
-_MODEL_ALIAS_INDEX = {alias.lower(): spec for spec in MODEL_SPECS for alias in spec.aliases}
+_LOCAL_MODEL_INDEX = {spec.id.lower(): spec for spec in MODEL_SPECS if spec.local}
+_HOSTED_MODEL_INDEX = {spec.id.lower(): spec for spec in MODEL_SPECS if not spec.local}
+_PROVIDER_MODEL_INDEX = {(spec.provider.lower(), spec.id.lower()): spec for spec in MODEL_SPECS}
+_LOCAL_MODEL_ALIAS_INDEX = {
+    alias.lower(): spec for spec in MODEL_SPECS if spec.local for alias in spec.aliases
+}
+_HOSTED_MODEL_ALIAS_INDEX = {
+    alias.lower(): spec for spec in MODEL_SPECS if not spec.local for alias in spec.aliases
+}
+_PROVIDER_MODEL_ALIAS_INDEX = {
+    (spec.provider.lower(), alias.lower()): spec for spec in MODEL_SPECS for alias in spec.aliases
+}
+# Legacy unscoped views; local entries take precedence over hosted collisions.
+_MODEL_INDEX = {**_HOSTED_MODEL_INDEX, **_LOCAL_MODEL_INDEX}
+_MODEL_ALIAS_INDEX = {**_HOSTED_MODEL_ALIAS_INDEX, **_LOCAL_MODEL_ALIAS_INDEX}
 
 
-def get_model_spec(model_id: str) -> ModelSpec | None:
-    """Return exact catalog metadata using case-insensitive model IDs."""
-    return _MODEL_INDEX.get(model_id.lower())
+def _normalize_provider_scope(provider: str | None) -> str | None:
+    if provider is None:
+        return None
+    normalized = provider.strip().lower()
+    return normalized or None
 
 
-def resolve_request_spec(model_id: str) -> ModelSpec | None:
-    """Resolve exact IDs and aliases that share the same request contract."""
-    return get_model_spec(model_id) or _MODEL_ALIAS_INDEX.get(model_id.lower())
+def _matches_scope(
+    spec: ModelSpec | None,
+    *,
+    provider: str | None,
+    local: bool | None,
+) -> ModelSpec | None:
+    if spec is None:
+        return None
+    if provider is not None and spec.provider.lower() != provider:
+        return None
+    if local is not None and spec.local is not local:
+        return None
+    return spec
 
 
-def infer_model_spec(model_id: str) -> ModelSpec | None:
-    """Resolve known fine-tunes/quantizations to a family-level catalog entry."""
-    request_spec = resolve_request_spec(model_id)
+def get_model_spec(
+    model_id: str,
+    *,
+    provider: str | None = None,
+    local: bool | None = None,
+) -> ModelSpec | None:
+    """Return exact catalog metadata using case-insensitive model IDs.
+
+    When both a local and a hosted catalog entry share the same case-insensitive
+    ID and neither ``provider`` nor ``local`` is specified, the local entry is
+    returned first. Pass ``provider`` and/or ``local`` to disambiguate.
+    """
+    key = model_id.lower()
+    normalized_provider = _normalize_provider_scope(provider)
+    if normalized_provider is not None:
+        return _matches_scope(
+            _PROVIDER_MODEL_INDEX.get((normalized_provider, key)),
+            provider=normalized_provider,
+            local=local,
+        )
+    if local is True:
+        return _LOCAL_MODEL_INDEX.get(key)
+    if local is False:
+        return _HOSTED_MODEL_INDEX.get(key)
+    return _LOCAL_MODEL_INDEX.get(key) or _HOSTED_MODEL_INDEX.get(key)
+
+
+def resolve_request_spec(
+    model_id: str,
+    *,
+    provider: str | None = None,
+    local: bool | None = None,
+) -> ModelSpec | None:
+    """Resolve exact IDs and aliases that share the same request contract.
+
+    Follows the same ``provider``/``local`` scoping and local-first unscoped
+    precedence as :func:`get_model_spec`.
+    """
+    exact = get_model_spec(model_id, provider=provider, local=local)
+    if exact is not None:
+        return exact
+    key = model_id.lower()
+    normalized_provider = _normalize_provider_scope(provider)
+    if normalized_provider is not None:
+        return _matches_scope(
+            _PROVIDER_MODEL_ALIAS_INDEX.get((normalized_provider, key)),
+            provider=normalized_provider,
+            local=local,
+        )
+    if local is True:
+        return _LOCAL_MODEL_ALIAS_INDEX.get(key)
+    if local is False:
+        return _HOSTED_MODEL_ALIAS_INDEX.get(key)
+    return _LOCAL_MODEL_ALIAS_INDEX.get(key) or _HOSTED_MODEL_ALIAS_INDEX.get(key)
+
+
+def infer_model_spec(
+    model_id: str,
+    *,
+    provider: str | None = None,
+    local: bool | None = None,
+) -> ModelSpec | None:
+    """Resolve known fine-tunes/quantizations to a family-level catalog entry.
+
+    When ``provider`` or ``local`` is provided, both exact lookups and family
+    heuristics are filtered to matching specs. Unscoped lookups prefer local
+    entries when a case-insensitive ID exists in both local and hosted indices.
+    """
+    normalized_provider = _normalize_provider_scope(provider)
+    request_spec = resolve_request_spec(model_id, provider=normalized_provider, local=local)
     if request_spec:
         return request_spec
 
@@ -1053,34 +1169,62 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
     # Broadly match suffixed siblings for routing only so they reach Google
     # instead of silently falling back to OpenAI.
     if any(value.startswith(f"{candidate}-") for candidate in gemini_ids):
-        return get_model_spec("gemini-3.8-flash")
+        return _matches_scope(
+            get_model_spec("gemini-3.8-flash", local=False),
+            provider=normalized_provider,
+            local=local,
+        )
     # Map heavyweight Hugging Face repository IDs to their server-backed
     # catalog entries so they can never fall through to an accidental local
     # trillion-parameter load.
     if "qwen3.8-max" in value:
-        return get_model_spec("qwen/qwen3.8-max")
+        return _matches_scope(
+            get_model_spec("qwen/qwen3.8-max", local=False),
+            provider=normalized_provider,
+            local=local,
+        )
     if "moonshotai/kimi-k2" in value:
-        return get_model_spec("kimi-k2.5")
+        return _matches_scope(
+            get_model_spec("kimi-k2.5", local=False),
+            provider=normalized_provider,
+            local=local,
+        )
     if "zai-org/glm-5" in value:
-        return get_model_spec("glm-5.2")
+        return _matches_scope(
+            get_model_spec("glm-5.2", local=False),
+            provider=normalized_provider,
+            local=local,
+        )
     if "deepseek-ai/deepseek-r1" in value and "distill" not in value:
-        return get_model_spec("deepseek-reasoner")
+        return _matches_scope(
+            get_model_spec("deepseek-reasoner", local=False),
+            provider=normalized_provider,
+            local=local,
+        )
     if "gpt-oss-120b" in value:
-        return get_model_spec("openai/gpt-oss-120b")
+        return _matches_scope(
+            get_model_spec("openai/gpt-oss-120b", local=False),
+            provider=normalized_provider,
+            local=local,
+        )
     heavyweight_parameters = _heavyweight_parameter_count(value)
     if heavyweight_parameters is not None:
-        return ModelSpec(
-            id=model_id,
-            name=f"{model_id} (Self-hosted)",
-            family="large-model",
-            provider="self-hosted",
-            backend="openai_compatible",
-            parameter_count=f"{heavyweight_parameters:g}B",
-            local=False,
-            performance_note=(
-                "Automatically routed to a server because the model ID indicates "
-                "at least 32B total parameters."
+        return _matches_scope(
+            ModelSpec(
+                id=model_id,
+                name=f"{model_id} (Self-hosted)",
+                family="large-model",
+                provider="self-hosted",
+                backend="openai_compatible",
+                parameter_count=f"{heavyweight_parameters:g}B",
+                local=False,
+                performance_note=(
+                    "Automatically routed to a server because the model ID indicates "
+                    "at least 32B total parameters."
+                ),
             ),
+            provider=normalized_provider,
+            local=local,
         )
     curated_artifact_repos = {
         "bartowski/mlabonne_qwen3-4b-abliterated-gguf": "mlabonne/Qwen3-4B-abliterated",
@@ -1096,7 +1240,11 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
         ),
     }
     if value in curated_artifact_repos:
-        return get_model_spec(curated_artifact_repos[value])
+        return _matches_scope(
+            get_model_spec(curated_artifact_repos[value], local=True),
+            provider=normalized_provider,
+            local=local,
+        )
     prefix_map = (
         (("qwen/", "qwen", "deepseek-r1-distill-qwen"), "Qwen/Qwen3-4B"),
         (("thinkingmachines/inkling", "inkling-2", "inkling2"), "thinkingmachines/Inkling-2-Mini"),
@@ -1111,7 +1259,11 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
     )
     for prefixes, reference_id in prefix_map:
         if any(prefix in value for prefix in prefixes):
-            return get_model_spec(reference_id)
+            return _matches_scope(
+                get_model_spec(reference_id, local=True),
+                provider=normalized_provider,
+                local=local,
+            )
     return None
 
 
@@ -1149,3 +1301,29 @@ def get_provider_endpoint(provider_id: str) -> str | None:
         if configured:
             return configured.rstrip("/")
     return provider.base_url or None
+
+
+def infer_provider_from_base_url(base_url: str | None) -> str | None:
+    """Infer a catalog provider ID from an online endpoint URL, if recognized."""
+    if not base_url:
+        return None
+    normalized = base_url.strip().rstrip("/").lower()
+    for provider_id, spec in PROVIDERS.items():
+        if spec.base_url and spec.base_url.rstrip("/").lower() in normalized:
+            return provider_id
+    host_fallbacks = (
+        ("openai.com", "openai"),
+        ("anthropic.com", "anthropic"),
+        ("generativelanguage.googleapis.com", "google"),
+        ("groq.com", "groq"),
+        ("x.ai", "xai"),
+        ("openrouter.ai", "openrouter"),
+        ("deepseek.com", "deepseek"),
+        ("moonshot.ai", "moonshot"),
+        ("api.z.ai", "zai"),
+        ("api.meta.ai", "meta"),
+    )
+    for host_fragment, provider_id in host_fallbacks:
+        if host_fragment in normalized:
+            return provider_id
+    return None
