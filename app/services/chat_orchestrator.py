@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import uuid
 from collections.abc import Callable, Iterator
@@ -89,6 +90,7 @@ class _RunControl:
     input_pending: threading.Event = field(default_factory=threading.Event)
     received: dict[str, dict[str, str]] = field(default_factory=dict)
     on_instruction: Callable[[dict[str, str]], None] | None = None
+    count_toward_capacity: bool = True
     enqueue_lock: threading.Lock = field(default_factory=threading.Lock)
     pending_accepts: int = 0
 
@@ -97,12 +99,35 @@ class RunAlreadyActiveError(RuntimeError):
     pass
 
 
+class RunCapacityError(RunAlreadyActiveError):
+    """Raised when the global interactive chat concurrency cap is reached."""
+
+
+DEFAULT_MAX_CONCURRENT_CHAT_RUNS = 8
+
+
+def _default_max_concurrent_chat_runs() -> int:
+    """Return the configured maximum concurrent interactive chat runs."""
+    raw = os.getenv("GEIST_MAX_CONCURRENT_CHAT_RUNS")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_CONCURRENT_CHAT_RUNS
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_CHAT_RUNS
+
+
 class RunControlRegistry:
     """Tracks cooperative cancellation and durable terminal callbacks."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_concurrent_runs: int | None = None) -> None:
         self._lock = threading.Lock()
         self._runs: dict[str, _RunControl] = {}
+        self._max_concurrent_runs = (
+            max(1, max_concurrent_runs)
+            if max_concurrent_runs is not None
+            else _default_max_concurrent_chat_runs()
+        )
 
     def start(
         self,
@@ -113,6 +138,7 @@ class RunControlRegistry:
         on_cancel: Callable[[], bool] | None = None,
         chat_id: int | None = None,
         on_instruction: Callable[[dict[str, str]], None] | None = None,
+        count_toward_capacity: bool = True,
     ) -> threading.Event:
         cancellation = cancellation or threading.Event()
         with self._lock:
@@ -122,12 +148,19 @@ class RunControlRegistry:
                 raise RunAlreadyActiveError(
                     "This chat already has an active run; send instructions to that run."
                 )
+            if count_toward_capacity:
+                counted = sum(1 for c in self._runs.values() if c.count_toward_capacity)
+                if counted >= self._max_concurrent_runs:
+                    raise RunCapacityError(
+                        "Maximum concurrent chat runs reached; wait for an active run to finish."
+                    )
             self._runs[run_id] = _RunControl(
                 workspace_id=workspace_id,
                 cancellation=cancellation,
                 on_cancel=on_cancel,
                 chat_id=chat_id,
                 on_instruction=on_instruction,
+                count_toward_capacity=count_toward_capacity,
             )
         return cancellation
 
@@ -341,7 +374,9 @@ class ChatOrchestrator:
             # This retention budget is soft; the provider enforces its token limit.
             if size > remaining_chars and not pending_reasoning:
                 block = [
-                    replace(item, reasoning_details=[], reasoning_model=None, reasoning_endpoint=None)
+                    replace(
+                        item, reasoning_details=[], reasoning_model=None, reasoning_endpoint=None
+                    )
                     for item in block
                 ]
                 size = len(json.dumps([item.to_dict() for item in block], ensure_ascii=False))
@@ -445,7 +480,9 @@ class ChatOrchestrator:
             # Prior chat turns are complete. Resume active tool reasoning from
             # trusted goal checkpoints, not from ordinary conversation history.
             block = [
-                replace(message, reasoning_details=[], reasoning_model=None, reasoning_endpoint=None)
+                replace(
+                    message, reasoning_details=[], reasoning_model=None, reasoning_endpoint=None
+                )
                 for message in self._entry_messages(entry)
             ]
             if not block:
@@ -702,7 +739,19 @@ class ChatOrchestrator:
                 on_cancel=persist_cancelled_state,
                 chat_id=chat_id,
                 on_instruction=receive_instruction,
+                count_toward_capacity=interactive,
             )
+        except RunCapacityError as error:
+            yield ChatStreamEvent(
+                "error",
+                {
+                    "code": "run_capacity_reached",
+                    "message": str(error),
+                    "chat_id": chat_id,
+                },
+            )
+            yield ChatStreamEvent("done", {"run_id": None, "chat_id": chat_id})
+            return
         except RunAlreadyActiveError as error:
             yield ChatStreamEvent(
                 "error",
@@ -725,6 +774,8 @@ class ChatOrchestrator:
                 runtime.checkpoint(self._checkpoint_messages(run.model_messages))
             return instructions
 
+        goal_state_prompt: str | None = None
+        goal_state_anchor: ChatMessage | None = None
         try:
             if goal_loop_enabled:
                 saved = (
@@ -780,7 +831,7 @@ class ChatOrchestrator:
                     self.goal_store.attach_chat(runtime.state.goal_id, chat_id)
                 context = replace(context, coding_workspace_id=runtime.state.workspace_id)
                 self.orchestration_runs.start(run.run_id, runtime)
-                orchestration_prompt = runtime.execution_prompt()
+                orchestration_prompt = runtime.static_execution_prompt()
                 if conversation.messages and conversation.messages[0].role == "system":
                     current_prompt = conversation.messages[0].content or ""
                     conversation.messages[
@@ -790,6 +841,14 @@ class ChatOrchestrator:
                     conversation.messages.insert(
                         0, ChatMessage(role="system", content=orchestration_prompt)
                     )
+                goal_state_prompt = runtime.state_context_prompt()
+                if goal_state_prompt is not None:
+                    # Anchor dynamic resumed-goal state to the latest user message
+                    # object so _model_context trimming never places it between an
+                    # assistant tool_calls turn and its tool results.
+                    initial_messages = run.model_messages
+                    if initial_messages and initial_messages[-1].role == "user":
+                        goal_state_anchor = initial_messages[-1]
                 snapshot = runtime.snapshot()
                 yield ChatStreamEvent(
                     "plan",
@@ -844,6 +903,27 @@ class ChatOrchestrator:
                 completed_turn = None
                 with run.persistence_lock:
                     model_messages = self._model_context(run.model_messages)
+                if goal_state_prompt is not None:
+                    insert_at = next(
+                        (
+                            index
+                            for index, message in enumerate(model_messages)
+                            if goal_state_anchor is not None and message is goal_state_anchor
+                        ),
+                        None,
+                    )
+                    if insert_at is None:
+                        insert_at = next(
+                            (
+                                index
+                                for index, message in enumerate(model_messages)
+                                if message.role != "system"
+                            ),
+                            len(model_messages),
+                        )
+                    model_messages.insert(
+                        insert_at, ChatMessage(role="user", content=goal_state_prompt)
+                    )
                 if format_correction:
                     model_messages.append(ChatMessage(role="user", content=format_correction))
                 responses = None
