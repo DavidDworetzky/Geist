@@ -92,7 +92,7 @@ def test_memory_event_migration_upgrade_and_downgrade(tmp_path):
     original_config = db_module.DATABASE_CONFIG
     database_url = f"sqlite:///{tmp_path / 'event_log_migration.sqlite3'}"
     _create_base_tables(database_url)
-    configure_database(DatabaseConfig(provider="sqlite", database_url=database_url))
+    configured_engine = configure_database(DatabaseConfig(provider="sqlite", database_url=database_url))
     config = _alembic_config()
 
     try:
@@ -104,6 +104,18 @@ def test_memory_event_migration_upgrade_and_downgrade(tmp_path):
         assert MEMORY_EVENT_TABLE_NAMES.issubset(inspector.get_table_names())
         assert EXPECTED_EVENT_COLUMNS.issubset({c["name"] for c in inspector.get_columns("memory_event")})
         assert EXPECTED_EVENT_INDEXES.issubset({i["name"] for i in inspector.get_indexes("memory_event")})
+        unique_cols = {
+            tuple(uc["column_names"]) for uc in inspector.get_unique_constraints("memory_event")
+        }
+        assert {
+            ("event_id",),
+            ("user_id", "user_seq"),
+            ("user_id", "idempotency_key"),
+        }.issubset(unique_cols)
+        key_indexes = {idx["name"]: idx for idx in inspector.get_indexes("memory_event_key")}
+        active_dek_idx = key_indexes["uq_memory_event_key_active_subject"]
+        assert bool(active_dek_idx["unique"]) is True
+        assert active_dek_idx["column_names"] == ["user_id", "subject"]
         fks = inspector.get_foreign_keys("memory_event")
         assert [fk["referred_table"] for fk in fks] == ["geist_user"]
         assert fks[0].get("options", {}).get("ondelete") != "CASCADE"
@@ -113,6 +125,13 @@ def test_memory_event_migration_upgrade_and_downgrade(tmp_path):
                 text("SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_event'")
             ).scalar_one()
             assert "AUTOINCREMENT" in table_sql.upper()
+            active_dek_sql = conn.execute(
+                text(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type='index' AND name='uq_memory_event_key_active_subject'"
+                )
+            ).scalar_one()
+            assert "WHERE destroyed_at IS NULL" in active_dek_sql
             triggers = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type='trigger'"))}
             assert EXPECTED_SQLITE_TRIGGERS.issubset(triggers)
         engine.dispose()
@@ -126,12 +145,36 @@ def test_memory_event_migration_upgrade_and_downgrade(tmp_path):
         engine.dispose()
     finally:
         Session.remove()
+        configured_engine.dispose()
         configure_database(original_config)
 
 
-def test_memory_event_constraints_and_companion_tables(tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'constraints.sqlite3'}")
-    Base.metadata.create_all(engine)
+@pytest.mark.parametrize("mode", ["metadata", "migration"])
+def test_memory_event_constraints_and_companion_tables(tmp_path, mode):
+    database_url = f"sqlite:///{tmp_path / f'constraints_{mode}.sqlite3'}"
+    if mode == "metadata":
+        engine = create_engine(database_url)
+        Base.metadata.create_all(engine)
+    else:
+        setup_engine = create_engine(database_url)
+        non_event_tables = [
+            table for table in Base.metadata.sorted_tables if table.name not in MEMORY_EVENT_TABLE_NAMES
+        ]
+        Base.metadata.create_all(setup_engine, tables=non_event_tables)
+        setup_engine.dispose()
+
+        original_config = db_module.DATABASE_CONFIG
+        configured_engine = configure_database(DatabaseConfig(provider="sqlite", database_url=database_url))
+        try:
+            config = _alembic_config()
+            command.stamp(config, "d2e5f8a1b4c7")
+            command.upgrade(config, "head")
+        finally:
+            Session.remove()
+            configured_engine.dispose()
+            configure_database(original_config)
+        engine = create_engine(database_url)
+
     local_session = sessionmaker(bind=engine)
     now = datetime.datetime(2026, 12, 2, 12, 0, 0)
 

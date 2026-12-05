@@ -42,13 +42,14 @@ def _build_sqlite_engine(tmp_path: Path, mode: str):
     setup_engine.dispose()
 
     original_config = db_module.DATABASE_CONFIG
-    configure_database(DatabaseConfig(provider="sqlite", database_url=database_url))
+    configured_engine = configure_database(DatabaseConfig(provider="sqlite", database_url=database_url))
     try:
         config = _alembic_config()
         command.stamp(config, "d2e5f8a1b4c7")
         command.upgrade(config, "head")
     finally:
         Session.remove()
+        configured_engine.dispose()
         configure_database(original_config)
     return create_engine(database_url)
 
