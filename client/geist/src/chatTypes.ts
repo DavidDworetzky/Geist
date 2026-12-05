@@ -119,11 +119,59 @@ export interface ActiveChatTurn extends ChatTurnResult {
   model_load?: ModelLoadStatus;
 }
 
+export interface ChatAuthor {
+  sub: string;
+  display_name: string;
+  role: string;
+}
+
+export interface ChatParticipant {
+  participant_id: number;
+  chat_session_id: number;
+  pitchblend_sub: string;
+  display_name: string;
+  role: string;
+  added_by_sub?: string | null;
+  added_at: string;
+  revoked_at?: string | null;
+}
+
+export interface ChatPresenceMember {
+  sub: string;
+  display_name: string;
+  role: string;
+  connections: number;
+  is_typing: boolean;
+  connected_at: string;
+}
+
+export interface ChatArtifactItem {
+  artifact_id: string;
+  chat_session_id: number;
+  title: string;
+  kind: string;
+  mime_type: string;
+  content: string;
+  version: number;
+  created_by_sub?: string | null;
+  created_by_name?: string | null;
+  updated_by_sub?: string | null;
+  updated_by_name?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatArtifactSearchMatch extends Omit<ChatArtifactItem, 'content'> {
+  snippet: string;
+  score: number;
+}
+
 export interface ChatPair {
   instructions?: UserInstruction[];
   run_id?: string | null;
   user: string;
   ai: string;
+  author?: ChatAuthor;
   status?: ActiveTurnStatus;
   model_load?: ModelLoadStatus;
   tool_calls?: ToolCallResult[];
@@ -139,6 +187,7 @@ export interface UserInstruction {
   id: string;
   text: string;
   status: string;
+  author?: ChatAuthor;
 }
 
 export type ToolApprovalDecision = 'approve' | 'session' | 'always' | 'deny';
