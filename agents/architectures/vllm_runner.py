@@ -41,6 +41,21 @@ logger = logging.getLogger(__name__)
 DEFAULT_QWEN3_MODEL_ID = "Qwen/Qwen3-8B"
 
 
+def _resolve_hugging_face_token() -> str | None:
+    """Resolve a Hugging Face token from the credential store, falling back to env vars."""
+    try:
+        from app.services.provider_credentials import ProviderCredentialService
+
+        return ProviderCredentialService.resolve_hugging_face_token()
+    except Exception:
+        logger.debug("Falling back to Hugging Face environment token lookup", exc_info=True)
+        for env_name in ("HUGGING_FACE_HUB_TOKEN", "HF_TOKEN"):
+            value = os.getenv(env_name)
+            if value and value.strip():
+                return value.strip()
+        return None
+
+
 class VLLMRunner(BaseRunner):
     """Runner for vLLM/Qwen3-style model inference via Transformers."""
 
@@ -185,7 +200,7 @@ class VLLMRunner(BaseRunner):
         model_id = self.model_id
         if model_id is None:
             raise RuntimeError("Runner model ID is not configured")
-        token = os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        token = _resolve_hugging_face_token()
         if token:
             login(token=token)
 

@@ -25,9 +25,18 @@ class LlamaTransformer:
 
     def download_model(self):
         # Login to Hugging Face
-        token = os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        try:
+            from app.services.provider_credentials import ProviderCredentialService
+
+            token = ProviderCredentialService.resolve_hugging_face_token()
+        except Exception:
+            logger.debug("Falling back to Hugging Face environment token lookup", exc_info=True)
+            token = os.environ.get("HUGGING_FACE_HUB_TOKEN") or os.environ.get("HF_TOKEN")
         if not token:
-            raise ValueError("HUGGING_FACE_HUB_TOKEN not found in environment variables")
+            raise ValueError(
+                "Hugging Face token not found in Settings or environment variables "
+                "(HUGGING_FACE_HUB_TOKEN / HF_TOKEN)"
+            )
         login(token=token)
 
         # Download model and tokenizer

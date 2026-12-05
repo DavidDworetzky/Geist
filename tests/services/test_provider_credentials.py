@@ -47,6 +47,8 @@ def isolated_vault_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "GEMINI_API_KEY",
         "GROQ_API_KEY",
         "GROK_API_KEY",
+        "HUGGING_FACE_HUB_TOKEN",
+        "HF_TOKEN",
     ):
         monkeypatch.delenv(env_name, raising=False)
 
@@ -239,3 +241,81 @@ def test_master_key_vault_backend_roundtrip(tmp_path: Path) -> None:
     assert backend.get_secret(ref) == "sk-test-roundtrip"
     backend.delete_secret(ref)
     assert backend.get_secret(ref) is None
+
+
+def test_hugging_face_token_credential_store_and_env_fallbacks(
+    isolated_vault_db,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace_id, db_path, data_dir = isolated_vault_db
+    hf_env_fallback = "hf_env_fallback_1111"
+    hub_env_fallback = "hf_hub_fallback_2222"
+    vault_token = "hf_vault_primary_3333"
+
+    # Unconfigured initially, but present in supported provider statuses.
+    statuses = {
+        item.provider_id: item
+        for item in ProviderCredentialService.list_provider_statuses(workspace_id)
+    }
+    assert "huggingface" in statuses
+    assert statuses["huggingface"].configured is False
+    assert statuses["huggingface"].source == "none"
+    assert ProviderCredentialService.resolve_hugging_face_token(workspace_id=workspace_id) is None
+
+    # HF_TOKEN works as an environment fallback when nothing is stored.
+    monkeypatch.setenv("HF_TOKEN", hf_env_fallback)
+    assert (
+        ProviderCredentialService.resolve_hugging_face_token(workspace_id=workspace_id)
+        == hf_env_fallback
+    )
+    hf_env_status = ProviderCredentialService.get_provider_status(
+        "huggingface", workspace_id=workspace_id
+    )
+    assert hf_env_status.configured is True
+    assert hf_env_status.source == "environment"
+    assert hf_env_status.key_hint == "••••1111"
+
+    # HUGGING_FACE_HUB_TOKEN takes precedence over HF_TOKEN among env vars.
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", hub_env_fallback)
+    assert (
+        ProviderCredentialService.resolve_hugging_face_token(workspace_id=workspace_id)
+        == hub_env_fallback
+    )
+
+    # Storing via API / alias stores outside SQLite and overrides env vars.
+    app = FastAPI()
+    app.include_router(credentials_router, prefix="/api/v1/credentials")
+    principal = OperatorPrincipal(
+        subject="test-operator",
+        authentication_method="loopback",
+        workspace_id=workspace_id,
+        is_loopback=True,
+        capabilities=frozenset(OperatorCapability),
+    )
+    app.dependency_overrides[get_operator_principal] = lambda: principal
+    client = TestClient(app)
+
+    put_resp = client.put("/api/v1/credentials/providers/hf", json={"api_key": vault_token})
+    assert put_resp.status_code == 200
+    assert vault_token not in put_resp.text
+    put_body = put_resp.json()
+    assert put_body["provider_id"] == "huggingface"
+    assert put_body["configured"] is True
+    assert put_body["source"] == "vault"
+    assert put_body["key_hint"] == "••••3333"
+
+    assert (
+        ProviderCredentialService.resolve_hugging_face_token(workspace_id=workspace_id)
+        == vault_token
+    )
+    assert vault_token.encode("utf-8") not in db_path.read_bytes()
+    assert vault_token not in (data_dir / "provider_vault.json").read_text(encoding="utf-8")
+
+    # Deleting stored token falls back cleanly to environment variables.
+    del_resp = client.delete("/api/v1/credentials/providers/huggingface")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["source"] == "environment"
+    assert (
+        ProviderCredentialService.resolve_hugging_face_token(workspace_id=workspace_id)
+        == hub_env_fallback
+    )
