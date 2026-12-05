@@ -9,6 +9,7 @@
 - `main` SHA before batch: `<MAIN_BEFORE>`
 - `main` SHA after batch: `<MAIN_AFTER>`
 - Batched suite ran on SHA: `<MAIN_AFTER or revert SHA>`
+- Record location (release verification issue or PR description; do not commit under `plans/`): <URL>
 - Commits in batch: `git log --oneline <MAIN_BEFORE>..<MAIN_AFTER>`
 - Host: <OS, architecture, Docker version, Apple silicon yes/no>
 
@@ -28,8 +29,9 @@ Excluded or stopped PRs:
 
 | Suite | Command | Result | Duration | Notes |
 |---|---|---|---|---|
-| Pre-commit | `pre-commit run --all-files` | pass / fail | | |
-| Backend pytest (Docker) | `docker compose exec -T backend /bin/bash -lc 'cd /opt/geist && PYTHONPATH=/opt/geist pytest'` | <passed/failed/skipped counts> | | |
+| Pre-commit | `pre-commit run --all-files` (or `BLOCKED` if unavailable) | pass / fail / blocked | | |
+| Backend pytest (Docker) | `docker compose up -d backend && docker compose exec -T backend /bin/bash -lc 'cd /opt/geist && PYTHONPATH=/opt/geist pytest'` | <passed/failed/skipped counts> | | |
+| Frontend install | `cd client/geist && npm ci --ignore-scripts --audit=false --fund=false` | | | |
 | Frontend lint | `cd client/geist && npm run lint` | | | |
 | Frontend unit | `cd client/geist && CI=true npm test -- --watchAll=false --passWithNoTests` | | | |
 | Browser e2e | `cd client/geist && npm run test:e2e` | | | |

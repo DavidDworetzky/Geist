@@ -1,6 +1,6 @@
 ---
 name: merge-pr-stack-batched
-description: This skill should be used when Codex must take a set of open Geist pull requests (by number or search query), order any stacked PRs, drive each one through CI, local test, and review-comment gates until green, merge approved PRs one at a time into main without rebasing or force-pushing, run a combined batched test suite on the post-batch main SHA, and record the results in plans/batched-tests-YYYY-MM-DD.md for human release review.
+description: This skill should be used when Codex must take a set of open Geist pull requests (by number or search query), order any stacked PRs, drive each one through CI, local test, and review-comment gates until green, merge approved PRs one at a time into main without rebasing or force-pushing, run a combined batched test suite on the post-batch main SHA, and record the results in a release verification issue or PR description for human release review.
 ---
 
 # Geist Batched PR Stack Merge
@@ -14,7 +14,7 @@ Merge a batch of open Geist pull requests into `main` one at a time, with eviden
 3. Never merge with `--admin`, `--auto`, or any branch-protection bypass. Never approve your own work, dismiss reviews, or resolve another reviewer's thread without replying to it.
 4. Merge one PR at a time. Every merged PR must target `main` at merge time.
 5. Post `@pitchblend-ai review` only when the human operator asks for it. The comment body must be exactly that text and nothing else.
-6. Keep each PR under Pitchblend limits: at most 20 changed files and 1,000 changed lines (additions plus deletions). Pitchblend refuses `pyproject.toml`, `uv.lock`, `package.json`, `package-lock.json`, Dockerfiles, compose files, `.github/`, migrations, database models, shared contracts, and security-sensitive paths. Keep those changes in separate PRs that need a human collaborator's approval.
+6. Respect Pitchblend scope limits for automated approval: at most 20 changed files and 1,000 changed lines (additions plus deletions), and no blocked paths (`pyproject.toml`, `uv.lock`, `package.json`, `package-lock.json`, Dockerfiles, compose files, `.github/`, migrations, database models, shared contracts, or security-sensitive paths). PRs exceeding these limits or touching blocked paths cannot use Pitchblend auto-approval; exclude them from automated-only batches unless they are split or explicitly assigned a human write collaborator to review and approve them without bypassing branch protection.
 7. Stop the batch and report when `main` is red. Do not merge onto a failing `main`.
 8. Never read `.env` or `.env.*`. Do not install packages, models, or toolchains without explicit approval.
 9. Do not comment on, approve, or merge PRs outside the requested batch.
@@ -54,7 +54,7 @@ Build the merge order:
 1. A PR whose `baseRefName` is another batch PR's `headRefName` is stacked on that PR. Order each stack bottom-up: the PR based on `main` first.
 2. Order independent PRs by dependency (shared files, migrations, contracts) and then by risk, lowest first.
 3. Alembic migrations must stay linear. When two batch PRs add sibling revisions, update `down_revision` in the later PR with a normal commit after the earlier PR merges.
-4. Exclude draft PRs, PRs over the Pitchblend size limits that have no human reviewer, and PRs whose base is outside the batch and is not `main`. Report each exclusion.
+4. Exclude draft PRs, PRs whose base is outside the batch and is not `main`, and PRs exceeding Pitchblend limits or touching blocked paths unless a human write collaborator is explicitly designated to review and approve them (matching Rule 6). Report each exclusion.
 
 Record the ordered list with title, head branch, base branch, head SHA, files, and changed lines.
 
@@ -62,18 +62,21 @@ Record the ordered list with title, head branch, base branch, head SHA, files, a
 
 Work on exactly one PR at a time, in order.
 
-When the PR is stacked and its parent has merged, retarget it to `main` and merge `main` into it so its diff contains only its own changes:
+When the PR is stacked and its parent has merged, retarget it to `main` and merge `main` into it so its diff contains only its own changes. Before merging `main`, verify that the local PR branch matches `origin/<head-branch>` so stale or unintended local commits are never pushed:
 
 ```bash
 gh pr edit <number> --base main
 git fetch origin main <head-branch>
 git switch <head-branch>
-git merge --ff-only origin/<head-branch>
+if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/<head-branch>)" ]; then
+  echo "Local <head-branch> differs from origin/<head-branch>; stop and inspect before syncing."
+  exit 1
+fi
 git merge --no-edit origin/main
 git push origin <head-branch>
 ```
 
-Use the same merge-sync whenever `main` has moved since the PR's last push. Resolve conflicts in a normal merge commit. Never run `git rebase` or `git push --force` or `--force-with-lease`.
+If no local branch `<head-branch>` exists yet, create it from `origin/<head-branch>` with `git switch -c <head-branch> --track origin/<head-branch>`. Use the same merge-sync whenever `main` has moved since the PR's last push. Resolve conflicts in a normal merge commit. Never run `git rebase` or `git push --force` or `--force-with-lease`.
 
 Recheck the size after syncing:
 
@@ -87,27 +90,35 @@ Repeat until every gate passes or the iteration limit is reached. One iteration 
 
 ### Gate A: CI checks
 
+The `Pitchblend approval gate` commit status is set to `pending` on every `synchronize` and stays `pending` until Step 4. Do **not** run `gh pr checks --watch` or `gh pr checks --required` in Gate A, because both wait on or fail against the pending approval gate before approval exists.
+
+Instead, inspect non-gate checks via JSON and wait until none are `pending`:
+
 ```bash
-gh pr checks <number> --watch --fail-fast
-gh pr checks <number> --required
+gh pr checks <number> --json name,state,bucket \
+  --jq '[.[] | select(.name != "Pitchblend approval gate")]'
 ```
 
-Every check must be `pass` or an explicitly expected `skipping`. For a failure, read the log before changing code:
+Gate A passes when no non-gate check has `bucket == "pending"` and every non-gate check has `bucket` equal to `pass` or `skipping` (with any skipped job explicitly expected). For a failure, read the log before changing code:
 
 ```bash
 gh run view <run-id> --log-failed
 ```
 
-The `Pitchblend approval gate` is expected to stay pending until Step 4; it is not a Gate A failure.
+Save `gh pr checks <number> --required` for Step 5 after approval is granted.
 
 ### Gate B: Local tests
 
 Follow `AGENTS.md` and `.agents/skills/geist-test-loop/SKILL.md`. Select lanes from the diff; run the backend and Docker lanes for every backend or runtime change.
 
 ```bash
-pre-commit run --from-ref origin/main --to-ref HEAD
+if command -v pre-commit >/dev/null 2>&1; then
+  pre-commit run --from-ref origin/main --to-ref HEAD
+else
+  echo "BLOCKED: pre-commit not installed (do not install without explicit approval)"
+fi
 
-docker compose up -d db backend
+docker compose up -d backend
 docker compose exec -T backend /bin/bash -lc 'cd /opt/geist && PYTHONPATH=/opt/geist pytest'
 
 docker compose up -d --build
@@ -124,6 +135,8 @@ CI=true npm test -- --watchAll=false --passWithNoTests
 npm run test:e2e
 ```
 
+If `pre-commit` is unavailable, do not install it without explicit approval; mark the pre-commit lane `BLOCKED` (or run equivalent manual checks using already-installed tools with explicit approval, and record that `pre-commit` itself did not run).
+
 Run native MLX validation when the PR touches local inference, MLX runners, model loading, tokenization, generation, or `MLX_BACKEND=1` code paths:
 
 ```bash
@@ -134,23 +147,38 @@ Treat Docker startup errors, repeated tracebacks, failed health checks, and a fa
 
 ### Gate C: Review comments
 
-List unresolved review threads and the latest review state per reviewer:
+List unresolved review threads and the latest review state per reviewer. Paginate `reviewThreads` (and check `pageInfo.hasNextPage` / `totalCount` on nested connections) so busy PRs never miss an unresolved thread or review:
 
 ```bash
-gh api graphql -F owner=DavidDworetzky -F repo=Geist -F number=<number> -f query='
-query($owner: String!, $repo: String!, $number: Int!) {
+gh api graphql --paginate -F owner=DavidDworetzky -F repo=Geist -F number=<number> -f query='
+query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       reviewDecision
-      reviewThreads(first: 100) {
-        nodes { isResolved isOutdated path line comments(first: 20) { nodes { author { login } body url } } }
+      reviewThreads(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          isResolved
+          isOutdated
+          path
+          line
+          comments(first: 50) {
+            pageInfo { hasNextPage }
+            nodes { author { login } body url }
+          }
+        }
       }
-      latestReviews(first: 50) { nodes { author { login } state commit { oid } } }
+      latestReviews(first: 50) {
+        pageInfo { hasNextPage }
+        nodes { author { login } state commit { oid } }
+      }
     }
   }
 }'
 gh pr view <number> --comments
 ```
+
+If any nested `comments.pageInfo.hasNextPage` or `latestReviews.pageInfo.hasNextPage` is `true`, paginate that connection explicitly or stop and report truncation before treating Gate C as complete.
 
 The gate passes when:
 
@@ -168,17 +196,19 @@ Stop the PR after the configured maximum (default `3`) fix iterations, or immedi
 
 Approvals are bound to a commit. Any new push, including a merge-sync, invalidates them, so request approval only after Gates A to C pass on the final head.
 
-Check for a valid approval on the current head:
+The `Pitchblend approval gate` commit status on `HEAD_SHA` is the authoritative approval check: `.github/scripts/pitchblend_review.py` (`approval_gate_source`) enforces the latest-decisive-review rule (so later `CHANGES_REQUESTED` or `DISMISSED` reviews override earlier approvals), `user.type` (`Bot` for Pitchblend, `User` for humans), PR author exclusion, and collaborator write permission (`/collaborators/{login}/permission`).
+
+Check the gate status on `HEAD_SHA`, and optionally inspect paginated reviews as supporting context:
 
 ```bash
 HEAD_SHA=$(gh pr view <number> --json headRefOid --jq .headRefOid)
-gh api repos/DavidDworetzky/Geist/pulls/<number>/reviews \
-  --jq '.[] | select(.state == "APPROVED") | {user: .user.login, commit: .commit_id}'
 gh api repos/DavidDworetzky/Geist/commits/$HEAD_SHA/status \
   --jq '.statuses[] | select(.context == "Pitchblend approval gate") | {state, description}'
+gh api --paginate repos/DavidDworetzky/Geist/pulls/<number>/reviews \
+  --jq '.[] | {user: .user.login, type: .user.type, state: .state, commit: .commit_id, submitted_at: .submitted_at}'
 ```
 
-A valid approval is `pitchblend-ai[bot]` or a collaborator with write access, with `commit_id` equal to `HEAD_SHA`, and the gate status is `success`.
+Approval is valid only when the `Pitchblend approval gate` status on `HEAD_SHA` is `success`. Treat the paginated review listing as supporting audit information only, not as a substitute for the gate.
 
 When no approval exists, report that the PR is ready for approval. When the human operator asks for Pitchblend, post exactly:
 
@@ -197,7 +227,7 @@ gh pr view <number> --json baseRefName,headRefOid,mergeable,mergeStateStatus,rev
 gh pr checks <number> --required
 ```
 
-Require `baseRefName` = `main`, `isDraft` = `false`, `mergeable` = `MERGEABLE`, all required checks passing, and an approval on `headRefOid`. Then merge, pinned to the approved SHA:
+Require `baseRefName` = `main`, `isDraft` = `false`, `mergeable` = `MERGEABLE`, all required checks passing (including `Pitchblend approval gate`), and a passing gate on `headRefOid`. Then merge, pinned to the approved SHA:
 
 ```bash
 gh pr merge <number> --squash --match-head-commit <approved-head-sha>
@@ -207,8 +237,17 @@ Prefer squash merge. Do not delete a parent branch until every child PR has been
 
 After each merge:
 
-1. Record the merge SHA: `gh pr view <number> --json mergeCommit --jq .mergeCommit.oid`.
-2. Wait for `main` CI: `gh run list --branch main --limit 3` and `gh run watch <run-id>`. Stop the batch if it fails.
+1. Record the merge SHA: `MERGE_SHA=$(gh pr view <number> --json mergeCommit --jq .mergeCommit.oid)`.
+2. Wait for `main` CI specifically for `MERGE_SHA` (not an arbitrary recent run):
+
+   ```bash
+   RUN_ID=$(gh run list --branch main --event push --limit 10 \
+     --json databaseId,workflowName,headSha,status,conclusion \
+     --jq "[.[] | select(.headSha == \"$MERGE_SHA\" and .workflowName == \"CI\")][0].databaseId")
+   gh run watch "$RUN_ID" --exit-status
+   ```
+
+   If `RUN_ID` is empty, wait briefly for the push workflow to register and re-query before watching. Stop the batch if `main` CI fails.
 3. Return to Step 2 for the next PR. Merge-sync it from `main`, rerun all gates, and obtain a fresh approval.
 
 ## Step 6: Run the batched suite on main
@@ -225,9 +264,9 @@ git log --oneline "$MAIN_BEFORE..$MAIN_AFTER"
 
 Run every suite against `MAIN_AFTER`, from a clean worktree:
 
-1. `pre-commit run --all-files`
-2. Full backend pytest in Docker (Gate B command).
-3. Frontend lint and unit tests, then `npm run test:e2e`.
+1. Pre-commit: if `pre-commit` is installed, run `pre-commit run --all-files`; otherwise mark this lane `BLOCKED` (do not install without explicit approval) or run equivalent manual checks only with explicit approval.
+2. Full backend pytest in Docker (`docker compose up -d backend` followed by the Gate B pytest command).
+3. Frontend dependencies and suites: run `cd client/geist && npm ci --ignore-scripts --audit=false --fund=false`, then `npm run lint`, `CI=true npm test -- --watchAll=false --passWithNoTests`, and `npm run test:e2e`.
 4. Docker smoke: `docker compose up -d --build`, `ps`, `logs`, and both `curl` checks.
 5. Browser UI smoke for chat and settings from the geist-test-loop skill.
 6. Native `make run MLX_BACKEND=1` when any merged PR touched native or local-model behavior.
@@ -255,9 +294,12 @@ When the batched suite fails on `main`:
 
 ## Step 8: Record results
 
-Copy [references/batched-tests-template.md](references/batched-tests-template.md) to `plans/batched-tests-YYYY-MM-DD.md` using the date the suite ran. Append `-2`, `-3`, and so on when a file for that date already exists. Fill every section, including skipped suites and failures.
+Do **not** commit batched test records into `plans/` — per `AGENTS.md` (SDLC -> planning), `/plans` is reserved strictly for backend-architecture plans, and verification records belong outside `/plans`.
 
-Commit the file on a new branch and open a documentation PR targeting `main` for David to review. Do not merge it; the human sign-off checklist in that file gates the release.
+Instead, populate [references/batched-tests-template.md](references/batched-tests-template.md) with the run date and every section (including skipped suites and failures), and publish it where David can review and sign off without violating `AGENTS.md`:
+
+- Preferred: open a release-verification GitHub issue (for example, `Batched Tests YYYY-MM-DD`) containing the completed template for David's sign-off checklist.
+- Alternative: include the completed template in the release PR description (or operator handoff summary) when the batch is tracked by a release PR.
 
 ## Final response
 
@@ -267,4 +309,4 @@ Lead with the batch outcome: merged, stopped, or reverted. Then provide:
 - Each PR with head SHA, merge SHA, approver, and gate results.
 - Every PR that was skipped or stopped, with the failing gate and evidence.
 - Batched suite results and blocked lanes with reasons.
-- The URL of the batched-tests PR.
+- The URL of the batched-tests verification issue or PR description.
