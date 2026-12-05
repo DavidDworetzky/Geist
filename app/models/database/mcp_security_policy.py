@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy.exc import IntegrityError
 
 from app.models.database.database import Base, SessionLocal
 
@@ -82,8 +83,15 @@ def get_or_create_mcp_security_policy(user_id: int) -> McpSecurityPolicyModel:
         if policy is None:
             policy = McpSecurityPolicy(user_id=user_id)
             session.add(policy)
-            session.commit()
-            session.refresh(policy)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                policy = session.query(McpSecurityPolicy).filter_by(user_id=user_id).first()
+                if policy is None:
+                    raise
+            else:
+                session.refresh(policy)
         return _to_model(policy)
 
 
@@ -93,6 +101,7 @@ def update_mcp_security_policy(
 ) -> McpSecurityPolicyModel:
     with SessionLocal() as session:
         policy = session.query(McpSecurityPolicy).filter_by(user_id=user_id).first()
+        created = policy is None
         if policy is None:
             policy = McpSecurityPolicy(user_id=user_id)
             session.add(policy)
@@ -100,6 +109,19 @@ def update_mcp_security_policy(
             if field in updates and updates[field] is not None:
                 setattr(policy, field, updates[field])
         policy.update_date = datetime.datetime.utcnow()
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError:
+            if not created:
+                raise
+            session.rollback()
+            policy = session.query(McpSecurityPolicy).filter_by(user_id=user_id).first()
+            if policy is None:
+                raise
+            for field in _MUTABLE_FIELDS:
+                if field in updates and updates[field] is not None:
+                    setattr(policy, field, updates[field])
+            policy.update_date = datetime.datetime.utcnow()
+            session.commit()
         session.refresh(policy)
         return _to_model(policy)
