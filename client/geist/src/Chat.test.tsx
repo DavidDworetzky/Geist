@@ -89,6 +89,8 @@ jest.mock('./Hooks/useChatWorkspace', () => ({
     workspaceRoot: null,
     workspaceFiles: [],
     changeWorkspaceRoot: jest.fn(),
+    searchWorkspaceFiles: jest.fn(),
+    refreshWorkspaceFiles: jest.fn(),
   })
 }));
 

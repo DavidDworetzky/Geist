@@ -118,3 +118,35 @@ test('shows an error when clearing the workspace fails and hides unreferenceable
   expect(await screen.findByRole('button', { name: /@docs\/guide\.md/ })).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: /my notes/ })).not.toBeInTheDocument();
 });
+
+test('queries workspace files on demand and refreshes suggestions when results arrive', () => {
+  jest.useFakeTimers();
+  const onWorkspaceFileQuery = jest.fn();
+  try {
+    const Wrapper: React.FC<{ files: string[] }> = ({ files }) => {
+      const [draft, setDraft] = React.useState('');
+      return (
+        <EnhancedChatInput
+          value={draft}
+          onChange={setDraft}
+          onSubmit={jest.fn()}
+          enableVoice={false}
+          workspaceRoot="/Users/dev/project"
+          onWorkspaceRootChange={jest.fn()}
+          workspaceFiles={files}
+          onWorkspaceFileQuery={onWorkspaceFileQuery}
+        />
+      );
+    };
+    const { rerender } = render(<Wrapper files={['README.md']} />);
+    const textarea = screen.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '@deep', selectionStart: 5 } });
+    jest.advanceTimersByTime(160);
+    expect(onWorkspaceFileQuery).toHaveBeenCalledWith('deep');
+
+    rerender(<Wrapper files={['packages/core/deep_module.ts']} />);
+    expect(screen.getByRole('button', { name: /@packages\/core\/deep_module\.ts/ })).toBeInTheDocument();
+  } finally {
+    jest.useRealTimers();
+  }
+});

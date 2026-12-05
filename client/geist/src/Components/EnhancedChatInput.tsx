@@ -1,4 +1,4 @@
-import React, { useState, useRef, useId, KeyboardEvent } from 'react';
+import React, { useEffect, useState, useRef, useId, KeyboardEvent } from 'react';
 import { fileReferenceParser } from '../Utils/fileReferenceParser';
 import VoiceButton from './VoiceButton';
 import VoiceSettings, { usesVoicePipeline } from './VoiceSettings';
@@ -29,6 +29,7 @@ interface EnhancedChatInputProps {
   workspaceRoot?: string | null;
   onWorkspaceRootChange?: (nextRoot: string | null) => void | Promise<void>;
   workspaceFiles?: string[];
+  onWorkspaceFileQuery?: (query: string) => void;
   voiceAgentSettings?: UserSettings | null;
   memorySettings?: Pick<ChatMemorySettings, 'memory_enabled' | 'memory_mode' | 'folder_id'>;
 }
@@ -44,6 +45,29 @@ interface FileSuggestion {
   suggestionText: string;
   metaText: string;
 }
+
+const buildFileSuggestions = (partial: string, files: string[]): FileSuggestion[] => {
+  const uploadedSuggestions = fileReferenceParser.getFileSuggestions(`@${partial}`);
+  const enhancedUploaded: FileSuggestion[] = uploadedSuggestions.map(file => ({
+    key: `upload:${file.file_id}`,
+    suggestionText: fileReferenceParser.generateFileReference(file),
+    metaText: `${file.original_filename} - ${Math.round(file.file_size / 1024)}KB`,
+  }));
+
+  const loweredPartial = partial.toLowerCase();
+  // @references end at whitespace or another '@', so such paths cannot round-trip.
+  const enhancedWorkspace: FileSuggestion[] = files
+    .filter((filePath) => !/[\s@]/.test(filePath))
+    .filter((filePath) => !loweredPartial || filePath.toLowerCase().includes(loweredPartial))
+    .slice(0, 15)
+    .map((filePath) => ({
+      key: `workspace:${filePath}`,
+      suggestionText: `@${filePath}`,
+      metaText: 'workspace file',
+    }));
+
+  return [...enhancedWorkspace, ...enhancedUploaded];
+};
 
 const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   value,
@@ -64,6 +88,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   workspaceRoot = null,
   onWorkspaceRootChange,
   workspaceFiles = [],
+  onWorkspaceFileQuery,
   voiceAgentSettings = null,
   memorySettings,
 }) => {
@@ -73,6 +98,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   const [fileSuggestions, setFileSuggestions] = useState<FileSuggestion[]>([]);
   const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
   const [currentAtPosition, setCurrentAtPosition] = useState(-1);
+  const [activeAtPartial, setActiveAtPartial] = useState<string | null>(null);
   const [showWorkspacePathInput, setShowWorkspacePathInput] = useState(false);
   const [workspacePathDraft, setWorkspacePathDraft] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
@@ -130,6 +156,23 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
     voiceUnavailable = 'This voice needs an available chat model.';
   }
 
+  useEffect(() => {
+    if (activeAtPartial === null) return;
+    const combined = buildFileSuggestions(activeAtPartial, workspaceFiles);
+    setFileSuggestions(combined);
+    setShowFileSuggestions(combined.length > 0);
+  }, [activeAtPartial, workspaceFiles]);
+
+  useEffect(() => {
+    if (activeAtPartial === null || !onWorkspaceFileQuery) return;
+    const timer = window.setTimeout(() => {
+      onWorkspaceFileQuery(activeAtPartial);
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [activeAtPartial, onWorkspaceFileQuery]);
+
   const handleInputChange = (newValue: string) => {
     onChange(newValue);
 
@@ -141,33 +184,16 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
       const partial = atMatch[1];
       const atPosition = caretPosition - partial.length - 1;
       setCurrentAtPosition(atPosition);
+      setActiveAtPartial(partial);
 
-      const uploadedSuggestions = fileReferenceParser.getFileSuggestions(`@${partial}`);
-      const enhancedUploaded: FileSuggestion[] = uploadedSuggestions.map(file => ({
-        key: `upload:${file.file_id}`,
-        suggestionText: fileReferenceParser.generateFileReference(file),
-        metaText: `${file.original_filename} - ${Math.round(file.file_size / 1024)}KB`,
-      }));
-
-      const loweredPartial = partial.toLowerCase();
-      // @references end at whitespace or another '@', so such paths cannot round-trip.
-      const enhancedWorkspace: FileSuggestion[] = workspaceFiles
-        .filter((filePath) => !/[\s@]/.test(filePath))
-        .filter((filePath) => !loweredPartial || filePath.toLowerCase().includes(loweredPartial))
-        .slice(0, 15)
-        .map((filePath) => ({
-          key: `workspace:${filePath}`,
-          suggestionText: `@${filePath}`,
-          metaText: 'workspace file',
-        }));
-
-      const combined = [...enhancedWorkspace, ...enhancedUploaded];
+      const combined = buildFileSuggestions(partial, workspaceFiles);
       setFileSuggestions(combined);
       setShowFileSuggestions(combined.length > 0);
       setSelectedSuggestionIndex(-1);
     } else {
       setShowFileSuggestions(false);
       setCurrentAtPosition(-1);
+      setActiveAtPartial(null);
     }
   };
 
@@ -219,6 +245,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
     const newValue = textBeforeCaret + suggestion.suggestionText + ' ' + textAfterCaret;
     onChange(newValue);
     setShowFileSuggestions(false);
+    setActiveAtPartial(null);
     setSelectedSuggestionIndex(-1);
 
     setTimeout(() => {
@@ -272,6 +299,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
         case 'Escape':
           e.preventDefault();
           setShowFileSuggestions(false);
+          setActiveAtPartial(null);
           setSelectedSuggestionIndex(-1);
           break;
       }

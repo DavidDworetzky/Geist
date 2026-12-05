@@ -799,7 +799,26 @@ const Chat = () => {
     workspaceRoot,
     workspaceFiles,
     changeWorkspaceRoot: handleWorkspaceRootChange,
+    searchWorkspaceFiles,
+    refreshWorkspaceFiles,
   } = useChatWorkspace(activeWorkspaceChatId);
+
+  const lastWorkspaceRefreshRunRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (isLoading || !workspaceRoot || displayedHistory.length === 0) return;
+    const lastTurn = displayedHistory[displayedHistory.length - 1];
+    const runKey = lastTurn?.run_id ?? null;
+    if (!runKey || lastWorkspaceRefreshRunRef.current === runKey) return;
+    const mutatedWorkspace = (lastTurn.tool_calls ?? []).some(
+      (call) =>
+        call.status === 'succeeded'
+        && (call.name === 'workspace.write_file' || call.name === 'workspace.edit_file'),
+    );
+    if (mutatedWorkspace) {
+      lastWorkspaceRefreshRunRef.current = runKey;
+      refreshWorkspaceFiles();
+    }
+  }, [displayedHistory, isLoading, refreshWorkspaceFiles, workspaceRoot]);
 
   const handleRevertToolCall = useCallback(async (
     runId: string,
@@ -823,7 +842,8 @@ const Chat = () => {
       if (response.status === 409) error.name = 'RevertConflict';
       throw error;
     }
-  }, []);
+    refreshWorkspaceFiles();
+  }, [refreshWorkspaceFiles]);
 
   return (
     <div className={`ChatContainer chat-drawer-${chatDrawerState}${hasChatScrollbar ? ' chat-scrollbar-visible' : ''}`}>
@@ -1299,6 +1319,7 @@ const Chat = () => {
                 workspaceRoot={workspaceRoot}
                 onWorkspaceRootChange={handleWorkspaceRootChange}
                 workspaceFiles={workspaceFiles}
+                onWorkspaceFileQuery={workspaceRoot ? searchWorkspaceFiles : undefined}
                 secondaryAction={isLoading && (
                   <button
                     className="button chat-stop-button"

@@ -35,18 +35,26 @@ const useChatWorkspace = (chatId: number | null) => {
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const generation = useRef(0);
+  const fileGeneration = useRef(0);
+  const workspaceRootRef = useRef<string | null>(null);
 
-  const loadFiles = useCallback(async (requestGeneration: number) => {
+  const loadFiles = useCallback(async (requestGeneration: number, searchQuery = '') => {
+    const fileGen = ++fileGeneration.current;
     try {
-      const query = [chatQuery(chatId), `limit=${WORKSPACE_FILE_LIMIT}`].filter(Boolean).join('&');
+      const trimmedQuery = searchQuery.trim();
+      const query = [
+        chatQuery(chatId),
+        trimmedQuery ? `query=${encodeURIComponent(trimmedQuery)}` : '',
+        `limit=${WORKSPACE_FILE_LIMIT}`,
+      ].filter(Boolean).join('&');
       const response = await fetch(`/api/v1/workspace/files?${query}`);
-      if (requestGeneration !== generation.current) return;
+      if (requestGeneration !== generation.current || fileGen !== fileGeneration.current) return;
       if (!response || !response.ok) {
         setWorkspaceFiles([]);
         return;
       }
       const data = await response.json();
-      if (requestGeneration !== generation.current) return;
+      if (requestGeneration !== generation.current || fileGen !== fileGeneration.current) return;
       setWorkspaceFiles(Array.isArray(data?.files) ? data.files : []);
     } catch {
       // Autocomplete degrades gracefully when workspace files are unavailable.
@@ -55,6 +63,8 @@ const useChatWorkspace = (chatId: number | null) => {
 
   useEffect(() => {
     const requestGeneration = ++generation.current;
+    fileGeneration.current += 1;
+    workspaceRootRef.current = null;
     setWorkspaceRoot(null);
     setWorkspaceFiles([]);
     const load = async () => {
@@ -64,6 +74,7 @@ const useChatWorkspace = (chatId: number | null) => {
         if (requestGeneration !== generation.current || !response || !response.ok) return;
         const nextRoot = await readWorkspaceRoot(response, null);
         if (requestGeneration !== generation.current) return;
+        workspaceRootRef.current = nextRoot;
         setWorkspaceRoot(nextRoot);
         if (nextRoot) {
           await loadFiles(requestGeneration);
@@ -75,6 +86,7 @@ const useChatWorkspace = (chatId: number | null) => {
     void load();
     return () => {
       generation.current += 1;
+      fileGeneration.current += 1;
     };
   }, [chatId, loadFiles]);
 
@@ -96,15 +108,33 @@ const useChatWorkspace = (chatId: number | null) => {
     const requestGeneration = ++generation.current;
     const updatedRoot = await readWorkspaceRoot(response, nextRoot);
     if (requestGeneration !== generation.current) return;
+    workspaceRootRef.current = updatedRoot;
     setWorkspaceRoot(updatedRoot);
     if (updatedRoot) {
       await loadFiles(requestGeneration);
     } else {
+      fileGeneration.current += 1;
       setWorkspaceFiles([]);
     }
   }, [chatId, loadFiles]);
 
-  return { workspaceRoot, workspaceFiles, changeWorkspaceRoot };
+  const searchWorkspaceFiles = useCallback((searchQuery: string) => {
+    if (!workspaceRootRef.current) return;
+    void loadFiles(generation.current, searchQuery);
+  }, [loadFiles]);
+
+  const refreshWorkspaceFiles = useCallback(() => {
+    if (!workspaceRootRef.current) return;
+    void loadFiles(generation.current);
+  }, [loadFiles]);
+
+  return {
+    workspaceRoot,
+    workspaceFiles,
+    changeWorkspaceRoot,
+    searchWorkspaceFiles,
+    refreshWorkspaceFiles,
+  };
 };
 
 export default useChatWorkspace;
