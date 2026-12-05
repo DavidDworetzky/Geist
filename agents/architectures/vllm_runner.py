@@ -108,7 +108,7 @@ class VLLMRunner(BaseRunner):
             logger.info(f"Loading model from HuggingFace Hub: {self.model_id}")
             self._load_from_hub()
 
-        model_spec = infer_model_spec(model_id)
+        model_spec = infer_model_spec(model_id, local=True)
         self.supports_native_tool_calling = bool(
             model_spec
             and model_spec.supports_function_calling
@@ -120,7 +120,7 @@ class VLLMRunner(BaseRunner):
         logger.info(f"Runner loaded for model: {model_id}")
 
     def _native_template_options(self) -> dict[str, Any]:
-        model_spec = infer_model_spec(self.model_id or "")
+        model_spec = infer_model_spec(self.model_id or "", local=True)
         if model_spec is not None and model_spec.family == "qwen":
             return {"enable_thinking": False}
         return {}

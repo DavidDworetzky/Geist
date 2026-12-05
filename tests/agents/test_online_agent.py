@@ -658,6 +658,12 @@ class TestOnlineAgentAPIRequests:
                 assert "n" not in default_payload
                 assert "reasoning" not in default_payload
 
+                openai_scoped = OnlineAgent._apply_model_request_requirements(
+                    {"model": "thinkingmachines/inkling-2-mini", "n": 1},
+                    base_url="https://api.openai.com/v1",
+                )
+                assert openai_scoped["n"] == 1
+
     def test_ember1_omits_unsupported_n_and_preserves_native_tools(self):
         context = create_mock_agent_context()
 
