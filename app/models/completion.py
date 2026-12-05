@@ -41,6 +41,11 @@ class ToolApprovalParams(BaseModel):
     decision: Literal["approve", "session", "always", "deny"]
 
 
+class FileRevertParams(BaseModel):
+    call_id: str | None = None
+    force: bool = False
+
+
 class RunInstructionParams(BaseModel):
     instruction_id: str = Field(min_length=1, max_length=80)
     text: str = Field(min_length=1, max_length=20_000)

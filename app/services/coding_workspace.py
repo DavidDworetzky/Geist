@@ -108,22 +108,33 @@ class CodingWorkspace:
     def file_operation(
         self, context: ToolContext, operation: str, arguments: dict[str, Any]
     ) -> Any:
-        if operation not in {"list_files", "read_file", "search_text", "write_file", "edit_file"}:
+        allowed_operations = {
+            "list_files",
+            "read_file",
+            "search_text",
+            "write_file",
+            "edit_file",
+            "preview_write",
+            "preview_edit",
+            "git_status",
+            "git_diff",
+        }
+        if operation not in allowed_operations:
             raise ValueError("Unsupported workspace operation")
 
         # Per-chat host workspace roots always operate directly on the bound
         # host directory rather than a mountless container tmpfs.
-        if context.workspace_root:
-            adapter = self._adapter_for_context(context)
-            assert adapter is not None
-            return getattr(adapter, operation)(**arguments)
-
-        if self.sessions is None:
+        host_adapter = self._adapter_for_context(context) if context.workspace_root else None
+        if host_adapter is None and self.sessions is None:
             if self.files is None:
                 raise WorkspaceOperationError(
                     "Select a workspace folder or GEIST_WORKSPACE_ROOT to use host file tools."
                 )
-            return getattr(self.files, operation)(**arguments)
+            host_adapter = self.files
+
+        if host_adapter is not None:
+            return self._execute_host_file_operation(host_adapter, context, operation, arguments)
+        assert self.sessions is not None
         # Send the same standard-library adapter over stdin; large edits never
         # become shell arguments, and model input is decoded strictly as JSON.
         source = Path(workspace_file_adapter.__file__).read_text(encoding="utf-8")
@@ -142,6 +153,46 @@ class CodingWorkspace:
                 "Workspace operation failed. Check the sandbox configuration, file path and output size."
             )
         return json.loads(result.stdout)
+
+    def _execute_host_file_operation(
+        self,
+        adapter: WorkspaceFileAdapter,
+        context: ToolContext,
+        operation: str,
+        arguments: dict[str, Any],
+    ) -> Any:
+        before_bytes: bytes | None = None
+        existed_before = False
+        snapshot_ok = True
+        if operation in {"write_file", "edit_file"} and isinstance(arguments.get("path"), str):
+            try:
+                target = adapter._resolve(arguments["path"], allow_missing=True)
+                if target.exists() and target.is_file() and not target.is_symlink():
+                    existed_before = True
+                    before_bytes = target.read_bytes()
+            except (OSError, ValueError):
+                # Without a trustworthy preimage a revert could delete a pre-existing file.
+                snapshot_ok = False
+
+        result = getattr(adapter, operation)(**arguments)
+
+        if operation in {"write_file", "edit_file"} and isinstance(result, dict):
+            from app.services.file_revert_service import file_revert_registry
+
+            call_id = context.current_call_id or f"{operation}:{result.get('path', '')}"
+            recorded = snapshot_ok and file_revert_registry.record(
+                workspace_id=context.workspace_id,
+                run_id=context.run_id,
+                call_id=call_id,
+                workspace_root=str(adapter.file_root),
+                relative_path=str(result["path"]),
+                existed_before=existed_before,
+                before_bytes=before_bytes,
+                before_sha256=result.get("before_sha256"),
+                after_sha256=str(result["after_sha256"]),
+            )
+            result["revertible"] = recorded
+        return result
 
     def _execution_environment_for_context(
         self, context: ToolContext

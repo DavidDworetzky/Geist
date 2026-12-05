@@ -175,6 +175,7 @@ class ToolContext:
     agentic_mode: bool = False
     coding_workspace_id: str | None = None
     workspace_root: str | None = None
+    current_call_id: str | None = None
     cancellation: threading.Event | None = None
     invocation_approval: InvocationApproval | None = None
 
@@ -205,6 +206,7 @@ class ToolExecutionOutput:
     summary: str | None = None
     artifacts: list[WorkArtifact] = field(default_factory=list)
     error: str | None = None
+    preview: dict[str, Any] | None = None
 
 
 # Argument models are validated by ToolRegistry immediately before dispatch.
@@ -324,6 +326,7 @@ class ToolResult:
     summary: str | None = None
     artifacts: list[WorkArtifact] = field(default_factory=list)
     error: str | None = None
+    preview: dict[str, Any] | None = None
 
     @property
     def succeeded(self) -> bool:
