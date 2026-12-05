@@ -665,6 +665,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         supports_streaming=True,
         recommended=True,
         unsupported_parameters=("n", "frequency_penalty", "presence_penalty"),
+        aliases=("google/gemini-4-carbon-20261110",),
         local=False,
         performance_note=(
             "Frontier long-horizon Gemini route with optional reasoning, native tools, "

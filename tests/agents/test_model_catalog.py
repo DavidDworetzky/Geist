@@ -288,6 +288,7 @@ def test_openrouter_gemini4_carbon_metadata_is_explicit_and_server_backed():
     assert "55-day retention" in carbon.performance_note
     assert "enforce ZDR" in carbon.performance_note
     assert get_provider_endpoint(carbon.provider) == "https://openrouter.ai/api/v1"
+    assert resolve_request_spec("google/gemini-4-carbon-20261110") is carbon
 
 
 @pytest.mark.parametrize(
@@ -849,6 +850,7 @@ def test_existing_llama_id_preserves_optimized_runner():
         "muse-spark-1.3",
         "gemini-3.8-flash",
         "google/gemini-4-carbon",
+        "google/gemini-4-carbon-20261110",
     ],
 )
 def test_server_model_cannot_be_accidentally_loaded_locally(model_id):
@@ -927,6 +929,7 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "meta/muse-spark-1.3-contributor",
         "stealth/union-alpha",
         "google/gemini-4-carbon",
+        "google/gemini-4-carbon-20261110",
     ],
 )
 def test_openrouter_model_infers_openrouter_endpoint(model_id):
