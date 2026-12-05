@@ -38,11 +38,13 @@ from app.api.v1.endpoints.mcp import router as mcp_router
 from app.api.v1.endpoints.memory import router as memory_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
+from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
 from app.api.v1.endpoints.routines import router as routines_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
 from app.api.v1.endpoints.voice import router as voice_router
 from app.api.v1.endpoints.workflows import router as workflow_router
 from app.environment import load_environment_dictionary
+from app.logging_redaction import install_log_redaction
 from app.loopback_security import install_loopback_security
 from app.models.completion import (
     CompleteTextParams,
@@ -151,6 +153,7 @@ if enhanced_logging:
         level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     )
     logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
+install_log_redaction()
 logger = logging.getLogger(__name__)
 _require_tool_operator = require_operator_capability(OperatorCapability.TOOLS_EXECUTE)
 
@@ -944,7 +947,28 @@ def create_app(
     app.include_router(memory_router, prefix="/api/v1/memory", tags=["memory"])
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
+    from app.api.v1.endpoints.mcp_oauth import router as mcp_oauth_router
+
+    app.include_router(mcp_oauth_router, prefix="/api/v1/mcp", tags=["mcp"])
     app.include_router(plugins_router, prefix="/api/v1/plugins", tags=["plugins"])
+    app.include_router(
+        provider_credentials_router,
+        prefix="/api/v1/credentials",
+        tags=["credentials"],
+    )
+
+    from app.services.privacy_policy import PrivacyPolicyError
+
+    @app.exception_handler(PrivacyPolicyError)
+    async def privacy_policy_error_handler(_request, exc: PrivacyPolicyError):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": str(exc),
+                "code": exc.code,
+                "privacy_mode": exc.privacy_mode,
+            },
+        )
 
     @app.get("/health", include_in_schema=False)
     def health():

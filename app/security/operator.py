@@ -16,8 +16,8 @@ from starlette.requests import HTTPConnection
 from app.models.database.geist_user import get_default_workspace
 
 
-OPERATOR_TOKEN_ENVIRONMENT_VARIABLE = "GEIST_OPERATOR_TOKEN"
-OPERATOR_TOKEN_FILE_ENVIRONMENT_VARIABLE = "GEIST_OPERATOR_TOKEN_FILE"
+OPERATOR_TOKEN_ENVIRONMENT_VARIABLE = "GEIST_OPERATOR_TOKEN"  # nosec B105
+OPERATOR_TOKEN_FILE_ENVIRONMENT_VARIABLE = "GEIST_OPERATOR_TOKEN_FILE"  # nosec B105
 OPERATOR_AUTHENTICATION_SCHEME = "GeistOperator"
 MINIMUM_OPERATOR_TOKEN_LENGTH = 32
 
@@ -25,6 +25,7 @@ MINIMUM_OPERATOR_TOKEN_LENGTH = 32
 class OperatorCapability(str, Enum):
     WORKSPACE_READ = "workspace.read"
     WORKSPACE_WRITE = "workspace.write"
+    SETTINGS_WRITE = "settings.write"
     TOOLS_MANAGE = "tools.manage"
     TOOLS_EXECUTE = "tools.execute"
 
@@ -100,7 +101,11 @@ class ConfiguredTokenAuthenticator(OperatorAuthenticator):
         if supplied_token is None or not secrets.compare_digest(supplied_token, configured_token):
             raise _not_authenticated()
         return OperatorAuthentication(
-            subject=("pitchblend-managed" if token_source == "wrapper-token" else "local-managed"),
+            subject=(
+                "pitchblend-managed"
+                if token_source == "wrapper-token"  # nosec B105
+                else "local-managed"
+            ),
             authentication_method=token_source,
             capabilities=ALL_OPERATOR_CAPABILITIES,
         )

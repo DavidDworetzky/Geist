@@ -21,11 +21,12 @@ describe('ChatTextArea loading state', () => {
     render(<ChatTextArea chatHistory={[]} isLoading />);
 
     expect(screen.getByRole('status', { name: 'Geist is responding' })).toBeInTheDocument();
-    expect(screen.queryByText('Start a conversation with Geist.')).not.toBeInTheDocument();
+    expect(screen.queryByText('Chat with Geist')).not.toBeInTheDocument();
   });
 
   it('hides the Geist loading indicator when chat is idle', () => {
     render(<ChatTextArea chatHistory={[]} isLoading={false} />);
+    expect(screen.getByText('Chat with Geist')).toBeInTheDocument();
 
     expect(screen.queryByRole('status', { name: 'Geist is responding' })).not.toBeInTheDocument();
   });
@@ -274,4 +275,47 @@ describe('ChatTextArea approval decisions', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Approve once' }));
     expect(approve).toHaveBeenCalledTimes(2);
   });
+});
+
+
+it('does not render a completed turn again when only streaming text changes', () => {
+  const content = jest.fn(() => 'completed answer');
+  const completed = { user: 'old question', get ai() { return content(); }, run_id: 'old' };
+  const { rerender } = render(<ChatTextArea chatHistory={[completed, { user: 'new', ai: 'a', run_id: 'new' }]} />);
+  content.mockClear();
+  rerender(<ChatTextArea chatHistory={[completed, { user: 'new', ai: 'ab', run_id: 'new' }]} />);
+  expect(screen.getByText('ab')).toBeInTheDocument();
+  expect(content).not.toHaveBeenCalled();
+});
+
+
+it('renders readable orchestration task markers', () => {
+  render(<ChatTextArea chatHistory={[{ user: 'plan', ai: '', orchestration: {
+    agentic_mode: true,
+    tasks: [{ id: 'done', title: 'Done', acceptance_criteria: ['done'], status: 'completed' }, { id: 'todo', title: 'Todo', acceptance_criteria: ['todo'], status: 'pending' }],
+  } }]} />);
+  expect(screen.getByText('\u2713')).toBeInTheDocument();
+  expect(screen.getByText('\u25cb')).toBeInTheDocument();
+  expect(screen.getByText('Steps 1/2 completed')).toBeInTheDocument();
+});
+
+it('omits the agentic plan card for direct responses with no plan steps', () => {
+  render(<ChatTextArea chatHistory={[{ user: 'write a haiku', ai: 'Leaves drift down', orchestration: {
+    agentic_mode: true,
+    goal_status: 'complete',
+    tasks: [],
+  } }]} />);
+  expect(screen.getByText('Leaves drift down')).toBeInTheDocument();
+  expect(screen.queryByRole('region', { name: 'Agentic progress' })).not.toBeInTheDocument();
+});
+
+it('still shows the agentic progress card when a zero-task goal needs attention', () => {
+  render(<ChatTextArea chatHistory={[{ user: 'deploy', ai: '', orchestration: {
+    agentic_mode: true,
+    goal_status: 'waiting_for_user',
+    tasks: [],
+  } }]} />);
+  const progress = screen.getByRole('region', { name: 'Agentic progress' });
+  expect(progress).toHaveTextContent('waiting for user');
+  expect(progress).not.toHaveTextContent('Steps 0/0');
 });
