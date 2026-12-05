@@ -63,6 +63,25 @@ class ModelRequestConfig:
     stop: list[str] | None = None
 
 
+@dataclass(frozen=True)
+class GenerationStats:
+    """Per-model-round token counts and timing measurements."""
+
+    backend: str
+    model_id: str | None
+    prompt_tokens: int
+    completion_tokens: int
+    cached_prompt_tokens: int | None = None
+    prompt_seconds: float | None = None
+    generation_seconds: float | None = None
+    total_seconds: float | None = None
+    time_to_first_token: float | None = None
+    prompt_tps: float | None = None
+    generation_tps: float | None = None
+    completion_tps: float | None = None
+    peak_memory_gb: float | None = None
+
+
 @dataclass
 class ToolCall:
     id: str
@@ -343,6 +362,7 @@ class ModelTurn:
     reasoning_details: list[dict[str, Any]] = field(default_factory=list, repr=False)
     reasoning_model: str | None = None
     reasoning_endpoint: str | None = None
+    generation_stats: GenerationStats | None = None
 
 
 @dataclass

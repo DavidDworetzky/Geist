@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict
 from agents.models.chat_result import WorkArtifact
 from agents.models.tool_calling import (
     ChatMessage,
+    GenerationStats,
     MalformedToolCallError,
     ModelEvent,
     ModelRequestConfig,
@@ -2784,3 +2785,61 @@ def test_resumed_goal_state_never_splits_tool_call_and_result_under_trimming():
                 following = messages[index + 1 : index + 1 + len(expected_ids)]
                 assert [item["role"] for item in following] == ["tool"] * len(expected_ids)
                 assert [item["tool_call_id"] for item in following] == expected_ids
+
+
+def test_final_completion_collects_generation_stats_for_each_model_round():
+    first_stats = GenerationStats(
+        backend="llama.cpp",
+        model_id="test/model",
+        prompt_tokens=10,
+        completion_tokens=2,
+        generation_tps=20.0,
+    )
+    second_stats = GenerationStats(
+        backend="llama.cpp",
+        model_id="test/model",
+        prompt_tokens=20,
+        completion_tokens=4,
+        generation_tps=18.0,
+    )
+    backend = ScriptedBackend(
+        [
+            ModelTurn(
+                tool_calls=[ToolCall(id="call_1", name="lookup", arguments={"query": "x"})],
+                finish_reason="tool_calls",
+                generation_stats=first_stats,
+            ),
+            ModelTurn(
+                text="done",
+                finish_reason="stop",
+                generation_stats=second_stats,
+            ),
+        ]
+    )
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="lookup",
+            description="Look up a value",
+            arguments_model=LookupArguments,
+            handler=lambda context, arguments: ToolExecutionOutput(content="found"),
+        )
+    )
+    orchestrator = ChatOrchestrator(
+        registry,
+        history_writer=lambda **kwargs: SimpleNamespace(chat_session_id=9),
+    )
+
+    events = list(
+        orchestrator.stream(
+            backend=backend,
+            prompt="find x",
+            workspace_id=1,
+            chat_id=None,
+            config=ModelRequestConfig(),
+            system_prompt=None,
+        )
+    )
+
+    completion = next(event.payload for event in events if event.event == "final")
+    assert completion.generation_stats == [first_stats, second_stats]

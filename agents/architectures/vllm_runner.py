@@ -9,6 +9,7 @@ import glob
 import json
 import logging
 import os
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -27,13 +28,14 @@ from agents.model_catalog import infer_model_spec
 from agents.models.llama_completion import strings_to_message_dict
 from agents.models.tool_calling import (
     ChatMessage,
+    GenerationStats,
     ModelEvent,
     ModelRequestConfig,
     ModelTurn,
     ToolDefinition,
 )
 
-from .base_runner import BaseRunner, GenerationConfig
+from .base_runner import BaseRunner, GenerationConfig, RunnerCompletion
 
 
 logger = logging.getLogger(__name__)
@@ -206,6 +208,41 @@ class VLLMRunner(BaseRunner):
     def complete(
         self, system_prompt: str, user_prompt: str, generation_config: GenerationConfig
     ) -> list[dict[str, str]]:
+        return self._complete_with_stats(
+            system_prompt,
+            user_prompt,
+            generation_config,
+        ).messages
+
+    def complete_messages_with_stats(
+        self,
+        messages: list[dict[str, str | None]],
+        generation_config: GenerationConfig,
+    ) -> RunnerCompletion:
+        system_prompt = "\n\n".join(
+            message.get("content") or "" for message in messages if message.get("role") == "system"
+        )
+        conversation = []
+        for message in messages:
+            role = message.get("role")
+            if role == "system":
+                continue
+            label = "Assistant" if role == "assistant" else "User"
+            if role == "tool":
+                label = "Tool"
+            conversation.append(f"{label}: {message.get('content') or ''}")
+        return self._complete_with_stats(
+            system_prompt,
+            "\n".join(conversation),
+            generation_config,
+        )
+
+    def _complete_with_stats(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        generation_config: GenerationConfig,
+    ) -> RunnerCompletion:
         if not self.model or not self.tokenizer:
             raise RuntimeError("Model not loaded. Call load() first.")
 
@@ -240,6 +277,9 @@ class VLLMRunner(BaseRunner):
                 device=self.device,
             )
 
+        prompt_tokens = self._count_tokens(prompt_text)
+        self._synchronize_device()
+        generation_started = time.perf_counter()
         outputs = self._pipeline(
             prompt_text,
             max_new_tokens=generation_config.max_tokens,
@@ -249,6 +289,8 @@ class VLLMRunner(BaseRunner):
             else None,
             top_p=generation_config.top_p,
         )
+        self._synchronize_device()
+        total_seconds = time.perf_counter() - generation_started
 
         output_text = outputs[0]["generated_text"]
         response_text = (
@@ -261,11 +303,42 @@ class VLLMRunner(BaseRunner):
                 response_text = response_text[:idx]
 
         response_text = response_text.strip()
+        completion_tokens = self._count_tokens(response_text)
 
         logger.info("Completion successful")
         logger.info(f"Output: {response_text}")
 
-        return strings_to_message_dict(user_prompt, response_text)
+        return RunnerCompletion(
+            strings_to_message_dict(user_prompt, response_text),
+            GenerationStats(
+                backend="transformers-pipeline",
+                model_id=self.model_id,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_seconds=total_seconds,
+                completion_tps=(
+                    completion_tokens / total_seconds
+                    if completion_tokens > 0 and total_seconds > 0
+                    else None
+                ),
+            ),
+        )
+
+    def _count_tokens(self, text: str) -> int:
+        encode = getattr(self.tokenizer, "encode", None)
+        if not callable(encode):
+            return 0
+        try:
+            return len(encode(text, add_special_tokens=False))
+        except TypeError:
+            return len(encode(text))
+
+    def _synchronize_device(self) -> None:
+        device_type = getattr(self.device, "type", str(self.device))
+        if device_type == "cuda":
+            torch.cuda.synchronize(self.device)
+        elif device_type == "mps" and hasattr(torch.mps, "synchronize"):
+            torch.mps.synchronize()
 
     def stream_model_turn(
         self,
@@ -278,7 +351,7 @@ class VLLMRunner(BaseRunner):
         if self.model is None or self.tokenizer is None:
             raise RuntimeError("Model not loaded. Call load() first.")
         if not tools:
-            result = self.complete_messages(
+            result = self.complete_messages_with_stats(
                 [{"role": message.role, "content": message.content} for message in messages],
                 GenerationConfig(
                     max_tokens=config.max_tokens,
@@ -292,14 +365,20 @@ class VLLMRunner(BaseRunner):
             text = next(
                 (
                     str(message.get("content") or "")
-                    for message in reversed(result)
+                    for message in reversed(result.messages)
                     if message.get("role") == "assistant"
                 ),
                 "",
             )
             if text:
                 yield ModelEvent.text_delta(text)
-            yield ModelEvent.turn_complete(ModelTurn(text=text, finish_reason="stop"))
+            yield ModelEvent.turn_complete(
+                ModelTurn(
+                    text=text,
+                    finish_reason="stop",
+                    generation_stats=result.generation_stats,
+                )
+            )
             return
         if tools and not self.supports_native_tool_calling:
             raise ValueError(f"Model {self.model_id} does not support native tool calling")
@@ -324,6 +403,9 @@ class VLLMRunner(BaseRunner):
                 tokenizer=self.tokenizer,
                 device=self.device,
             )
+        prompt_tokens = self._count_tokens(prompt_text)
+        self._synchronize_device()
+        generation_started = time.perf_counter()
         outputs = self._pipeline(
             prompt_text,
             max_new_tokens=config.max_tokens,
@@ -331,6 +413,8 @@ class VLLMRunner(BaseRunner):
             temperature=config.temperature if config.temperature > 0 else None,
             top_p=config.top_p,
         )
+        self._synchronize_device()
+        total_seconds = time.perf_counter() - generation_started
         output_text = outputs[0]["generated_text"]
         response = (
             output_text[len(prompt_text) :] if output_text.startswith(prompt_text) else output_text
@@ -347,10 +431,23 @@ class VLLMRunner(BaseRunner):
         ]
         if stop_positions:
             response = response[: min(stop_positions)]
+        completion_tokens = self._count_tokens(response)
         turn = parse_tool_response(
             response,
             provider_to_internal=payload.provider_to_internal,
             tools=payload.tools,
+        )
+        turn.generation_stats = GenerationStats(
+            backend="transformers-pipeline",
+            model_id=self.model_id,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_seconds=total_seconds,
+            completion_tps=(
+                completion_tokens / total_seconds
+                if completion_tokens > 0 and total_seconds > 0
+                else None
+            ),
         )
         if turn.text:
             yield ModelEvent.text_delta(turn.text)
