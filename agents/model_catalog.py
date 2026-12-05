@@ -504,7 +504,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         supports_function_calling=True,
         supports_reasoning=True,
         supports_streaming=True,
-        recommended=True,
+        recommended=False,
         unsupported_parameters=(
             "n",
             "temperature",

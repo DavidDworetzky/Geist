@@ -625,7 +625,7 @@ def test_openrouter_claude_fable_52_metadata_is_explicit_and_server_backed():
     assert fable.supports_function_calling is True
     assert fable.supports_reasoning is True
     assert fable.supports_streaming is True
-    assert fable.recommended is True
+    assert fable.recommended is False
     assert fable.mandatory_reasoning_effort == "high"
     assert fable.unsupported_parameters == (
         "n",
