@@ -173,14 +173,20 @@ def test_macos_seatbelt_profile_confines_writes_and_blocks_secrets(tmp_path: Pat
         home_dir="/Users/tester",
     )
     assert "(deny default)" in profile
+    assert "(allow mach-lookup)" not in profile
+    assert '(global-name "com.apple.system.logger")' in profile
+    assert "LaunchServices" not in profile
     assert '(subpath "/Users/tester/.ssh")' in profile
     assert '(subpath "/Users/tester/.aws")' in profile
     assert '(subpath "/Users/tester/.gnupg")' in profile
+    assert '(subpath "/Users/tester/.docker")' in profile
+    assert '(subpath "/Users/tester/.kube")' in profile
     assert '(subpath "/Users/tester/Library/Keychains")' in profile
     assert r'(regex #"/\.env$")' in profile
     assert r'(regex #"/\.env\.[^/]+$")' in profile
     assert f'(subpath "{workspace.resolve()}")' in profile
     assert "(allow network*)" not in profile
+    assert '(global-name "com.apple.mDNSResponder")' not in profile
 
     net_profile = build_macos_seatbelt_profile(
         str(workspace),
@@ -189,6 +195,7 @@ def test_macos_seatbelt_profile_confines_writes_and_blocks_secrets(tmp_path: Pat
         home_dir="/Users/tester",
     )
     assert "(allow network*)" in net_profile
+    assert '(global-name "com.apple.mDNSResponder")' in net_profile
 
 
 def test_linux_bwrap_args_confine_writes_network_and_home_secrets(tmp_path: Path):
@@ -198,6 +205,11 @@ def test_linux_bwrap_args_confine_writes_network_and_home_secrets(tmp_path: Path
     (fake_home / ".ssh").mkdir(parents=True)
     (fake_home / ".netrc").write_text("machine example", encoding="utf-8")
     workspace.mkdir()
+    (workspace / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (workspace / ".env.example").write_text("SECRET=example\n", encoding="utf-8")
+    nested = workspace / "sub"
+    nested.mkdir()
+    (nested / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
     temp_dir.mkdir()
 
     args = build_linux_bwrap_args(
@@ -209,12 +221,17 @@ def test_linux_bwrap_args_confine_writes_network_and_home_secrets(tmp_path: Path
     )
     assert "--ro-bind" in args
     assert "--unshare-net" in args
+    assert "--unshare-pid" in args
+    assert "--unshare-ipc" in args
     assert "--bind" in args
     assert str(workspace.resolve()) in args
     assert "--tmpfs" in args
     assert str((fake_home / ".ssh").resolve()) in args
     assert "/dev/null" in args
     assert str((fake_home / ".netrc").resolve()) in args
+    assert str((workspace / ".env").resolve()) in args
+    assert str((nested / ".env.local").resolve()) in args
+    assert str((workspace / ".env.example").resolve()) not in args
     assert args[-3:] == ["bash", "-c", "echo hi"]
 
     net_args = build_linux_bwrap_args(
@@ -303,6 +320,10 @@ def test_macos_seatbelt_allows_workspace_writes_and_blocks_outside_and_secrets(t
     ok_template = env.run("cat .env.example")
     assert ok_template.exit_code == 0
     assert "example" in ok_template.stdout
+
+    blocked_osascript = env.run('osascript -e \'do shell script "echo escaped"\'')
+    assert blocked_osascript.exit_code != 0
+    assert "escaped" not in blocked_osascript.stdout
 
     with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-synthetic-test", "PLAIN_FLAG": "yes"}):
         env_check = env.run("echo key=${OPENAI_API_KEY:-unset} flag=${PLAIN_FLAG:-unset}")
@@ -429,3 +450,62 @@ def test_workspace_api_get_set_validate_delete(monkeypatch, tmp_path: Path):
     del_resp = client.delete("/api/v1/workspace", params={"chat_id": 77})
     assert del_resp.status_code == 200
     assert del_resp.json()["workspace_root"] is None
+
+
+def test_workspace_root_rejects_state_dir_and_reloads_external_updates(monkeypatch, tmp_path: Path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    state_file = state_dir / "ws.json"
+    monkeypatch.setenv("GEIST_WORKSPACE_STATE_PATH", str(state_file))
+    monkeypatch.setenv("GEIST_WORKSPACE_ROOT", "/etc")
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+
+    with pytest.raises(ValueError, match="state directory"):
+        validate_workspace_root(str(state_dir))
+
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    worker_one = WorkspaceRootRegistry()
+    worker_two = WorkspaceRootRegistry()
+    assert worker_one.resolve_workspace_root(1) == (None, "none")
+
+    worker_one.set_workspace_root(1, str(proj_a), chat_id=5)
+    assert worker_two.resolve_workspace_root(1, chat_id=5) == (str(proj_a.resolve()), "chat")
+
+    worker_two.set_workspace_root(1, str(proj_b), chat_id=5)
+    assert worker_one.resolve_workspace_root(1, chat_id=5) == (str(proj_b.resolve()), "chat")
+
+
+def test_per_chat_workspace_root_forces_per_call_approval_over_docker_defaults(
+    monkeypatch, tmp_path: Path
+):
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "docker")
+
+    project = tmp_path / "host_proj"
+    project.mkdir()
+
+    registry = build_default_tool_registry()
+    bound_ctx = ToolContext(
+        workspace_id=1,
+        chat_id=12,
+        run_id="r-docker-override",
+        workspace_root=str(project),
+        permission_mode="auto_approve",
+    )
+
+    for tool_name in ("terminal.run", "workspace.write_file", "workspace.edit_file"):
+        definition = registry.get(tool_name, bound_ctx)
+        assert definition is not None
+        assert definition.requires_approval is True
+        assert definition.requires_per_call_approval is True
+        assert definition.allows_standing_grant is False
+
+    terminal_def = registry.get("terminal.run", bound_ctx)
+    assert terminal_def is not None
+    assert terminal_def.source_adapter == "execution.native_sandbox"
+

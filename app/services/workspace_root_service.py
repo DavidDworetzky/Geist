@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 _FORBIDDEN_EXACT_DIRS = frozenset(
     {
         "/",
+        "/Applications",
         "/bin",
         "/boot",
         "/dev",
@@ -25,14 +26,17 @@ _FORBIDDEN_EXACT_DIRS = frozenset(
         "/lib",
         "/lib64",
         "/Library",
+        "/opt",
         "/private",
         "/private/etc",
+        "/private/tmp",
         "/private/var",
         "/proc",
         "/root",
         "/sbin",
         "/sys",
         "/System",
+        "/tmp",  # nosec B108 - rejecting bare /tmp as a workspace root
         "/usr",
         "/var",
     }
@@ -48,6 +52,33 @@ _SENSITIVE_DIR_SEGMENTS = frozenset(
         "keychains",
     }
 )
+
+
+def _sqlite_database_dir() -> Path | None:
+    """Return the resolved parent directory of a file-backed SQLite DB, if active."""
+    try:
+        from sqlalchemy.engine import make_url
+
+        from app.models.database.database import DATABASE_CONFIG
+
+        parsed = make_url(DATABASE_CONFIG.database_url)
+        if (
+            parsed.get_backend_name() == "sqlite"
+            and parsed.database
+            and parsed.database != ":memory:"
+        ):
+            return Path(parsed.database).expanduser().resolve(strict=False).parent
+    except Exception:
+        logger.debug("Could not resolve SQLite database directory", exc_info=True)
+    return None
+
+
+def _workspace_state_dir() -> Path | None:
+    """Return the resolved parent directory of GEIST_WORKSPACE_STATE_PATH, if configured."""
+    override = os.getenv("GEIST_WORKSPACE_STATE_PATH", "").strip()
+    if override:
+        return Path(override).expanduser().resolve(strict=False).parent
+    return None
 
 
 def validate_workspace_root(raw_path: str) -> str:
@@ -112,6 +143,20 @@ def validate_workspace_root(raw_path: str) -> str:
                 "Sensitive macOS Library credential directory cannot be a workspace root"
             )
 
+    db_dir = _sqlite_database_dir()
+    if db_dir is not None and (
+        resolved == db_dir
+        or (db_dir.name in {"data", ".geist"} and resolved.is_relative_to(db_dir))
+    ):
+        raise ValueError(
+            "Geist database directory cannot be used as a workspace root"
+        )
+    state_dir = _workspace_state_dir()
+    if state_dir is not None and resolved == state_dir:
+        raise ValueError(
+            "Geist workspace state directory cannot be used as a workspace root"
+        )
+
     return resolved_str
 
 
@@ -121,6 +166,15 @@ def _revalidated_root(stored: str | None) -> str | None:
         return None
     try:
         return validate_workspace_root(stored)
+    except ValueError:
+        return None
+
+
+def _validated_env_workspace_root() -> str | None:
+    """Return the env-configured workspace root only if it passes standard validation."""
+    try:
+        candidate = configured_workspace_root()
+        return validate_workspace_root(candidate) if candidate else None
     except ValueError:
         return None
 
@@ -153,38 +207,60 @@ class WorkspaceRootRegistry:
         self._defaults: dict[int, str] = {}
         self._chats: dict[tuple[int, int], str] = {}
         self._loaded_path: Path | None = None
+        self._loaded_stat: tuple[int, int] | None = None
+        self._cached_db_url: str | None = None
+        self._cached_db_state_path: Path | None = None
 
     def _state_file_path(self) -> Path | None:
         override = os.getenv("GEIST_WORKSPACE_STATE_PATH", "").strip()
         if override:
             return Path(override).expanduser().resolve()
         try:
-            from sqlalchemy.engine import make_url
-
             from app.models.database.database import DATABASE_CONFIG
 
-            parsed = make_url(DATABASE_CONFIG.database_url)
+            db_url = DATABASE_CONFIG.database_url
+            if db_url == self._cached_db_url:
+                return self._cached_db_state_path
+            from sqlalchemy.engine import make_url
+
+            parsed = make_url(db_url)
+            resolved_path: Path | None = None
             if (
                 parsed.get_backend_name() == "sqlite"
                 and parsed.database
                 and parsed.database != ":memory:"
             ):
                 db_path = Path(parsed.database).expanduser().resolve()
-                return db_path.with_suffix(".workspaces.json")
+                resolved_path = db_path.with_suffix(".workspaces.json")
+            self._cached_db_url = db_url
+            self._cached_db_state_path = resolved_path
+            return resolved_path
         except Exception:
             logger.debug(
                 "Could not resolve workspace state file from DATABASE_CONFIG", exc_info=True
             )
         return None
 
+    @staticmethod
+    def _file_stat_token(path: Path | None) -> tuple[int, int] | None:
+        if path is None:
+            return None
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_ino)
+        except OSError:
+            return None
+
     def _ensure_loaded_locked(self) -> None:
         state_path = self._state_file_path()
-        if state_path == self._loaded_path:
+        current_stat = self._file_stat_token(state_path)
+        if state_path == self._loaded_path and current_stat == self._loaded_stat:
             return
         self._defaults.clear()
         self._chats.clear()
         self._loaded_path = state_path
-        if state_path is None or not state_path.is_file():
+        self._loaded_stat = current_stat
+        if state_path is None or current_stat is None:
             return
         try:
             raw = json.loads(state_path.read_text(encoding="utf-8"))
@@ -222,6 +298,8 @@ class WorkspaceRootRegistry:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     json.dump(payload, handle, indent=2, sort_keys=True)
                 os.replace(temp_name, state_path)
+                self._loaded_path = state_path
+                self._loaded_stat = self._file_stat_token(state_path)
             finally:
                 if os.path.exists(temp_name):
                     os.unlink(temp_name)
@@ -283,10 +361,7 @@ class WorkspaceRootRegistry:
         default_root = self.get_default_workspace_root(workspace_id)
         if default_root is not None:
             return default_root, "default"
-        try:
-            env_root = configured_workspace_root()
-        except ValueError:
-            env_root = None
+        env_root = _validated_env_workspace_root()
         if env_root is not None:
             return env_root, "environment"
         return None, "none"
@@ -298,10 +373,7 @@ class WorkspaceRootRegistry:
             self.get_chat_workspace_root(workspace_id, chat_id) if chat_id is not None else None
         )
         default_root = self.get_default_workspace_root(workspace_id)
-        try:
-            env_root = configured_workspace_root()
-        except ValueError:
-            env_root = None
+        env_root = _validated_env_workspace_root()
         return {
             "workspace_root": active_root,
             "chat_id": chat_id,
@@ -317,6 +389,9 @@ class WorkspaceRootRegistry:
             self._defaults.clear()
             self._chats.clear()
             self._loaded_path = None
+            self._loaded_stat = None
+            self._cached_db_url = None
+            self._cached_db_state_path = None
 
 
 workspace_root_registry = WorkspaceRootRegistry()
