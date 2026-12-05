@@ -324,6 +324,8 @@ class ToolRegistry:
     def definitions_for_context(self, context: ToolContext) -> list[ToolDefinition]:
         definitions = []
         for definition in self.catalog(context):
+            if not definition.approval_exempt and definition.name in context.disabled_tools:
+                continue
             enabled = self.is_enabled(definition)
             available = definition.availability is None or definition.availability(context)
             if enabled and available:
@@ -379,6 +381,13 @@ class ToolRegistry:
                 status="failed",
                 content=f"Unknown tool: {call.name}",
                 error="unknown_tool",
+            )
+        if not definition.approval_exempt and definition.name in context.disabled_tools:
+            return ToolResult(
+                call=call,
+                status="failed",
+                content=f"Tool '{call.name}' is disabled in user settings.",
+                error="tool_disabled",
             )
         if (
             expected_approval_fingerprint is not None
@@ -887,7 +896,7 @@ def build_default_tool_registry(
     # runs approval-free; local or host-mounted Docker requires approval —
     # isolation and approval are two implementations of the same safety
     # budget, so a backend must hold at least one of them.
-    if execution_environment is not None and workspace is not None and workspace.available:
+    if execution_environment is not None and workspace is not None:
 
         def terminal_run(
             context: ToolContext, arguments: TerminalRunArguments
