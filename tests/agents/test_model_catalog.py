@@ -292,6 +292,7 @@ def test_openrouter_gemini4_hydrogen_metadata_is_explicit_and_server_backed():
     assert "55-day retention" in hydrogen.performance_note
     assert "enforce ZDR" in hydrogen.performance_note
     assert get_provider_endpoint(hydrogen.provider) == "https://openrouter.ai/api/v1"
+    assert resolve_request_spec("google/gemini-4-hydrogen-20261112") is hydrogen
 
 
 @pytest.mark.parametrize(
@@ -853,6 +854,7 @@ def test_existing_llama_id_preserves_optimized_runner():
         "muse-spark-1.3",
         "gemini-3.8-flash",
         "google/gemini-4-hydrogen",
+        "google/gemini-4-hydrogen-20261112",
     ],
 )
 def test_server_model_cannot_be_accidentally_loaded_locally(model_id):
@@ -931,6 +933,7 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "meta/muse-spark-1.3-contributor",
         "stealth/union-alpha",
         "google/gemini-4-hydrogen",
+        "google/gemini-4-hydrogen-20261112",
     ],
 )
 def test_openrouter_model_infers_openrouter_endpoint(model_id):

@@ -666,6 +666,7 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         recommended=True,
         unsupported_parameters=("n", "frequency_penalty", "presence_penalty"),
         mandatory_reasoning_effort="medium",
+        aliases=("google/gemini-4-hydrogen-20261112",),
         local=False,
         performance_note=(
             "Fast agentic Gemini route with mandatory reasoning, native tools, and "
