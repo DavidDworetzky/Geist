@@ -60,6 +60,30 @@ class DocumentSearchArguments(StrictToolArguments):
     limit: int = Field(default=10, ge=1, le=50)
 
 
+class ArtifactCreateArguments(StrictToolArguments):
+    title: str = Field(min_length=1, max_length=255)
+    content: str = Field(max_length=500_000)
+    kind: str = Field(default="markdown", min_length=1, max_length=64)
+    mime_type: str | None = Field(default=None, max_length=128)
+
+
+class ArtifactUpdateArguments(StrictToolArguments):
+    artifact_id: str = Field(min_length=1, max_length=64)
+    content: str | None = Field(default=None, max_length=500_000)
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    kind: str | None = Field(default=None, min_length=1, max_length=64)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class ArtifactReadArguments(StrictToolArguments):
+    artifact_id: str = Field(min_length=1, max_length=64)
+
+
+class ArtifactSearchArguments(StrictToolArguments):
+    query: str = Field(default="", max_length=512)
+    limit: int = Field(default=10, ge=1, le=50)
+
+
 class ImageGenerationArguments(StrictToolArguments):
     prompt: str = Field(min_length=1, max_length=4000)
     size: Literal["1024x1024", "1536x1024", "1024x1536"] = "1024x1024"
@@ -322,8 +346,12 @@ class ToolRegistry:
         return definition.enabled_by_default or definition.name in self._explicitly_enabled
 
     def definitions_for_context(self, context: ToolContext) -> list[ToolDefinition]:
+        from app.services.chat_collaboration import SHARED_CHAT_ALLOWED_TOOLS
+
         definitions = []
         for definition in self.catalog(context):
+            if context.shared_chat and definition.name not in SHARED_CHAT_ALLOWED_TOOLS:
+                continue
             enabled = self.is_enabled(definition)
             available = definition.availability is None or definition.availability(context)
             if enabled and available:
@@ -400,6 +428,19 @@ class ToolRegistry:
                 content=f"Tool is not enabled: {call.name}",
                 error="tool_disabled",
             )
+        if context.shared_chat:
+            from app.services.chat_collaboration import SHARED_CHAT_ALLOWED_TOOLS
+
+            if call.name not in SHARED_CHAT_ALLOWED_TOOLS:
+                return ToolResult(
+                    call=call,
+                    status="failed",
+                    content=(
+                        f"Tool {call.name} is blocked in shared collaborative chats. "
+                        "Only chat-scoped artifact tools are permitted."
+                    ),
+                    error="shared_chat_policy_blocked",
+                )
         from app.services.privacy_policy import PrivacyPolicyError, enforce_tool_privacy_policy
 
         try:
@@ -771,6 +812,165 @@ def build_default_tool_registry(
             arguments_model=DocumentSearchArguments,
             handler=document_search,
             source_adapter="DocumentSearchService.search",
+            semantic_tags=frozenset({"local_retrieval"}),
+        )
+    )
+
+    def _artifact_chat_available(context: ToolContext) -> bool:
+        return context.chat_id is not None
+
+    def artifact_create(
+        context: ToolContext, arguments: ArtifactCreateArguments
+    ) -> ToolExecutionOutput:
+        from app.services.chat_artifacts import create_chat_artifact
+        from app.services.chat_events import chat_event_broker
+
+        if context.chat_id is None:
+            raise RuntimeError("Chat artifacts require an active chat session")
+        record = create_chat_artifact(
+            context.chat_id,
+            title=arguments.title,
+            content=arguments.content,
+            kind=arguments.kind,
+            mime_type=arguments.mime_type,
+            actor_sub=context.actor_sub or "assistant",
+            actor_name=context.actor_name or "Assistant",
+        )
+        chat_event_broker.publish(
+            context.chat_id,
+            "artifact_updated",
+            {"action": "created", "artifact": record.to_dict()},
+        )
+        return ToolExecutionOutput(
+            content=json.dumps({"artifact": record.to_dict()}, ensure_ascii=False),
+            summary=f"Created artifact '{record.title}' ({record.artifact_id}, v{record.version})",
+        )
+
+    def artifact_update(
+        context: ToolContext, arguments: ArtifactUpdateArguments
+    ) -> ToolExecutionOutput:
+        from app.services.chat_artifacts import update_chat_artifact
+        from app.services.chat_events import chat_event_broker
+
+        if context.chat_id is None:
+            raise RuntimeError("Chat artifacts require an active chat session")
+        record = update_chat_artifact(
+            context.chat_id,
+            arguments.artifact_id,
+            content=arguments.content,
+            title=arguments.title,
+            kind=arguments.kind,
+            expected_version=arguments.expected_version,
+            actor_sub=context.actor_sub or "assistant",
+            actor_name=context.actor_name or "Assistant",
+        )
+        chat_event_broker.publish(
+            context.chat_id,
+            "artifact_updated",
+            {"action": "updated", "artifact": record.to_dict()},
+        )
+        return ToolExecutionOutput(
+            content=json.dumps({"artifact": record.to_dict()}, ensure_ascii=False),
+            summary=f"Updated artifact '{record.title}' ({record.artifact_id}, v{record.version})",
+        )
+
+    def artifact_read(
+        context: ToolContext, arguments: ArtifactReadArguments
+    ) -> ToolExecutionOutput:
+        from app.services.chat_artifacts import get_chat_artifact
+
+        if context.chat_id is None:
+            raise RuntimeError("Chat artifacts require an active chat session")
+        record = get_chat_artifact(context.chat_id, arguments.artifact_id)
+        if record is None:
+            return ToolExecutionOutput(
+                content=json.dumps({"error": "Artifact not found"}, ensure_ascii=False),
+                summary="Artifact not found",
+                error="not_found",
+            )
+        return ToolExecutionOutput(
+            content=json.dumps({"artifact": record.to_dict()}, ensure_ascii=False),
+            summary=f"Read artifact '{record.title}' (v{record.version})",
+        )
+
+    def artifact_search(
+        context: ToolContext, arguments: ArtifactSearchArguments
+    ) -> ToolExecutionOutput:
+        from app.services.chat_artifacts import search_chat_artifacts
+
+        if context.chat_id is None:
+            raise RuntimeError("Chat artifacts require an active chat session")
+        matches = search_chat_artifacts(
+            context.chat_id,
+            query=arguments.query,
+            limit=arguments.limit,
+        )
+        return ToolExecutionOutput(
+            content=json.dumps(
+                {"query": arguments.query, "matches": matches}, ensure_ascii=False
+            ),
+            summary=f"{len(matches)} chat artifact match(es)",
+        )
+
+    registry.register(
+        ToolDefinition(
+            name="artifacts.create",
+            description=(
+                "Create a local, editable, searchable artifact scoped to this chat session "
+                "(shared with all participants in a collaborative chat)."
+            ),
+            arguments_model=ArtifactCreateArguments,
+            handler=artifact_create,
+            side_effect="read",
+            requires_approval=False,
+            enabled_by_default=True,
+            source_adapter="ChatArtifactService.create",
+            availability=_artifact_chat_available,
+            semantic_tags=frozenset({"action", "local_retrieval"}),
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="artifacts.update",
+            description=(
+                "Update an existing local artifact in this chat session by artifact_id. "
+                "Supports optimistic concurrency via expected_version."
+            ),
+            arguments_model=ArtifactUpdateArguments,
+            handler=artifact_update,
+            side_effect="read",
+            requires_approval=False,
+            enabled_by_default=True,
+            source_adapter="ChatArtifactService.update",
+            availability=_artifact_chat_available,
+            semantic_tags=frozenset({"action"}),
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="artifacts.read",
+            description="Read the full content and metadata of a local artifact in this chat session.",
+            arguments_model=ArtifactReadArguments,
+            handler=artifact_read,
+            side_effect="read",
+            requires_approval=False,
+            enabled_by_default=True,
+            source_adapter="ChatArtifactService.read",
+            availability=_artifact_chat_available,
+            semantic_tags=frozenset({"local_retrieval"}),
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="artifacts.search",
+            description="Search local artifacts in this chat session by title, kind, or content.",
+            arguments_model=ArtifactSearchArguments,
+            handler=artifact_search,
+            side_effect="read",
+            requires_approval=False,
+            enabled_by_default=True,
+            source_adapter="ChatArtifactService.search",
+            availability=_artifact_chat_available,
             semantic_tags=frozenset({"local_retrieval"}),
         )
     )
