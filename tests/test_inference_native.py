@@ -17,6 +17,16 @@ def host_command():
     return [binary] if binary else [sys.executable, "-m", "app.cli"]
 
 
+def _link_model(src: str, dst) -> None:
+    try:
+        os.link(src, dst)
+    except OSError as exc:
+        try:
+            dst.symlink_to(src)
+        except OSError:
+            pytest.skip(f"cannot link or symlink model into temp dir: {exc}")
+
+
 @pytest.mark.skipif(
     not os.getenv("GEIST_TEST_INFERENCE_GGUF"), reason="requires installed Qwen3 4B and llama.cpp"
 )
@@ -25,7 +35,7 @@ def test_native_memoryless_host(tmp_path, monkeypatch):
     root = tmp_path / "host"
     weights = root / "models" / "artifacts" / artifact / "Qwen3-4B-Q4_K_M.gguf"
     weights.parent.mkdir(parents=True)
-    os.link(os.environ["GEIST_TEST_INFERENCE_GGUF"], weights)
+    _link_model(os.environ["GEIST_TEST_INFERENCE_GGUF"], weights)
     blocked = tmp_path / "database-unavailable"
     blocked.write_text("Cannot create a database under a regular file")
     env = dict(
@@ -118,12 +128,20 @@ def test_native_desktop_host_and_restore(tmp_path):
     artifact = "qwen3-4b-q4-k-m"
     weights = tmp_path / "models" / "artifacts" / artifact / "Qwen3-4B-Q4_K_M.gguf"
     weights.parent.mkdir(parents=True)
-    os.link(os.environ["GEIST_TEST_INFERENCE_GGUF"], weights)
+    _link_model(os.environ["GEIST_TEST_INFERENCE_GGUF"], weights)
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
     # This is a disposable normal client profile; the headless test above uses an unusable DB.
-    env = dict(os.environ, GEIST_LLAMA_CONTEXT_SIZE="2048")
+    env = dict(
+        os.environ,
+        GEIST_DATA_DIR=str(tmp_path),
+        GEIST_MODEL_HOME=str(tmp_path / "models"),
+        SQLITE_DATABASE_PATH=str(tmp_path / "geist.sqlite3"),
+        GEIST_LLAMA_CONTEXT_SIZE="2048",
+    )
+    for var in ("DATABASE_URL", "POSTGRES_URL", "GEIST_DATABASE_PROVIDER"):
+        env.pop(var, None)
     process = subprocess.Popen(
         [
             *host_command(),

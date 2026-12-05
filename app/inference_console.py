@@ -12,7 +12,13 @@ from zeroconf import Error as DiscoveryError
 
 from app.cli import _bind_socket, _serve_until_exit
 from app.inference_host import InferenceModel, create_inference_app
-from app.inference_pairing import Pairings, add_pairing, advertise, ensure_identity
+from app.inference_pairing import (
+    Pairings,
+    add_pairing,
+    advertise,
+    ensure_identity,
+    ensure_private_dir,
+)
 from app.runtime_config import default_data_dir
 
 
@@ -21,7 +27,7 @@ def run_host(args) -> int:
     if address.is_unspecified or address.is_multicast or address.is_link_local:
         raise ValueError("Choose a specific LAN or loopback interface address")
     directory = default_data_dir() / "inference-host"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_dir(directory)
     with (directory / "host.lock").open("a+b") as handle:
         handle.seek(0)
         try:
@@ -74,14 +80,21 @@ def serve(args, address, directory) -> int:
                     parts = line.strip().split()
                     if parts == ["stop"]:
                         break
-                    if parts == ["status"]:
-                        print(
-                            json.dumps(dict(pairings.inventory(), active=app.state.generating())),
-                            flush=True,
-                        )
-                    elif len(parts) == 2 and parts[0] in ("approve", "revoke"):
-                        ok = pairings.decide(*parts)
-                        print("Accepted" if ok else "Unknown or expired client code", flush=True)
+                    try:
+                        if parts == ["status"]:
+                            print(
+                                json.dumps(
+                                    dict(pairings.inventory(), active=app.state.generating())
+                                ),
+                                flush=True,
+                            )
+                        elif len(parts) == 2 and parts[0] in ("approve", "revoke"):
+                            ok = pairings.decide(*parts)
+                            print(
+                                "Accepted" if ok else "Unknown or expired client code", flush=True
+                            )
+                    except Exception as error:
+                        print(json.dumps({"error": str(error)}), flush=True)
                 server.should_exit = True
 
             def ready():

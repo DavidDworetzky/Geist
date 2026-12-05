@@ -6,6 +6,7 @@ import socket
 import sys
 import threading
 from contextlib import asynccontextmanager, suppress
+from typing import Any
 
 import psutil
 import uvicorn
@@ -73,19 +74,20 @@ async def start_host(spec: Start, request: Request):
 
 
 class DesktopModes:
-    def __init__(self, app, listener, config, managed):
+    def __init__(self, app, listener, config, managed, *, drain_timeout: float = 5.0):
         self.app = app
         self.listener = listener
         self.config = config
         self.managed = managed
-        self.current = app
-        self.normal_lifespan = None
-        self.transition = None
-        self.connections = set()
+        self.drain_timeout = drain_timeout
+        self.current: Any = app
+        self.normal_lifespan: Any = None
+        self.transition: asyncio.Task[None] | None = None
+        self.connections: set[tuple[asyncio.Task[Any], str]] = set()
         self.stop_host = asyncio.Event()
         self.closing = False
         self.ack = threading.Event()
-        self.error = None
+        self.error: str | None = None
 
     def start(self, spec, hardware):
         if self.transition is not None:
@@ -98,15 +100,32 @@ class DesktopModes:
     async def switch(self, spec, hardware):
         self.current = None
         try:
-            # Stop accepting normal requests, drain HTTP handlers, and close
-            # long-lived sockets before shutting down the normal lifespan.
+            # Stop accepting normal requests, drain HTTP handlers briefly, and cancel
+            # any remaining long-lived sockets or streams before stopping normal lifespan.
             pending = list(self.connections)
             for task, kind in pending:
                 if kind == "websocket":
                     task.cancel()
             if pending:
-                await asyncio.gather(*(task for task, _ in pending), return_exceptions=True)
-            assert self.normal_lifespan is not None
+                tasks = [task for task, _ in pending]
+                done, remaining = await asyncio.wait(tasks, timeout=self.drain_timeout)
+                for task in remaining:
+                    task.cancel()
+                if remaining:
+                    done_after, still_remaining = await asyncio.wait(
+                        remaining, timeout=self.drain_timeout
+                    )
+                    done |= done_after
+                else:
+                    still_remaining = set()
+                for task in done:
+                    if not task.cancelled():
+                        with suppress(Exception):
+                            task.exception()
+                if still_remaining:
+                    raise RuntimeError("Timed out waiting for active connections to close")
+            if self.normal_lifespan is None:
+                raise RuntimeError("Normal lifespan was not active")
             await self.normal_lifespan.__aexit__(None, None, None)
             self.normal_lifespan = None
             from app.main import _clear_local_agent_cache, _phase_out_agent_safely
@@ -120,7 +139,7 @@ class DesktopModes:
                     raise RuntimeError("Desktop did not confirm sync suspension")
             if not self.closing:
                 await self.host(spec, hardware)
-        except (OSError, RuntimeError) as error:
+        except Exception as error:
             self.error = str(error)
         finally:
             self.current = None
@@ -146,12 +165,15 @@ class DesktopModes:
 
                 await JSONResponse({"state": "switching"}, status_code=503)(scope, receive, send)
             return
-        entry = (asyncio.current_task(), scope["type"])
-        self.connections.add(entry)
+        task = asyncio.current_task()
+        entry = (task, scope["type"]) if task is not None else None
+        if entry is not None:
+            self.connections.add(entry)
         try:
             await current(scope, receive, send)
         finally:
-            self.connections.discard(entry)
+            if entry is not None:
+                self.connections.discard(entry)
 
     async def run(self, announce):
         self.app.state.start_host = self.start
@@ -251,8 +273,14 @@ class DesktopModes:
 
             if action not in ("approve", "revoke") or not re.fullmatch("[a-f0-9]{12}", code):
                 raise HTTPException(400, "Invalid command")
-            commands.write(f"{action} {code}\nstatus\n".encode())
-            await commands.drain()
+            if self.stop_host.is_set() or child.returncode is not None:
+                raise HTTPException(409, "Inference host is no longer running")
+            try:
+                commands.write(f"{action} {code}\nstatus\n".encode())
+                await commands.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.stop_host.set()
+                raise HTTPException(409, "Inference host is no longer running") from None
             return {"status": "sent"}
 
         @app.post("/api/v1/inference-hosts/stop")
@@ -285,8 +313,12 @@ class DesktopModes:
         async def refresh():
             while not self.stop_host.is_set():
                 if status["state"] == "ready":
-                    commands.write(b"status\n")
-                    await commands.drain()
+                    try:
+                        commands.write(b"status\n")
+                        await commands.drain()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        self.stop_host.set()
+                        return
                 await asyncio.sleep(1)
 
         reader = asyncio.create_task(read_child())

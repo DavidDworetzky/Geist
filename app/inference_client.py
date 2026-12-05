@@ -19,7 +19,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 
-from app.inference_pairing import atomic_write
+from app.inference_pairing import atomic_write, ensure_private_dir
 from app.runtime_config import default_data_dir
 
 
@@ -76,7 +76,7 @@ def probe(target):
     return hashlib.sha256(cert).hexdigest(), ssl.DER_cert_to_PEM_cert(cert)
 
 
-def transport(cert):
+def transport(cert: str, *, base_url: str | None = None) -> httpx.Client:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.load_verify_locations(cadata=cert)
@@ -95,12 +95,15 @@ def transport(cert):
                     cause = cause.__cause__
                 raise httpx.ConnectError("Inference host offline or unreachable") from error
 
-    return httpx.Client(
-        transport=PinnedTransport(verify=context, trust_env=False),
-        trust_env=False,
-        follow_redirects=False,
-        timeout=httpx.Timeout(300, connect=5),
-    )
+    client_kwargs: dict[str, object] = {
+        "transport": PinnedTransport(verify=context, trust_env=False),
+        "trust_env": False,
+        "follow_redirects": False,
+        "timeout": httpx.Timeout(300, connect=5),
+    }
+    if base_url:
+        client_kwargs["base_url"] = base_url
+    return httpx.Client(**client_kwargs)  # type: ignore[arg-type]
 
 
 def record_path(fingerprint):
@@ -164,39 +167,73 @@ def pair(target: Confirm):
     if not secrets.compare_digest(fingerprint, target.fingerprint):
         raise HTTPException(409, "Host identity changed; compare fingerprints again")
     path = record_path(fingerprint)
+    existing_token: str | None = None
     with lock:
         if path.is_file():
-            token = json.loads(path.read_text())["token"]
-        else:
-            if fingerprint not in pending:
-                pending[fingerprint] = secrets.token_urlsafe(32)
-            token = pending[fingerprint]
+            try:
+                loaded = json.loads(path.read_text())
+                if (
+                    isinstance(loaded, dict)
+                    and isinstance(loaded.get("token"), str)
+                    and loaded["token"]
+                ):
+                    existing_token = loaded["token"]
+            except (OSError, ValueError, TypeError):
+                logging.getLogger(__name__).warning(
+                    "Ignoring corrupt inference peer record %s during pairing", path.name
+                )
     base = address(target)
+    from app.online_configuration import invalidate_online_agent
+
+    token: str | None = None
     try:
         with transport(cert) as client:
-            status = client.post(
-                base + "/pair",
-                headers={
-                    "x-geist-client": re.sub(r"[^A-Za-z0-9 ._-]", "-", socket.gethostname())[:64]
-                    or "Geist client",
-                    "x-geist-pairing": token,
-                },
-                timeout=5,
-            )
-            status.raise_for_status()
-            if status.json()["status"] != "paired":
-                return {
-                    "status": "pending",
-                    "code": hashlib.sha256(token.encode()).hexdigest()[:12],
-                }
-            response = client.get(
-                base + "/v1/models", headers={"Authorization": "Bearer " + token}, timeout=5
-            )
-            response.raise_for_status()
-            model = response.json()["data"][0]
+            model = None
+            if existing_token is not None:
+                check = client.get(
+                    base + "/v1/models",
+                    headers={"Authorization": "Bearer " + existing_token},
+                    timeout=5,
+                )
+                if check.status_code == 200:
+                    token = existing_token
+                    model = check.json()["data"][0]
+                elif check.status_code == 401:
+                    with lock:
+                        path.unlink(missing_ok=True)
+                    invalidate_online_agent()
+                else:
+                    check.raise_for_status()
+            if model is None:
+                with lock:
+                    if fingerprint not in pending:
+                        pending[fingerprint] = secrets.token_urlsafe(32)
+                    token = pending[fingerprint]
+                status = client.post(
+                    base + "/pair",
+                    headers={
+                        "x-geist-client": re.sub(r"[^A-Za-z0-9 ._-]", "-", socket.gethostname())[
+                            :64
+                        ]
+                        or "Geist client",
+                        "x-geist-pairing": token,
+                    },
+                    timeout=5,
+                )
+                status.raise_for_status()
+                if status.json()["status"] != "paired":
+                    return {
+                        "status": "pending",
+                        "code": hashlib.sha256(token.encode()).hexdigest()[:12],
+                    }
+                response = client.get(
+                    base + "/v1/models", headers={"Authorization": "Bearer " + token}, timeout=5
+                )
+                response.raise_for_status()
+                model = response.json()["data"][0]
     except (httpx.HTTPError, ValueError, KeyError, IndexError):
         raise HTTPException(503, "Could not verify the inference server") from None
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_private_dir(path.parent)
     atomic_write(
         path,
         json.dumps(
@@ -211,8 +248,6 @@ def pair(target: Confirm):
     )
     with lock:
         pending.pop(fingerprint, None)
-    from app.online_configuration import invalidate_online_agent
-
     invalidate_online_agent()
     return {"status": "paired", "model": model["id"], "provider": "geist-host-" + fingerprint}
 
@@ -223,9 +258,10 @@ def create_paired_agent(fingerprint, agent_context, model, generation_config) ->
     peer = json.loads(record_path(fingerprint).read_text())
     if peer["model"] != model:
         raise ValueError("Host model changed; select the model again")
+    base_url = peer["base"] + "/v1"
     agent = OnlineAgent(
         agent_context,
-        base_url=peer["base"] + "/v1",
+        base_url=base_url,
         model=model,
         api_key=peer["token"],
         supports_native_tool_calling=peer["tools"],
@@ -234,7 +270,7 @@ def create_paired_agent(fingerprint, agent_context, model, generation_config) ->
         max_retries=1,
     )
     agent.client.close()
-    agent.client = transport(peer["cert"])
+    agent.client = transport(peer["cert"], base_url=base_url)
     return agent
 
 
@@ -245,8 +281,11 @@ def paired_models():
             try:
                 record = json.loads(path.read_text())
                 if not (
-                    isinstance(record["model"], str)
+                    isinstance(record, dict)
+                    and isinstance(record["model"], str)
+                    and record["model"].strip()
                     and isinstance(record["base"], str)
+                    and record["base"].strip()
                     and isinstance(record["tools"], bool)
                 ):
                     raise ValueError

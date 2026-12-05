@@ -3,19 +3,31 @@
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import HTTPException, Request
 
 
-def atomic_write(path: Path, data: bytes) -> None:
+logger = logging.getLogger(__name__)
+
+
+def ensure_private_dir(directory: Path) -> None:
+    """Create a directory and enforce owner-only permissions where supported."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with suppress(OSError):
+        os.chmod(directory, 0o700)
+
+
+def atomic_write(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         temporary = Path(output.name)
         try:
@@ -27,6 +39,8 @@ def atomic_write(path: Path, data: bytes) -> None:
             temporary.unlink(missing_ok=True)
             raise
     try:
+        with suppress(OSError):
+            os.chmod(temporary, mode)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -37,7 +51,7 @@ def ensure_identity(directory: Path):
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
 
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_dir(directory)
     bundle = directory / "identity.pem"
     if not bundle.exists():
         key = ec.generate_private_key(ec.SECP256R1())
@@ -73,7 +87,20 @@ def ensure_identity(directory: Path):
 class Pairings:
     def __init__(self, directory: Path):
         self.path = directory / "clients.json"
-        self.clients = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.clients: dict[str, str] = {}
+        if self.path.exists():
+            try:
+                loaded = json.loads(self.path.read_text())
+                if not isinstance(loaded, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in loaded.items()
+                ):
+                    raise ValueError("Invalid pairing client store format")
+                self.clients = loaded
+            except (OSError, ValueError, TypeError):
+                logger.warning("Quarantining unreadable pairing store %s", self.path.name)
+                with suppress(OSError):
+                    self.path.replace(self.path.with_suffix(".json.corrupt"))
+                self.clients = {}
         self.pending: dict[str, tuple[str, float, str]] = {}
         self.lock = threading.RLock()
 

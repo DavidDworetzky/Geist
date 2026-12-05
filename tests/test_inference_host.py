@@ -330,3 +330,444 @@ async def test_stream_disconnect_releases_generation():
     assert not app.state.generating()
     with TestClient(app, headers={"Authorization": "Bearer another-client"}) as client:
         assert client.post("/v1/chat/completions", json=payload("new")).status_code == 200
+
+
+def test_paired_agent_preserves_base_url_and_pins_all_http_traffic(tmp_path, monkeypatch):
+    import httpx
+
+    from app import inference_client as peers
+
+    monkeypatch.setenv("GEIST_DATA_DIR", str(tmp_path))
+    fingerprint = "e" * 64
+    path = peers.record_path(fingerprint)
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "base": "https://127.0.0.1:8443",
+                "cert": "test-cert",
+                "token": "secret-token",
+                "model": "demo",
+                "tools": True,
+            }
+        )
+    )
+    seen = []
+
+    def respond(request):
+        seen.append((str(request.url), request.headers.get("authorization")))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            },
+        )
+
+    def fake_transport(cert, *, base_url=None):
+        assert cert == "test-cert"
+        return httpx.Client(transport=httpx.MockTransport(respond), base_url=base_url or "")
+
+    monkeypatch.setattr(peers, "transport", fake_transport)
+    agent = peers.create_paired_agent(fingerprint, None, "demo", {})
+    try:
+        assert agent.base_url == "https://127.0.0.1:8443/v1"
+        assert str(agent.client.base_url).rstrip("/") == "https://127.0.0.1:8443/v1"
+        assert agent.backup_providers == []
+        http_clients = [v for v in vars(agent).values() if isinstance(v, httpx.Client)]
+        assert http_clients == [agent.client]
+        result = agent._make_request(
+            {"model": "demo", "messages": [{"role": "user", "content": "hi"}]}
+        )
+        assert result["choices"][0]["message"]["content"] == "ok"
+        assert seen == [("https://127.0.0.1:8443/v1/chat/completions", "Bearer secret-token")]
+    finally:
+        agent.client.close()
+
+
+@pytest.mark.asyncio
+async def test_malformed_peer_records_do_not_break_model_endpoints(tmp_path, monkeypatch):
+    from app import inference_client as peers
+    from app.api.v1.endpoints import models
+
+    monkeypatch.setenv("GEIST_DATA_DIR", str(tmp_path))
+    good_fp = "f" * 64
+    good_provider = "geist-host-" + good_fp
+    path = peers.record_path(good_fp)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"base": "https://127.0.0.1:8443", "model": "demo", "tools": True}))
+    peers.record_path("1" * 64).write_text("{corrupt")
+    peers.record_path("2" * 64).write_text("[]")
+    peers.record_path("3" * 64).write_text(json.dumps({"base": "https://127.0.0.1:8443"}))
+    peers.record_path("4" * 64).write_text(
+        json.dumps({"base": "https://127.0.0.1:8443", "model": "", "tools": True})
+    )
+    peers.record_path("5" * 64).write_text(
+        json.dumps({"base": "https://127.0.0.1:8443", "model": "bad", "tools": "yes"})
+    )
+
+    available = await models.get_available_models()
+    providers = await models.get_providers()
+    by_provider = await models.get_models_by_provider(good_provider)
+
+    assert good_provider in available.providers
+    assert [m.id for m in available.providers[good_provider]] == ["demo"]
+    assert good_provider in providers
+    assert all("geist-host-" + d * 64 not in providers for d in ("1", "2", "3", "4", "5"))
+    assert [m.id for m in by_provider] == ["demo"]
+
+
+def test_pair_handles_corrupt_record_revocation_and_ip_change(tmp_path, monkeypatch):
+    import httpx
+
+    from app import inference_client as peers
+
+    monkeypatch.setenv("GEIST_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(peers, "pending", {})
+    fp = "9" * 64
+    target = peers.Confirm(host="127.0.0.1", fingerprint=fp)
+    monkeypatch.setattr(peers, "probe", lambda _: (fp, "test-cert"))
+
+    # 1. Corrupt existing peer file falls back to fresh pending pairing token.
+    path = peers.record_path(fp)
+    path.parent.mkdir(parents=True)
+    path.write_text("{bad json")
+    posted_tokens = []
+
+    def respond_pending(request):
+        if request.url.path == "/pair":
+            posted_tokens.append(request.headers["x-geist-pairing"])
+            return httpx.Response(200, json={"status": "pending"})
+        return httpx.Response(401)
+
+    monkeypatch.setattr(
+        peers, "transport", lambda _: httpx.Client(transport=httpx.MockTransport(respond_pending))
+    )
+    assert peers.pair(target)["status"] == "pending"
+    assert len(posted_tokens) == 1
+
+    # 2. Revoked existing token is discarded and never re-submitted to /pair.
+    peers.pending.clear()
+    path.write_text(
+        json.dumps(
+            {
+                "base": "https://127.0.0.1:8443",
+                "cert": "test-cert",
+                "token": "revoked-old-token",
+                "model": "demo",
+                "tools": True,
+            }
+        )
+    )
+    posted_tokens.clear()
+    res = peers.pair(target)
+    assert res["status"] == "pending"
+    assert len(posted_tokens) == 1
+    assert posted_tokens[0] != "revoked-old-token"
+    assert not path.exists()
+
+    # 3. Valid existing token at a new IP updates base URL directly without /pair.
+    peers.pending.clear()
+    path.write_text(
+        json.dumps(
+            {
+                "base": "https://127.0.0.1:8443",
+                "cert": "test-cert",
+                "token": "valid-token",
+                "model": "demo",
+                "tools": True,
+            }
+        )
+    )
+    new_target = peers.Confirm(host="10.0.0.5", fingerprint=fp)
+
+    def respond_valid(request):
+        assert request.url.path == "/v1/models"
+        assert request.headers["authorization"] == "Bearer valid-token"
+        return httpx.Response(200, json={"data": [{"id": "demo", "capabilities": {"tools": True}}]})
+
+    monkeypatch.setattr(
+        peers, "transport", lambda _: httpx.Client(transport=httpx.MockTransport(respond_valid))
+    )
+    paired = peers.pair(new_target)
+    assert paired["status"] == "paired"
+    assert json.loads(path.read_text())["base"] == "https://10.0.0.5:8443"
+
+
+def test_private_dir_and_atomic_write_permissions_and_corrupt_store(tmp_path):
+    from app.inference_pairing import atomic_write, ensure_private_dir
+
+    loose_dir = tmp_path / "host"
+    loose_dir.mkdir(mode=0o755)
+    ensure_private_dir(loose_dir)
+    identity, _ = ensure_identity(loose_dir)
+    target_file = loose_dir / "secret.json"
+    atomic_write(target_file, b"{}")
+    if os.name == "posix":
+        assert (loose_dir.stat().st_mode & 0o777) == 0o700
+        assert (identity.stat().st_mode & 0o777) == 0o600
+        assert (target_file.stat().st_mode & 0o777) == 0o600
+
+    clients_file = loose_dir / "clients.json"
+    clients_file.write_text("{truncated")
+    pairings = Pairings(loose_dir)
+    assert pairings.clients == {}
+    assert (loose_dir / "clients.json.corrupt").exists()
+    assert not pairings.authorized("anything")
+
+
+def test_empty_tool_arguments_and_busy_lock_not_leaked_on_errors():
+    class FailingEvents(Model):
+        def __init__(self):
+            super().__init__()
+            self.fail_once = True
+
+        def events(self, messages, tools, config):
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError("setup failure")
+            return super().events(messages, tools, config)
+
+    model = FailingEvents()
+    app = create_inference_app(model, bool)
+    with TestClient(app, headers={"Authorization": "Bearer test"}, raise_server_exceptions=False) as c:
+        resp = c.post("/v1/chat/completions", json=payload("boom"))
+        assert resp.status_code == 500
+        assert not app.state.generating()
+        ok = c.post(
+            "/v1/chat/completions",
+            json=payload(
+                "",
+                messages=[
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {"name": "ping", "arguments": ""},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call-1", "content": "pong"},
+                ],
+            ),
+        )
+        assert ok.status_code == 200
+        assert "pong" in ok.json()["choices"][0]["message"]["content"]
+
+
+def test_inference_model_close_and_load_handle_cleanup_failures():
+    from types import SimpleNamespace
+
+    from app.inference_host import InferenceModel
+
+    class BrokenCleanupRunner:
+        supports_native_tool_calling = True
+
+        def __init__(self, *, fail_load=False):
+            self.fail_load = fail_load
+
+        def load(self, model_id, config):
+            if self.fail_load:
+                raise RuntimeError("original load failure")
+
+        def cleanup(self):
+            raise OSError("cleanup boom")
+
+    instance = InferenceModel.__new__(InferenceModel)
+    instance.runner = BrokenCleanupRunner()
+    instance.close()
+    assert instance.runner is None
+
+    instance.artifact = SimpleNamespace(backend="mlx_llama", id="test")
+    instance.path = "/tmp/model"
+    instance.model_id = "test-model"
+    instance.hardware = {}
+    instance.manager = None
+
+    import agents.architectures.mlx_llama_runner as mlx_mod
+
+    orig = mlx_mod.MLXLlamaRunner
+    mlx_mod.MLXLlamaRunner = lambda: BrokenCleanupRunner(fail_load=True)  # type: ignore[assignment]
+    try:
+        with pytest.raises(RuntimeError, match="original load failure"):
+            instance.load()
+        assert instance.runner is None
+    finally:
+        mlx_mod.MLXLlamaRunner = orig
+
+
+def test_user_settings_handles_none_online_provider():
+    from app.models.user_settings import AgentFactoryConfig, UserSettingsResponse
+
+    settings = UserSettingsResponse.model_construct(
+        default_agent_type="online",
+        default_online_model="gpt-4",
+        default_online_provider=None,
+    )
+    config = AgentFactoryConfig.from_user_settings(settings)
+    assert config.agent_type == "online"
+    assert config.model == "gpt-4"
+
+
+@pytest.mark.asyncio
+async def test_desktop_switch_cancels_stuck_http_and_catches_unexpected_errors(monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+
+    from app import main
+    from app.inference_desktop import DesktopModes
+
+    @asynccontextmanager
+    async def lifespan(app):
+        yield
+
+    async def fail_unexpected(spec, hardware):
+        raise KeyError("unexpected error")
+
+    app = FastAPI(lifespan=lifespan)
+    modes = DesktopModes(app, None, None, False, drain_timeout=0.05)
+    monkeypatch.setattr(main, "_clear_local_agent_cache", lambda: [])
+    monkeypatch.setattr(modes, "host", fail_unexpected)
+
+    await modes.open_normal()
+    stuck_event = asyncio.Event()
+    stuck_task = asyncio.create_task(stuck_event.wait())
+    modes.connections.add((stuck_task, "http"))
+
+    await asyncio.wait_for(modes.switch(None, {}), timeout=2)
+    assert stuck_task.cancelled()
+    assert app.state.inference_error == "'unexpected error'"
+    assert modes.current is app
+    await modes.normal_lifespan.__aexit__(None, None, None)
+
+    # Calling switch without an active normal_lifespan reports an error cleanly (no AssertionError).
+    modes.normal_lifespan = None
+    await modes.switch(None, {})
+    assert app.state.inference_error == "Normal lifespan was not active"
+    await modes.normal_lifespan.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_desktop_control_and_refresh_handle_broken_pipe(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi import FastAPI
+
+    from app.inference_desktop import DesktopModes, Start
+
+    class BrokenWriter:
+        def __init__(self, *, fail_on_prefix: bytes):
+            self.fail_on_prefix = fail_on_prefix
+            self.last = b""
+
+        def write(self, data):
+            self.last = data
+
+        async def drain(self):
+            if self.last.startswith(self.fail_on_prefix):
+                raise BrokenPipeError("child stdin closed")
+
+        def close(self):
+            pass
+
+    def make_child(*, emit_ready: bool, fail_on_prefix: bytes):
+        class FakeReader:
+            def __init__(self):
+                self.sent = not emit_ready
+                self.gate = asyncio.Event()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self.sent:
+                    self.sent = True
+                    return (
+                        json.dumps(
+                            {
+                                "event": "geist.inference.ready",
+                                "host": "127.0.0.1",
+                                "port": 8443,
+                                "model": "demo",
+                                "fingerprint": "a" * 64,
+                            }
+                        ).encode()
+                        + b"\n"
+                    )
+                await self.gate.wait()
+                raise StopAsyncIteration
+
+        reader = FakeReader()
+
+        class FakeChild:
+            pid = os.getpid()
+            returncode = None
+            stdin = BrokenWriter(fail_on_prefix=fail_on_prefix)
+            stdout = reader
+
+            async def wait(self):
+                self.returncode = 1
+                reader.gate.set()
+                return 1
+
+            def kill(self):
+                self.returncode = -9
+                reader.gate.set()
+
+        return FakeChild()
+
+    monkeypatch.setattr(
+        "app.security.operator.ConfiguredTokenAuthenticator.authenticate",
+        lambda self, req, is_loopback=True: SimpleNamespace(),
+    )
+
+    # 1. Control endpoint returns 409 (not 500) on BrokenPipeError and triggers stop.
+    async def exec_control(*args, **kwargs):
+        return make_child(emit_ready=False, fail_on_prefix=b"approve ")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_control)
+    modes = DesktopModes(FastAPI(), None, None, False)
+    host_task = asyncio.create_task(
+        modes.host(Start(host="127.0.0.1", port=8443, model="demo"), [])
+    )
+    for _ in range(50):
+        if modes.current is not None and modes.current is not modes.app:
+            break
+        await asyncio.sleep(0.01)
+    assert modes.current is not None and modes.current is not modes.app
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=modes.current),
+        base_url="http://127.0.0.1",
+    ) as client:
+        response = await client.post("/api/v1/inference-hosts/control/approve/0123456789ab")
+        assert response.status_code == 409
+    await asyncio.wait_for(host_task, timeout=2)
+
+    # 2. Refresh loop handles BrokenPipeError cleanly and stops the host without raising.
+    async def exec_refresh(*args, **kwargs):
+        return make_child(emit_ready=True, fail_on_prefix=b"status\n")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_refresh)
+    modes2 = DesktopModes(FastAPI(), None, None, False)
+    await asyncio.wait_for(
+        modes2.host(Start(host="127.0.0.1", port=8443, model="demo"), []), timeout=2
+    )
+    assert modes2.stop_host.is_set()
+
+
+def test_inference_hosts_router_only_mounted_for_loopback():
+    from app.main import create_app
+
+    remote_app = create_app(loopback_only=False)
+    loopback_app = create_app(loopback_only=True)
+    remote_paths = {route.path for route in remote_app.routes}
+    loopback_paths = {route.path for route in loopback_app.routes}
+    assert "/api/v1/inference-hosts/pair" not in remote_paths
+    assert "/api/v1/inference-hosts/pair" in loopback_paths

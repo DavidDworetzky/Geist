@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import secrets
 import threading
 from collections.abc import Callable
@@ -16,6 +17,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agents.models.tool_calling import ChatMessage, ModelEvent, ModelRequestConfig, ToolCall
+
+
+logger = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
@@ -64,7 +68,8 @@ class WireMessage(BaseModel):
     def message(self) -> ChatMessage:
         calls = []
         for call in self.tool_calls:
-            arguments = json.loads(call.function.arguments)
+            raw_arguments = call.function.arguments.strip()
+            arguments = json.loads(raw_arguments) if raw_arguments else {}
             if not isinstance(arguments, dict):
                 raise ValueError("Invalid tool arguments")
             calls.append(ToolCall(call.id, call.function.name, arguments))
@@ -120,7 +125,10 @@ class InferenceModel:
         try:
             runner.load(self.model_id, config)
         except BaseException:
-            runner.cleanup()
+            try:
+                runner.cleanup()
+            except Exception:
+                logger.exception("Runner cleanup failed after load error")
             raise
         self.runner = runner
         self.supports_tools = runner.supports_native_tool_calling
@@ -135,9 +143,12 @@ class InferenceModel:
             self.close()
 
     def close(self) -> None:
-        if self.runner is not None:
-            self.runner.cleanup()
-            self.runner = None
+        runner, self.runner = self.runner, None
+        if runner is not None:
+            try:
+                runner.cleanup()
+            except Exception:
+                logger.exception("Runner cleanup failed")
 
 
 def create_inference_app(model, authorized: Callable[[str], bool]) -> FastAPI:
@@ -189,15 +200,22 @@ def create_inference_app(model, authorized: Callable[[str], bool]) -> FastAPI:
             raise HTTPException(404, "Model unavailable")
         if spec.tools and not model.supports_tools:
             raise HTTPException(422, "Model does not support tool calls")
+        try:
+            config = ModelRequestConfig(
+                **spec.model_dump(include=set(ModelRequestConfig.__dataclass_fields__))
+            )
+            if isinstance(config.stop, str):
+                config = dataclasses.replace(config, stop=[config.stop])
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Invalid chat completion request") from None
         if not busy.acquire(blocking=False):
             raise HTTPException(429, "Host busy")
 
-        config = ModelRequestConfig(
-            **spec.model_dump(include=set(ModelRequestConfig.__dataclass_fields__))
-        )
-        if isinstance(config.stop, str):
-            config = dataclasses.replace(config, stop=[config.stop])
-        source = model.events(messages, spec.tools, config)
+        try:
+            source = model.events(messages, spec.tools, config)
+        except BaseException:
+            busy.release()
+            raise
         request_id = "chatcmpl-" + secrets.token_hex(12)
         end = None
 
