@@ -798,6 +798,7 @@ def test_existing_llama_id_preserves_optimized_runner():
     "model_id",
     [
         "k3",
+        "moonshotai/Kimi-K3",
         "kimi-k2.5",
         "moonshotai/Kimi-K2.5",
         "glm-4.7-flash",
