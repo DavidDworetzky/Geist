@@ -194,8 +194,14 @@ def test_curated_local_artifacts_integrity() -> None:
     by_id = {artifact.id: artifact for artifact in CURATED_LOCAL_ARTIFACTS}
 
     for artifact in CURATED_LOCAL_ARTIFACTS:
-        assert artifact.model_id in catalog_ids
-        assert artifact.revision is not None and HEX40_RE.match(artifact.revision)
+        if artifact.modality == "llm":
+            assert artifact.model_id in catalog_ids
+        if artifact.format == "bundle":
+            assert artifact.components
+            for component in artifact.components:
+                assert HEX40_RE.match(component.revision)
+        else:
+            assert artifact.revision is not None and HEX40_RE.match(artifact.revision)
         if artifact.format == "gguf":
             assert artifact.sha256 is not None and HEX64_RE.match(artifact.sha256)
             assert artifact.size_bytes is not None and artifact.size_bytes > 0
