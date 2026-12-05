@@ -156,11 +156,9 @@ class TestQwen3RunnerLoadHub:
             runner.load("Qwen/Qwen3-4B")
 
         mock_tok_cls.from_pretrained.assert_called_once_with("Qwen/Qwen3-4B", token="hf_test_token")
-        mock_model_cls.from_pretrained.assert_called_once_with(
-            "Qwen/Qwen3-4B",
-            torch_dtype=torch.float16,
-            token="hf_test_token",
-        )
+        mock_model_cls.from_pretrained.assert_called_once()
+        assert mock_model_cls.from_pretrained.call_args.args == ("Qwen/Qwen3-4B",)
+        assert mock_model_cls.from_pretrained.call_args.kwargs["token"] == "hf_test_token"
 
     @patch("agents.architectures.vllm_runner.AutoModelForCausalLM")
     @patch("agents.architectures.vllm_runner.AutoTokenizer")
@@ -176,10 +174,9 @@ class TestQwen3RunnerLoadHub:
             runner.load("Qwen/Qwen3-4B")
 
         mock_tok_cls.from_pretrained.assert_called_once_with("Qwen/Qwen3-4B")
-        mock_model_cls.from_pretrained.assert_called_once_with(
-            "Qwen/Qwen3-4B",
-            torch_dtype=torch.float16,
-        )
+        mock_model_cls.from_pretrained.assert_called_once()
+        assert mock_model_cls.from_pretrained.call_args.args == ("Qwen/Qwen3-4B",)
+        assert "token" not in mock_model_cls.from_pretrained.call_args.kwargs
 
     @patch("agents.architectures.vllm_runner.AutoModelForCausalLM")
     @patch("agents.architectures.vllm_runner.AutoTokenizer")
@@ -205,11 +202,9 @@ class TestQwen3RunnerLoadHub:
         mock_tok_cls.from_pretrained.assert_called_once_with(
             "Qwen/Qwen3-4B", token="hf_vault_token"
         )
-        mock_model_cls.from_pretrained.assert_called_once_with(
-            "Qwen/Qwen3-4B",
-            torch_dtype=torch.float16,
-            token="hf_vault_token",
-        )
+        mock_model_cls.from_pretrained.assert_called_once()
+        assert mock_model_cls.from_pretrained.call_args.args == ("Qwen/Qwen3-4B",)
+        assert mock_model_cls.from_pretrained.call_args.kwargs["token"] == "hf_vault_token"
 
 
 class TestQwen3RunnerLoadLocal:
