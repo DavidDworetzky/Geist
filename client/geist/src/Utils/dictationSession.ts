@@ -25,6 +25,8 @@ export class DictationSession {
 
   constructor(private options: {
     provider: string;
+    sttModel?: string;
+    sttLanguage?: string;
     onReady: () => void;
     onProcessing: () => void;
     onText: (text: string) => void;
@@ -91,7 +93,10 @@ export class DictationSession {
     try {
       const form = new FormData();
       form.append('audio_file', wavRecording(this.chunks), 'dictation.wav');
-      const response = await fetch(`/api/v1/voice/transcribe?provider=${encodeURIComponent(this.options.provider)}`, {
+      const params = new URLSearchParams({ provider: this.options.provider });
+      if (this.options.sttModel) params.set('stt_model', this.options.sttModel);
+      if (this.options.sttLanguage) params.set('stt_language', this.options.sttLanguage);
+      const response = await fetch(`/api/v1/voice/transcribe?${params}`, {
         method: 'POST', body: form, signal: this.abort.signal
       });
       const body = await response.json();
