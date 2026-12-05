@@ -15,6 +15,7 @@ from app.services.execution.docker import DockerExecutionEnvironment
 from app.services.execution.factory import configured_workspace_root, create_session_manager
 from app.services.execution.local import LocalExecutionEnvironment
 from app.services.execution.sandbox import NativeSandboxExecutionEnvironment
+from app.services.workspace_root_service import validate_workspace_root
 
 
 class WorkspaceOperationError(RuntimeError):
@@ -55,9 +56,13 @@ class CodingWorkspace:
         return self.sessions is not None or self.files is not None
 
     def is_available_for(self, context: ToolContext | None = None) -> bool:
-        """Return True when either a static workspace/session or a per-chat host root is active."""
+        """Return True when either a static workspace/session or a valid per-chat host root is active."""
         if context is not None and context.workspace_root:
-            return Path(context.workspace_root).is_dir()
+            try:
+                validate_workspace_root(context.workspace_root)
+                return True
+            except ValueError:
+                return False
         return self.available
 
     @property
@@ -71,6 +76,19 @@ class CodingWorkspace:
         if context is not None and context.workspace_root:
             return True
         return self.requires_per_call_approval
+
+    def uses_native_sandbox_for(self, context: ToolContext | None = None) -> bool:
+        """Return True when terminal execution for ``context`` runs in NativeSandboxExecutionEnvironment."""
+        if context is None or not context.workspace_root:
+            return False
+        try:
+            resolved_root = validate_workspace_root(context.workspace_root)
+        except ValueError:
+            return False
+        return not (
+            isinstance(self.environment, DockerExecutionEnvironment)
+            and self.environment.workspace == resolved_root
+        )
 
     def scope(self, context: ToolContext) -> str:
         identity = (
@@ -129,7 +147,7 @@ class CodingWorkspace:
         self, context: ToolContext
     ) -> ExecutionEnvironment | None:
         if context.workspace_root:
-            resolved_root = str(Path(context.workspace_root).expanduser().resolve())
+            resolved_root = validate_workspace_root(context.workspace_root)
             if (
                 isinstance(self.environment, DockerExecutionEnvironment)
                 and self.environment.workspace == resolved_root

@@ -229,6 +229,7 @@ class ToolRegistry:
         self._definitions: dict[str, ToolDefinition] = {}
         self._sources: list[ToolSource] = []
         self.session_manager: DockerSessionManager | None = None
+        self._workspace: CodingWorkspace | None = None
         self._explicitly_enabled = explicitly_enabled or set()
         self._max_concurrent_executions = max_concurrent_executions
         self._lifecycle_lock = threading.RLock()
@@ -270,9 +271,11 @@ class ToolRegistry:
 
     def close_chat(self, workspace_id: int, chat_id: int) -> None:
         from app.services.tool_approvals import session_grants
+        from app.services.workspace_root_service import workspace_root_registry
 
         scope = f"workspace:{workspace_id}:chat:{chat_id}"
         session_grants.clear(scope)
+        workspace_root_registry.set_workspace_root(workspace_id, None, chat_id=chat_id)
         if self.session_manager is not None:
             self.session_manager.close_scope(scope)
 
@@ -307,16 +310,55 @@ class ToolRegistry:
                 )
         return merged
 
+    def _apply_context_overrides(
+        self, definition: ToolDefinition, context: ToolContext | None
+    ) -> ToolDefinition:
+        if context is None or not context.workspace_root:
+            return definition
+        if (
+            definition.name == "terminal.run"
+            and self._workspace is not None
+            and self._workspace.uses_native_sandbox_for(context)
+        ):
+            return replace(
+                definition,
+                description=(
+                    "Run a shell command confined to the chat's selected workspace "
+                    "directory using native OS sandboxing. Requires per-call approval."
+                ),
+                requires_approval=True,
+                requires_per_call_approval=True,
+                allows_standing_grant=False,
+                source_adapter="execution.native_sandbox",
+                source_revision=f"native_sandbox:{context.workspace_root}",
+            )
+        if definition.side_effect in {"filesystem_write", "process"} and (
+            self._workspace is None or self._workspace.requires_per_call_approval_for(context)
+        ):
+            return replace(
+                definition,
+                requires_approval=True,
+                requires_per_call_approval=True,
+                allows_standing_grant=False,
+            )
+        return definition
+
     def get(self, name: str, context: ToolContext | None = None) -> ToolDefinition | None:
         definition = self._definitions.get(name)
         if definition is not None:
-            return definition
+            return self._apply_context_overrides(definition, context)
         if not self._sources:
             return None
-        return self._source_definitions(context).get(name)
+        source_def = self._source_definitions(context).get(name)
+        return (
+            self._apply_context_overrides(source_def, context) if source_def is not None else None
+        )
 
     def catalog(self, context: ToolContext | None = None) -> list[ToolDefinition]:
-        return list(self._definitions.values()) + list(self._source_definitions(context).values())
+        definitions = list(self._definitions.values()) + list(
+            self._source_definitions(context).values()
+        )
+        return [self._apply_context_overrides(definition, context) for definition in definitions]
 
     def is_enabled(self, definition: ToolDefinition) -> bool:
         return definition.enabled_by_default or definition.name in self._explicitly_enabled
@@ -514,6 +556,7 @@ def build_default_tool_registry(
         execution_environment = create_execution_environment()
         workspace = CodingWorkspace(execution_environment)
         registry.session_manager = workspace.sessions
+        registry._workspace = workspace
     except ValueError as error:
         logger.error("Coding tools disabled: %s", error)
         execution_environment = None

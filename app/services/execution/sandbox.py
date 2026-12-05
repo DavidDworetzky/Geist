@@ -4,13 +4,18 @@ Confines local shell commands to a validated workspace root using native OS
 primitives when available:
 
 - macOS (``darwin``): Seatbelt ``sandbox-exec -p <profile>`` confining writes
-  to the workspace root and a per-run temp directory, denying network by
-  default, and denying reads of sensitive host credential paths and ``.env``
-  files.
+  to the workspace root and a per-run temp directory, restricting Mach lookups
+  to an explicit CLI allowlist, denying network by default, and denying reads
+  of sensitive host credential paths and ``.env`` files. Note: Seatbelt uses
+  write confinement plus a sensitive-path read denylist rather than
+  default-deny host reads; use Docker/Podman when full filesystem isolation is
+  required.
 - Linux (``linux``): ``bwrap`` (bubblewrap) with a read-only root bind,
-  writable workspace bind, isolated ``/tmp``, ``--unshare-net`` by default,
-  and masked sensitive ``$HOME`` credential paths. Fails closed when ``bwrap``
-  is unavailable.
+  writable workspace bind, isolated ``/tmp``, ``--unshare-pid``,
+  ``--unshare-ipc``, ``--unshare-net`` by default, masked sensitive ``$HOME``
+  credential paths, and masked workspace ``.env`` / ``.env.*`` files (excluding
+  ``.env.example`` / ``.env.sample`` / ``.env.template``). Fails closed when
+  ``bwrap`` is unavailable.
 - Windows (``win32``) / other platforms: Fails closed with clear capability
   reporting rather than running unsandboxed.
 
@@ -45,17 +50,94 @@ from app.services.execution.local import scrub_environment
 _HOME_SENSITIVE_RELATIVE_PATHS: tuple[str, ...] = (
     ".ssh",
     ".aws",
+    ".azure",
+    ".gcloud",
     ".gnupg",
     ".config",
+    ".docker",
+    ".kube",
     ".netrc",
     ".git-credentials",
+    ".gitconfig",
     ".npmrc",
+    ".pypirc",
     ".pgpass",
+    ".terraform.d",
+    ".vault-token",
+    ".bash_history",
+    ".zsh_history",
     ".env",
     ".envrc",
     "Library/Keychains",
     "Library/Cookies",
 )
+
+_MACOS_ALLOWED_MACH_SERVICES: tuple[str, ...] = (
+    "com.apple.system.logger",
+    "com.apple.system.notification_center",
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.DirectoryService.libinfo_v1",
+    "com.apple.bsd.dirhelper",
+)
+
+_MACOS_NETWORK_MACH_SERVICES: tuple[str, ...] = (
+    "com.apple.mDNSResponder",
+    "com.apple.trustd.agent",
+)
+
+_ALLOWED_ENV_TEMPLATES: frozenset[str] = frozenset(
+    {
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+    }
+)
+
+_ENV_WALK_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        "dist",
+        "build",
+        "target",
+    }
+)
+
+_MAX_WORKSPACE_ENV_WALK_DIRS = 2000
+_MAX_WORKSPACE_ENV_MASKS = 128
+
+
+def _is_secret_env_filename(name: str) -> bool:
+    """Return True for ``.env`` / ``.env.*`` secret files, excluding template examples."""
+    lowered = name.lower()
+    if lowered in _ALLOWED_ENV_TEMPLATES:
+        return False
+    return lowered == ".env" or lowered.startswith(".env.")
+
+
+def _workspace_env_files(workspace_root: str) -> list[str]:
+    """Discover bounded workspace ``.env`` files so Linux ``bwrap`` can mask them."""
+    discovered: list[str] = []
+    visited_dirs = 0
+    for root, dirs, files in os.walk(workspace_root, followlinks=False):
+        visited_dirs += 1
+        dirs[:] = sorted(d for d in dirs if d not in _ENV_WALK_SKIP_DIRS)
+        for filename in sorted(files):
+            if not _is_secret_env_filename(filename):
+                continue
+            candidate = os.path.join(root, filename)
+            if os.path.isfile(candidate):
+                discovered.append(candidate)
+                if len(discovered) >= _MAX_WORKSPACE_ENV_MASKS:
+                    return discovered
+        if visited_dirs >= _MAX_WORKSPACE_ENV_WALK_DIRS:
+            break
+    return discovered
 
 
 def _escape_sbpl_string(value: str) -> str:
@@ -181,6 +263,11 @@ def build_macos_seatbelt_profile(
     for path in [*workspace_variants, *temp_variants]:
         write_allow_clauses.append(f'    (subpath "{_escape_sbpl_string(path)}")')
 
+    mach_services = list(_MACOS_ALLOWED_MACH_SERVICES)
+    if network:
+        mach_services.extend(_MACOS_NETWORK_MACH_SERVICES)
+    mach_allow_clauses = [f'    (global-name "{service}")' for service in mach_services]
+
     lines: list[str] = [
         "(version 1)",
         "(deny default)",
@@ -189,7 +276,9 @@ def build_macos_seatbelt_profile(
         "(allow signal (target self))",
         "(allow signal (target same-sandbox))",
         "(allow sysctl-read)",
-        "(allow mach-lookup)",
+        "(allow mach-lookup",
+        *mach_allow_clauses,
+        ")",
         "(allow ipc-posix-shm-read-data)",
         "(allow ipc-posix-shm-write-data)",
         "(allow file-read*)",
@@ -269,6 +358,9 @@ def build_linux_bwrap_args(
                 args.extend(["--tmpfs", str(target)])
             elif target.is_file():
                 args.extend(["--ro-bind", "/dev/null", str(target)])
+
+    for env_file in _workspace_env_files(resolved_workspace):
+        args.extend(["--ro-bind", "/dev/null", env_file])
 
     args.extend(["--", "bash", "-c", command])
     return args
