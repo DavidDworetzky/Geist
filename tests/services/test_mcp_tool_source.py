@@ -405,4 +405,4 @@ def test_bundled_email_has_fixed_command_and_conservative_tool_classification():
         name = definition.name.rsplit(".", 1)[-1]
         assert definition.side_effect == ("read" if name in READ_TOOLS else "external_write")
         assert definition.requires_approval
-        assert definition.always_untrusted_content
+        assert definition.untrusted_external

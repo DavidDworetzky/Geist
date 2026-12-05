@@ -33,6 +33,7 @@ from app.security.operator import (
     OperatorPrincipal,
     require_operator_capability,
 )
+from app.services import proton_bridge
 from app.services.email_credentials import EmailCredentialError
 from app.services.email_mcp import EmailError
 from app.services.mcp_client import McpError
@@ -41,7 +42,6 @@ from app.services.mcp_tool_source import (
     get_mcp_manager,
     get_mcp_tool_source,
 )
-from app.services.proton_bridge import connection_settings, save_connection, test_connection
 
 
 logger = logging.getLogger(__name__)
@@ -487,9 +487,7 @@ async def test_server(
     server = _owned_server_or_404(mcp_server_id, operator.workspace_id)
     try:
         if server.managed_email:
-            from app.services.proton_bridge import test_saved_connection
-
-            await run_in_threadpool(test_saved_connection, server)
+            await run_in_threadpool(proton_bridge.test_saved_connection, server)
         tools = await run_in_threadpool(
             get_mcp_manager().list_tools,
             config_from_model(server),
@@ -546,8 +544,8 @@ async def test_proton_bridge(
 ):
     _require_local_bridge(operator)
     try:
-        settings = await run_in_threadpool(connection_settings, request)
-        await run_in_threadpool(test_connection, settings)
+        settings = await run_in_threadpool(proton_bridge.connection_settings, request)
+        await run_in_threadpool(proton_bridge.test_connection, settings)
     except (EmailError, EmailCredentialError) as error:
         raise HTTPException(400, str(error)) from error
     return {"ok": True}
@@ -564,8 +562,8 @@ async def test_saved_proton_bridge(
     if existing.connector_kind != "proton":
         raise HTTPException(409, "Only Proton connections can use Bridge setup")
     try:
-        settings = await run_in_threadpool(connection_settings, request, existing)
-        await run_in_threadpool(test_connection, settings)
+        settings = await run_in_threadpool(proton_bridge.connection_settings, request, existing)
+        await run_in_threadpool(proton_bridge.test_connection, settings)
     except (EmailError, EmailCredentialError) as error:
         raise HTTPException(400, str(error)) from error
     return {"ok": True}
@@ -577,7 +575,9 @@ async def create_proton_bridge(
 ):
     _require_local_bridge(operator)
     try:
-        server = await run_in_threadpool(save_connection, request, operator.workspace_id)
+        server = await run_in_threadpool(
+            proton_bridge.save_connection, request, operator.workspace_id
+        )
     except (EmailError, EmailCredentialError) as error:
         raise HTTPException(400, str(error)) from error
     except IntegrityError as error:
@@ -597,7 +597,9 @@ async def update_proton_bridge(
     if existing.connector_kind != "proton":
         raise HTTPException(409, "Only Proton connections can use Bridge setup")
     try:
-        server = await run_in_threadpool(save_connection, request, operator.workspace_id, existing)
+        server = await run_in_threadpool(
+            proton_bridge.save_connection, request, operator.workspace_id, existing
+        )
     except (EmailError, EmailCredentialError) as error:
         raise HTTPException(400, str(error)) from error
     except IntegrityError as error:

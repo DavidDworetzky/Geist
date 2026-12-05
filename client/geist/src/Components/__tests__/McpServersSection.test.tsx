@@ -232,7 +232,7 @@ describe('McpServersSection', () => {
     global.fetch = fetchMock as any;
     render(<McpServersSection />);
     await screen.findByText('proton-mail');
-    fireEvent.click(screen.getByText('Edit'));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
     const testButton = screen.getByRole('button', { name: 'Test connection' });
     expect(testButton).toBeEnabled();
     fireEvent.click(testButton);
