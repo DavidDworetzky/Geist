@@ -16,6 +16,10 @@
   overflow: hidden;
 }
 
+.settings-page.settings-page-about {
+  --settings-action-clearance: 24px;
+}
+
 .settings-page.settings-page-interactive.settings-scrollbar-visible {
   --settings-scrollbar-lane: 10px;
 }
@@ -38,7 +42,21 @@
 }
 
 .settings-tab-panel {
+  border: 0;
+  margin: 0;
+  min-inline-size: 0;
   min-height: 0;
+  padding: 0;
+}
+
+.settings-refresh-status {
+  margin-bottom: 10px;
+}
+
+.settings-action-validation {
+  max-width: 34rem;
+  margin-right: auto;
+  color: var(--geist-color-danger);
 }
 
 .settings-page-interactive .settings-actions {
@@ -105,7 +123,8 @@
 .settings-section-header h3 {
   margin: 0;
   color: var(--geist-color-text);
-  font-size: 1rem;
+  font-size: 1.125rem;
+  line-height: 1.4;
 }
 
 .settings-section-header p,
@@ -461,8 +480,311 @@
   border-radius: var(--geist-radius-md);
 }
 
+.plugin-diagnostic-list {
+  display: grid;
+  gap: 10px;
+}
+
+.plugin-diagnostic-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 14px;
+  padding: 12px;
+  background: var(--geist-color-surface-muted);
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-md);
+}
+
+.plugin-diagnostic-id {
+  display: block;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+
+.plugin-diagnostic-summary {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.plugin-status {
+  padding: 3px 7px;
+  font-size: 0.7rem;
+  font-weight: 760;
+  text-transform: uppercase;
+  border: 1px solid var(--geist-color-border);
+  border-radius: 999px;
+}
+
+.plugin-status-active {
+  color: var(--geist-color-success);
+}
+
+.plugin-status-error,
+.plugin-diagnostic-error {
+  color: var(--geist-color-danger);
+}
+
+.plugin-diagnostic-error {
+  grid-column: 1 / -1;
+}
+
+.about-section {
+  display: grid;
+  gap: 18px;
+}
+
+.about-identity {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  gap: 8px;
+  padding: 28px;
+  overflow: hidden;
+  background: var(--geist-color-surface);
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-lg);
+  box-shadow: var(--geist-shadow-panel);
+}
+
+.about-aurora-background {
+  position: absolute;
+  z-index: -2;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 72% 18%, color-mix(in srgb, var(--geist-color-accent) 28%, transparent), transparent 42%),
+    linear-gradient(to bottom, var(--geist-color-surface-strong), var(--geist-color-bg));
+}
+
+.about-lockup {
+  display: flex;
+  gap: 20px;
+  align-items: center;
+}
+
+.about-logo {
+  flex: 0 0 auto;
+  width: clamp(64px, 9vw, 96px);
+  height: clamp(64px, 9vw, 96px);
+  object-fit: contain;
+  border-radius: var(--geist-radius-lg);
+  filter: drop-shadow(0 10px 18px rgba(0, 0, 0, 0.22));
+}
+
+.about-identity-copy {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.about-identity h2 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: baseline;
+  margin: 0;
+  color: var(--geist-color-text);
+  font-size: clamp(2.25rem, 6vw, 4.5rem);
+  line-height: 0.95;
+  letter-spacing: -0.045em;
+}
+
+.about-product-version {
+  color: var(--geist-color-accent-strong);
+  font-size: 0.42em;
+  font-weight: 720;
+  letter-spacing: -0.02em;
+}
+
+.about-identity p {
+  margin: 0;
+  color: var(--geist-color-text-muted);
+  font-size: 1rem;
+  font-weight: 650;
+}
+
+.about-machine {
+  display: grid;
+  gap: 16px;
+  padding: 18px;
+  background: var(--geist-color-surface);
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-lg);
+  box-shadow: var(--geist-shadow-panel);
+}
+
+.about-details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+.about-detail {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 13px;
+  background: var(--geist-color-surface-muted);
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-md);
+}
+
+.about-detail dt {
+  color: var(--geist-color-text-muted);
+  font-size: 0.72rem;
+  font-weight: 740;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.about-detail dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--geist-color-text);
+  font-size: 0.92rem;
+  font-weight: 650;
+}
+
 @media (max-width: 720px) {
-  .settings-readonly-grid {
+  .settings-readonly-grid,
+  .about-details {
     grid-template-columns: 1fr;
   }
+
+  .about-lockup {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+.llama-compute-section {
+  display: grid;
+  gap: 24px;
+  min-width: 0;
+  border-top: 1px solid var(--geist-color-border);
+  margin-top: 4px;
+  padding-top: 24px;
+}
+
+.llama-compute-section .settings-subsection-header > div {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.llama-compute-section .settings-subsection-header h4 {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.4;
+}
+
+.llama-compute-section .settings-subsection-header > button {
+  flex-shrink: 0;
+}
+
+.llama-compute-section > .settings-toggle-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 20px;
+  padding-top: 20px;
+  border-top: 1px solid var(--geist-color-border);
+}
+
+.llama-compute-section .settings-toggle-copy .settings-description {
+  max-width: 70ch;
+}
+
+.llama-device-picker {
+  min-width: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.llama-device-picker > legend {
+  margin-bottom: 6px;
+  padding: 0;
+}
+
+.llama-device-option {
+  align-items: center;
+  border: 1px solid var(--geist-color-border);
+  border-radius: 0.65rem;
+  cursor: pointer;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.75rem;
+  margin-top: 12px;
+  padding: 14px 16px;
+}
+
+.llama-device-option input {
+  margin: 0;
+}
+
+.llama-device-option-disabled {
+  cursor: not-allowed;
+}
+
+.llama-device-normalize {
+  margin-top: 0.75rem;
+}
+
+.llama-device-option span {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.llama-device-option small {
+  color: var(--geist-color-text-muted);
+}
+
+.mcp-server-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 14px;
+}
+
+.mcp-server-item {
+  padding: 12px;
+  background: var(--geist-color-surface-muted);
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-md);
+}
+
+.mcp-server-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.mcp-server-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mcp-server-copy .settings-description {
+  overflow-wrap: anywhere;
+}
+
+.mcp-server-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mcp-server-form {
+  display: grid;
+  gap: 14px;
 }

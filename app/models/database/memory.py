@@ -9,11 +9,11 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     String,
-    Text,
     UniqueConstraint,
 )
 
 from app.models.database.database import Base
+from app.models.database.encrypted_types import EncryptedText
 
 
 class MemoryFolder(Base):
@@ -42,7 +42,7 @@ class MemoryRecord(Base):
     user_id = Column(Integer, ForeignKey("geist_user.user_id"), nullable=False, index=True)
     scope = Column(String(20), nullable=False, index=True)
     record_type = Column(String(40), nullable=False, index=True)
-    content = Column(Text, nullable=False)
+    content = Column(EncryptedText(aad="memory_record.content"), nullable=False)
     folder_id = Column(
         Integer,
         ForeignKey("memory_folder.folder_id", ondelete="CASCADE"),
