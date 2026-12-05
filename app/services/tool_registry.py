@@ -135,7 +135,11 @@ class WorkspaceSearchArguments(StrictToolArguments):
 class WorkspaceWriteArguments(StrictToolArguments):
     path: str = Field(min_length=1, max_length=1024)
     content: str = Field(max_length=200_000)
-    expected_sha256: str | None = Field(default=None, max_length=64)
+    expected_sha256: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^(?:[0-9a-fA-F]{64})?$",
+    )
 
 
 class WorkspaceEditArguments(StrictToolArguments):
@@ -143,7 +147,11 @@ class WorkspaceEditArguments(StrictToolArguments):
     old_text: str = Field(min_length=1, max_length=100_000)
     new_text: str = Field(max_length=100_000)
     expected_replacements: int = Field(default=1, ge=1, le=100)
-    expected_sha256: str | None = Field(default=None, max_length=64)
+    expected_sha256: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^(?:[0-9a-fA-F]{64})?$",
+    )
 
 
 class WorkspaceGitStatusArguments(StrictToolArguments):
@@ -789,7 +797,8 @@ def build_default_tool_registry(
         context: ToolContext, arguments: WorkspaceGitStatusArguments
     ) -> ToolExecutionOutput:
         del arguments
-        assert workspace is not None
+        if workspace is None:
+            raise WorkspaceOperationError("Workspace is not configured")
         result = workspace.file_operation(context, "git_status", {})
         branch = result.get("branch") or "HEAD"
         entries = result.get("entries") or []
@@ -806,7 +815,8 @@ def build_default_tool_registry(
     def workspace_git_diff(
         context: ToolContext, arguments: WorkspaceGitDiffArguments
     ) -> ToolExecutionOutput:
-        assert workspace is not None
+        if workspace is None:
+            raise WorkspaceOperationError("Workspace is not configured")
         result = workspace.file_operation(context, "git_diff", arguments.model_dump())
         target_label = result.get("path") or "workspace"
         staged_label = " (staged)" if result.get("staged") else ""

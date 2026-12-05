@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess  # nosec B404 - argv-only read-only rg/git invocations
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -49,11 +50,69 @@ MAX_EDIT_FILE_BYTES = 5_000_000
 MAX_DIFF_CHARS = 50_000
 MAX_REGEX_LENGTH = 500
 MAX_CONTEXT_LINES = 10
+MAX_GIT_STATUS_ENTRIES = 500
+PYTHON_SEARCH_TIMEOUT_SECONDS = 5.0
 GIT_COMMAND_TIMEOUT_SECONDS = 15
 
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _decode_preimage_for_diff(before_bytes: bytes) -> str:
+    """Decode pre-mutation bytes for unified diffs without failing on binary/large files."""
+    if len(before_bytes) > MAX_EDIT_FILE_BYTES:
+        return "[previous content too large to diff]\n"
+    return before_bytes.decode("utf-8", errors="replace")
+
+
+def _reject_unsafe_regex(pattern: str) -> None:
+    """Reject regex patterns prone to catastrophic backtracking in Python's re engine."""
+    in_char_class = False
+    escaped = False
+    group_has_quantifier: list[bool] = []
+    index = 0
+    length = len(pattern)
+
+    while index < length:
+        ch = pattern[index]
+        if escaped:
+            if not in_char_class and ch in "123456789":
+                raise ValueError("Regex backreferences are not supported in workspace search")
+            escaped = False
+            index += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            index += 1
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            index += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            index += 1
+            continue
+        if ch == "(":
+            if pattern[index : index + 4] == "(?P=":
+                raise ValueError("Regex backreferences are not supported in workspace search")
+            group_has_quantifier.append(False)
+            index += 1
+            continue
+        if ch == ")":
+            contained_quantifier = group_has_quantifier.pop() if group_has_quantifier else False
+            next_ch = pattern[index + 1] if index + 1 < length else ""
+            if contained_quantifier and next_ch in {"+", "*", "{"}:
+                raise ValueError("Nested regex quantifiers are not supported in workspace search")
+            if contained_quantifier and group_has_quantifier:
+                group_has_quantifier[-1] = True
+            index += 1
+            continue
+        if ch in {"+", "*", "{"} and group_has_quantifier:
+            group_has_quantifier[-1] = True
+        index += 1
 
 
 def _build_unified_diff(
@@ -200,10 +259,12 @@ class WorkspaceFileAdapter:
         context_lines: int = 0,
     ) -> list[dict[str, Any]]:
         bounded_context = max(0, min(int(context_lines), MAX_CONTEXT_LINES))
-        if is_regex and len(query) > MAX_REGEX_LENGTH:
-            raise ValueError(
-                f"Regex pattern exceeds maximum length of {MAX_REGEX_LENGTH} characters"
-            )
+        if is_regex:
+            if len(query) > MAX_REGEX_LENGTH:
+                raise ValueError(
+                    f"Regex pattern exceeds maximum length of {MAX_REGEX_LENGTH} characters"
+                )
+            _reject_unsafe_regex(query)
 
         flags = 0 if case_sensitive else re.IGNORECASE
         regex_source = query if is_regex else re.escape(query)
@@ -223,8 +284,11 @@ class WorkspaceFileAdapter:
             if rg_matches is not None:
                 return rg_matches
 
+        deadline = time.monotonic() + PYTHON_SEARCH_TIMEOUT_SECONDS
         matches: list[dict[str, Any]] = []
         for relative in self.list_files(path=path, pattern=pattern, limit=10_000):
+            if time.monotonic() > deadline:
+                break
             target = self._resolve(relative, require_file=True)
             if target.stat().st_size > MAX_SEARCH_FILE_BYTES:
                 continue
@@ -233,6 +297,8 @@ class WorkspaceFileAdapter:
             except UnicodeDecodeError:
                 continue
             for idx, line in enumerate(lines):
+                if idx % 256 == 0 and time.monotonic() > deadline:
+                    return matches
                 match = expression.search(line)
                 if match is None:
                     continue
@@ -274,6 +340,8 @@ class WorkspaceFileAdapter:
         argv = [
             rg_binary,
             "--json",
+            "--hidden",
+            "--no-ignore",
             "--no-follow",
             "--max-filesize",
             str(MAX_SEARCH_FILE_BYTES),
@@ -323,8 +391,12 @@ class WorkspaceFileAdapter:
             ):
                 continue
             submatches = data.get("submatches") or []
-            column = int(submatches[0].get("start", 0)) + 1 if submatches else 1
-            line_text = str((data.get("lines") or {}).get("text") or "").rstrip("\r\n")[:1000]
+            raw_line_text = str((data.get("lines") or {}).get("text") or "")
+            byte_start = int(submatches[0].get("start", 0)) if submatches else 0
+            column = (
+                len(raw_line_text.encode("utf-8")[:byte_start].decode("utf-8", errors="ignore")) + 1
+            )
+            line_text = raw_line_text.rstrip("\r\n")[:1000]
             matches.append(
                 {
                     "path": relative,
@@ -351,7 +423,7 @@ class WorkspaceFileAdapter:
         if existed_before:
             before_bytes = target.read_bytes()
             before_sha256: str | None = _sha256_bytes(before_bytes)
-            before_text = before_bytes.decode("utf-8")
+            before_text = _decode_preimage_for_diff(before_bytes)
         else:
             before_sha256 = None
             before_text = ""
@@ -439,12 +511,7 @@ class WorkspaceFileAdapter:
         if existed_before:
             before_bytes = target.read_bytes()
             before_sha256: str | None = _sha256_bytes(before_bytes)
-            # The preimage is only used for the diff, so undecodable or oversized
-            # files must not block an overwrite.
-            if len(before_bytes) > MAX_EDIT_FILE_BYTES:
-                before_text = "[previous content too large to diff]\n"
-            else:
-                before_text = before_bytes.decode("utf-8", errors="replace")
+            before_text = _decode_preimage_for_diff(before_bytes)
             previous_mode: int | None = stat.S_IMODE(target.stat().st_mode)
         else:
             before_sha256 = None
@@ -535,11 +602,14 @@ class WorkspaceFileAdapter:
             raise RuntimeError("git executable was not found on PATH")
         env = dict(os.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
         hardening = [
             "-c",
             "core.quotePath=false",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            f"core.hooksPath={os.devnull}",
         ]
         return subprocess.run(  # nosec B603 - argv-only read-only git invocation
             [git_binary, "-C", str(self.file_root), *hardening, *args],
@@ -557,7 +627,7 @@ class WorkspaceFileAdapter:
             raise ValueError(proc.stderr.strip() or "Not a git repository")
         return proc.stdout.strip()
 
-    def git_status(self) -> dict[str, Any]:
+    def git_status(self, max_entries: int = MAX_GIT_STATUS_ENTRIES) -> dict[str, Any]:
         """Return read-only git branch and porcelain status with sensitive paths filtered out.
 
         Only paths under the workspace root are reported, relative to that root.
@@ -568,6 +638,8 @@ class WorkspaceFileAdapter:
             raise ValueError(proc.stderr.strip() or "Not a git repository")
         branch = ""
         entries: list[dict[str, str]] = []
+        omitted_entries = 0
+        bounded_limit = max(1, int(max_entries))
         records = proc.stdout.split("\0")
         index = 0
         while index < len(records):
@@ -590,6 +662,9 @@ class WorkspaceFileAdapter:
             ]
             if any(self._is_sensitive(path) for path in relative_paths):
                 continue
+            if len(entries) >= bounded_limit:
+                omitted_entries += 1
+                continue
             display = (
                 f"{relative_paths[1]} -> {relative_paths[0]}"
                 if len(relative_paths) == 2
@@ -598,8 +673,10 @@ class WorkspaceFileAdapter:
             entries.append({"status": status_code, "path": display})
         return {
             "branch": branch,
-            "clean": len(entries) == 0,
+            "clean": len(entries) == 0 and omitted_entries == 0,
             "entries": entries,
+            "entries_truncated": omitted_entries > 0,
+            "omitted_entries": omitted_entries,
         }
 
     def git_diff(
@@ -615,6 +692,8 @@ class WorkspaceFileAdapter:
         resolved_relative = ""
         pathspec = ["."]
         if path:
+            if path.startswith("-"):
+                raise ValueError("path must not begin with '-'")
             target = self._resolve(path, allow_missing=True)
             resolved_relative = self._relative(target)
             pathspec = [resolved_relative]
