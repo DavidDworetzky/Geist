@@ -896,7 +896,7 @@ def build_default_tool_registry(
     # runs approval-free; local or host-mounted Docker requires approval —
     # isolation and approval are two implementations of the same safety
     # budget, so a backend must hold at least one of them.
-    if execution_environment is not None and workspace is not None and workspace.available:
+    if execution_environment is not None and workspace is not None:
 
         def terminal_run(
             context: ToolContext, arguments: TerminalRunArguments

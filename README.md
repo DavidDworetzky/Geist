@@ -28,6 +28,7 @@ The **See more…** badge beside **Model unavailable** in the composer reopens t
 dialog without changing the chat layout. Draft messages are retained.
 
 Geist is a local first, privacy first, voice enabled harness for AI agents.
+Geist progressively adapts to the user's machine and puts convenience first.
 
 # Roadmap
 1. Create core OODA architecture for AI Assistants using various LLM transformer architectures.

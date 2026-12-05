@@ -8,10 +8,11 @@
 
 ## Changes Needed
 
-1. **Lazy auto-detected container sandbox (`app/services/execution/factory.py`, `app/services/execution/docker.py`, `app/services/coding_workspace.py`, `app/services/tool_registry.py`)**
-   - Default `GEIST_EXEC_BACKEND` (unset or `auto`) to the hardened container sandbox when no explicit `off`/`none`/`disabled`/`false`/`0` disable value is set.
-   - Check explicit disable before `configured_workspace_root()` so invalid/stale workspace env vars do not break `GEIST_EXEC_BACKEND=off`.
-   - Avoid synchronous `docker info` subprocesses at module import time: probe daemon readiness lazily (cached with a short TTL) inside `DockerExecutionEnvironment.is_available()` when auto-detected, logging clear startup/availability reasons and keeping host `local` execution strictly opt-in.
+1. **Auto-detected container sandbox with host fallback (`app/services/execution/factory.py`, `app/services/execution/docker.py`, `app/services/coding_workspace.py`, `app/services/tool_registry.py`)**
+   - Default `GEIST_EXEC_BACKEND` (unset or `auto`) to the hardened container sandbox whenever a Docker/Podman runtime is installed and its daemon responds.
+   - When no container runtime is installed or its daemon is not responding, fall back to `LocalExecutionEnvironment` on the host (with per-call approval, env scrubbing, and hardline checks) rather than failing closed or erroring.
+   - Check explicit disable (`off`/`none`/`disabled`/`false`/`0`) before `configured_workspace_root()` so invalid/stale workspace env vars do not break `GEIST_EXEC_BACKEND=off`.
+   - Register `terminal.run` whenever an execution environment and workspace exist (while keeping host `workspace.*` file tools gated behind explicit `GEIST_WORKSPACE_ROOT`).
 
 2. **Durable per-tool toggles (`agents/models/tool_calling.py`, `app/services/agent_permissions.py`, `app/models/user_settings.py`, `app/services/user_settings_service.py`, `app/services/tool_registry.py`, `app/services/chat_orchestrator.py`)**
    - Append `disabled_tools: frozenset[str] = frozenset()` at the end of `ToolContext` and add `build_tool_context` so execution entrypoints consistently populate permissions and `disabled_tools`.

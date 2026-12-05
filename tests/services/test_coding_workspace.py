@@ -113,6 +113,8 @@ def test_auto_detected_sandbox_falls_back_to_host_files_when_daemon_stopped(monk
     ):
         environment = create_execution_environment()
         workspace = CodingWorkspace(environment)
+        assert isinstance(environment, LocalExecutionEnvironment)
+        assert workspace.requires_per_call_approval is True
         context = ToolContext(workspace_id=1, chat_id=None, run_id="stopped-daemon")
         workspace.file_operation(context, "write_file", {"path": "note.txt", "content": "ok"})
     assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "ok"

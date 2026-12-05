@@ -5,11 +5,11 @@ Environment variables (all optional):
 - ``GEIST_EXEC_BACKEND``: ``auto`` (default when unset) | ``docker`` |
   ``podman`` | ``local`` | ``off``. When unset or ``auto``, Geist probes for a
   local Docker or Podman runtime and enables the hardened container sandbox if
-  one is available; otherwise execution stays disabled (never silently falling
-  back to unsandboxed ``local``). Set ``off``/``none``/``disabled``/``false``/``0``
-  to disable execution even when a container runtime is installed. ``podman`` is
-  the docker backend pinned to the podman CLI — same sandbox hardening,
-  daemonless runtime.
+  one is available and responding; otherwise execution falls back to host
+  ``local`` execution (with per-call approval) rather than failing closed. Set
+  ``off``/``none``/``disabled``/``false``/``0`` to disable execution even when
+  a container runtime is installed. ``podman`` is the docker backend pinned to
+  the podman CLI — same sandbox hardening, daemonless runtime.
 - ``GEIST_EXEC_RUNTIME``: pin the container runtime CLI (a PATH name like
   ``podman`` or an absolute binary path), mirroring Hermes-agent's
   ``HERMES_DOCKER_BINARY``. When the pinned runtime is missing, sandbox
@@ -38,12 +38,12 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from app.services.execution import docker as docker_backend
 from app.services.execution.base import ExecutionEnvironment
 from app.services.execution.docker import (
     DEFAULT_IMAGE,
     DockerExecutionEnvironment,
     find_container_runtime,
-    is_container_daemon_responsive,
 )
 from app.services.execution.local import LocalExecutionEnvironment
 
@@ -67,7 +67,7 @@ def is_container_runtime_ready(runtime_preference: str | None = None) -> bool:
     runtime = find_container_runtime(runtime_preference)
     if runtime is None:
         return False
-    return is_container_daemon_responsive(runtime)
+    return docker_backend.is_container_daemon_responsive(runtime)
 
 
 def configured_workspace_root() -> str | None:
@@ -86,33 +86,38 @@ def configured_workspace_root() -> str | None:
 
 
 def create_execution_environment() -> ExecutionEnvironment | None:
-    """Build the configured execution backend, or auto-detect a container sandbox."""
+    """Build the execution backend, preferring a container sandbox with host fallback."""
     backend = os.getenv("GEIST_EXEC_BACKEND", "").strip().lower()
     if backend in _DISABLED_BACKENDS:
         return None
 
+    workspace = configured_workspace_root()
     if backend in ("", "auto"):
         runtime_preference = os.getenv("GEIST_EXEC_RUNTIME", "").strip() or None
         runtime_path = find_container_runtime(runtime_preference)
+        if runtime_path is not None and docker_backend.is_container_daemon_responsive(runtime_path):
+            env = DockerExecutionEnvironment(
+                image=os.getenv("GEIST_EXEC_DOCKER_IMAGE", "").strip() or DEFAULT_IMAGE,
+                network=_env_flag("GEIST_EXEC_DOCKER_NETWORK"),
+                workspace=workspace,
+                runtime_path=runtime_path,
+                runtime_preference=runtime_preference,
+                require_running_daemon=True,
+            )
+            logger.info("Auto-detected container execution backend (%s)", env.describe())
+            return env
         if runtime_path is None:
             logger.info(
                 "No container runtime (docker/podman) found on PATH; "
-                "default sandboxed tool execution is disabled"
+                "falling back to local host execution"
             )
-            return None
-        workspace = configured_workspace_root()
-        env = DockerExecutionEnvironment(
-            image=os.getenv("GEIST_EXEC_DOCKER_IMAGE", "").strip() or DEFAULT_IMAGE,
-            network=_env_flag("GEIST_EXEC_DOCKER_NETWORK"),
-            workspace=workspace,
-            runtime_path=runtime_path,
-            runtime_preference=runtime_preference,
-            require_running_daemon=True,
-        )
-        logger.info("Auto-detected container execution backend (%s)", env.describe())
-        return env
+        else:
+            logger.info(
+                "Container runtime %s is not responding; falling back to local host execution",
+                runtime_path,
+            )
+        return LocalExecutionEnvironment(workdir=workspace)
 
-    workspace = configured_workspace_root()
     if backend in ("docker", "podman"):
         runtime_preference = os.getenv("GEIST_EXEC_RUNTIME", "").strip() or None
         if backend == "podman" and runtime_preference is None:
