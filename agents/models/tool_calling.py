@@ -176,6 +176,7 @@ class ToolContext:
     coding_workspace_id: str | None = None
     cancellation: threading.Event | None = None
     invocation_approval: InvocationApproval | None = None
+    operator_capabilities: frozenset[str] = frozenset()
 
 
 class InvocationApproval:
