@@ -409,8 +409,28 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
   const [steeringStatus, setSteeringStatus] = useState<string | null>(null);
   const [isSteering, setIsSteering] = useState(false);
   const instructionSequenceRef = useRef(0);
+  const pendingTextRef = useRef('');
+  const textFrameRef = useRef<number | null>(null);
+
+  const clearPendingText = () => {
+    if (textFrameRef.current !== null) window.cancelAnimationFrame(textFrameRef.current);
+    textFrameRef.current = null;
+    pendingTextRef.current = '';
+  };
+  const flushPendingText = () => {
+    const text = pendingTextRef.current;
+    clearPendingText();
+    if (text) dispatch({ type: 'TEXT_DELTA', text });
+  };
+  const queueText = (text: string) => {
+    pendingTextRef.current += text;
+    if (textFrameRef.current === null) {
+      textFrameRef.current = window.requestAnimationFrame(flushPendingText);
+    }
+  };
 
   useEffect(() => () => {
+    clearPendingText();
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
   }, []);
@@ -484,18 +504,23 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
     userSettings?.default_local_model,
   ]);
 
-  const handleSseEvent = (eventBlock: string, turnPrompt: string): string | null => {
+  const handleSseEvent = (
+    eventBlock: string,
+    turnPrompt: string,
+    onFinal?: (response: CompleteTextResponse) => void,
+  ): string | null => {
     const parsedEvent = parseSseEventBlock(eventBlock);
     if (!parsedEvent) return null;
 
     const { event, data } = parsedEvent;
+    if (event !== 'delta') flushPendingText();
     if (event === 'run_started' && isRecord(data) && typeof data.run_id === 'string') {
       const chatId = typeof data.chat_id === 'number' ? data.chat_id : null;
       activeRunIdRef.current = data.run_id;
       if (chatId !== null) setStateChatId(chatId);
       dispatch({ type: 'RUN_STARTED', runId: data.run_id, chatId });
     } else if (event === 'delta' && isRecord(data)) {
-      dispatch({ type: 'TEXT_DELTA', text: typeof data.text === 'string' ? data.text : '' });
+      queueText(typeof data.text === 'string' ? data.text : '');
     } else if (event === 'tool_call' && isRecord(data) && typeof data.id === 'string') {
       dispatch({ type: 'TOOL_UPSERT', toolCall: data as unknown as ToolCallUpdate });
     } else if (event === 'artifact' && isRecord(data) && typeof data.id === 'string') {
@@ -512,6 +537,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
       dispatch({ type: 'USER_INSTRUCTION', instruction: data as unknown as UserInstruction });
     } else if (event === 'final' && isRecord(data)) {
       const response = data as unknown as CompleteTextResponse;
+      onFinal?.(response);
       if (typeof response.run_id === 'string') {
         activeRunIdRef.current = response.run_id;
       }
@@ -567,10 +593,19 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
       memory_mode: 'public' | 'private';
       folder_id: number | null;
     },
+    execution?: {
+      signal?: AbortSignal;
+      agenticMode?: boolean;
+      onFinal?: (response: CompleteTextResponse) => void;
+    },
   ) => {
+    if (execution?.signal?.aborted) return;
+    clearPendingText();
     abortControllerRef.current?.abort();
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
+    const abortFromCaller = () => abortController.abort();
+    execution?.signal?.addEventListener('abort', abortFromCaller, { once: true });
     activeRunIdRef.current = null;
 
     const currentChatId = chat_id === undefined ? state_chat_id : chat_id;
@@ -594,7 +629,12 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ prompt, ...params, ...memorySettings }),
+        body: JSON.stringify({
+          prompt,
+          ...params,
+          ...memorySettings,
+          ...(execution?.agenticMode === undefined ? {} : { agentic_mode: execution.agenticMode }),
+        }),
         signal: abortController.signal,
       });
 
@@ -612,6 +652,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
         dispatch({ type: 'FINAL', prompt, data });
         dispatch({ type: 'DONE', runId: data.run_id, chatId: data.chat_id });
         terminalEventSeen = true;
+        execution?.onFinal?.(data);
         return;
       }
 
@@ -631,7 +672,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
 
         for (const eventBlock of events) {
           if (!ownsStream()) return;
-          const handledEvent = handleSseEvent(eventBlock, prompt);
+          const handledEvent = handleSseEvent(eventBlock, prompt, execution?.onFinal);
           if (handledEvent && ['final', 'error', 'cancelled'].includes(handledEvent)) {
             terminalEventSeen = true;
           }
@@ -642,11 +683,12 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
       buffer += decoder.decode();
       if (buffer.trim()) {
         if (!ownsStream()) return;
-        const handledEvent = handleSseEvent(buffer, prompt);
+        const handledEvent = handleSseEvent(buffer, prompt, execution?.onFinal);
         if (handledEvent && ['final', 'error', 'cancelled'].includes(handledEvent)) {
           terminalEventSeen = true;
         }
       }
+      flushPendingText();
       if (!terminalEventSeen && ownsStream()) {
         dispatch({
           type: 'ERROR',
@@ -657,6 +699,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
       if (abortControllerRef.current !== abortController) {
         return;
       }
+      flushPendingText();
       if ((err as { name?: string })?.name === 'AbortError') {
         dispatch({ type: 'CANCELLED' });
       } else {
@@ -666,6 +709,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
         });
       }
     } finally {
+      execution?.signal?.removeEventListener('abort', abortFromCaller);
       if (abortControllerRef.current === abortController) {
         abortControllerRef.current = null;
         dispatch({ type: 'STREAM_CLOSED' });
@@ -707,6 +751,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
   };
 
   const cancelGeneration = async () => {
+    flushPendingText();
     const runId = activeRunIdRef.current;
     if (!runId) {
       abortControllerRef.current?.abort();
@@ -732,6 +777,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
         });
         return;
       }
+      flushPendingText();
       abortControllerRef.current?.abort();
       dispatch({ type: 'CANCELLED' });
     } catch (error) {
@@ -747,6 +793,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
   };
 
   const resetChatSession = () => {
+    clearPendingText();
     const runId = activeRunIdRef.current;
     if (runId) {
       void fetch(`/agent/runs/${encodeURIComponent(runId)}/cancel`, {

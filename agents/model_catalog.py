@@ -142,6 +142,22 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note="Use non-thinking mode for lower latency when reasoning is unnecessary.",
     ),
     ModelSpec(
+        "mlabonne/Qwen3-4B-abliterated",
+        "Qwen 3 4B Abliterated (Local)",
+        "qwen",
+        context_window=40960,
+        max_output_tokens=8192,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="4.51.0",
+        parameter_count="4B",
+        performance_note=(
+            "Abliterated Qwen 3 4B with refusal directions removed (Apache-2.0). "
+            "Curated Q4_K_M GGUF via llama.cpp; use non-thinking mode for lower "
+            "latency when reasoning is unnecessary."
+        ),
+    ),
+    ModelSpec(
         "Qwen/Qwen3-8B",
         "Qwen 3 8B (Local)",
         "qwen",
@@ -152,6 +168,21 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         min_transformers_version="4.51.0",
         parameter_count="8B",
         performance_note="Use 4-bit weights and non-thinking mode for lower local latency.",
+    ),
+    ModelSpec(
+        "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        "Qwen 3 8B Abliterated v2 (Local)",
+        "qwen",
+        context_window=40960,
+        max_output_tokens=8192,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="4.51.0",
+        parameter_count="8B",
+        performance_note=(
+            "Abliterated Qwen 3 8B with refusal directions removed (Apache-2.0). "
+            "Use 4-bit MLX MXFP4 or Q4_K_M GGUF weights and non-thinking mode for lower local latency."
+        ),
     ),
     ModelSpec(
         "Qwen/Qwen3.8-27B",
@@ -168,6 +199,58 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "Text-only local inference on Apple Silicon using the curated "
             "mlx-community/Qwen3.8-27B-4bit snapshot; configured output "
             "ceiling of 131,072 tokens (full-length runs not yet qualified)."
+        ),
+    ),
+    ModelSpec(
+        "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+        "Qwen 3.8 27B Abliterated (Local, MLX 4-bit)",
+        "qwen",
+        backend="mlx_llama",
+        context_window=262144,
+        max_output_tokens=131072,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="5.8.0",
+        parameter_count="27B",
+        performance_note=(
+            "Abliterated Qwen 3.8 27B with refusal directions removed (Apache-2.0). "
+            "Text-only local inference on Apple Silicon using the curated 4-bit MLX "
+            "snapshot, or Q4_K_M GGUF via llama.cpp."
+        ),
+    ),
+    ModelSpec(
+        "thinkingmachines/Inkling-2-Mini",
+        "Inkling 2 Mini (Local, MLX)",
+        "inkling",
+        backend="mlx_llama",
+        context_window=1048576,
+        max_output_tokens=16384,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        recommended=True,
+        parameter_count="26.4B",
+        activated_parameters="3.4B",
+        performance_note=(
+            "Looped 24-layer (48-visit) MoE for Apple Silicon (32 GB+ unified memory). "
+            "Runs the official NVFP4/MXFP8 checkpoint or mlx-community/Inkling-2-Mini-4bit "
+            "through Geist's in-repo MLX implementation."
+        ),
+    ),
+    ModelSpec(
+        "OpenUncensored/Inkling-2-Mini-Uncensored",
+        "Inkling 2 Mini Uncensored (Local, MLX)",
+        "inkling",
+        backend="mlx_llama",
+        context_window=1048576,
+        max_output_tokens=16384,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        parameter_count="26.4B",
+        activated_parameters="3.4B",
+        performance_note=(
+            "Abliterated Inkling 2 Mini with refusal directions removed (Apache-2.0). "
+            "Looped 24-layer (48-visit) MoE for Apple Silicon (32 GB+ unified memory) "
+            "through Geist's in-repo MLX implementation."
         ),
     ),
     ModelSpec(
@@ -305,6 +388,158 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note=(
             "Hosted through OpenRouter; mandatory reasoning defaults to high. "
             "Enable OpenRouter ZDR routing before sending confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "x-ai/grok-4.7",
+        "Grok 4.7",
+        "grok",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=500000,
+        max_output_tokens=450000,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n", "frequency_penalty", "presence_penalty", "stop"),
+        mandatory_reasoning_effort="high",
+        local=False,
+        performance_note=(
+            "Hosted through OpenRouter with mandatory reasoning and native tools. "
+            "Enforce OpenRouter ZDR routing before sending confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "anthropic/claude-opus-5.5",
+        "Claude Opus 5.5",
+        "claude",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1000000,
+        max_output_tokens=128000,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=(
+            "n",
+            "temperature",
+            "top_p",
+            "frequency_penalty",
+            "presence_penalty",
+        ),
+        mandatory_reasoning_effort="high",
+        local=False,
+        performance_note=(
+            "Hosted through OpenRouter with mandatory reasoning and native tools. "
+            "Enforce OpenRouter ZDR routing before sending confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "anthropic/claude-sonnet-5.5",
+        "Claude Sonnet 5.5",
+        "claude",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1000000,
+        max_output_tokens=128000,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=(
+            "n",
+            "temperature",
+            "top_p",
+            "frequency_penalty",
+            "presence_penalty",
+        ),
+        mandatory_reasoning_effort="high",
+        local=False,
+        performance_note=(
+            "Hosted through OpenRouter with mandatory reasoning and native tools. "
+            "Enforce OpenRouter ZDR routing before sending confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "anthropic/claude-haiku-5.5",
+        "Claude Haiku 5.5",
+        "claude",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1000000,
+        max_output_tokens=128000,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=(
+            "n",
+            "temperature",
+            "top_p",
+            "frequency_penalty",
+            "presence_penalty",
+        ),
+        local=False,
+        performance_note=(
+            "Low-cost, high-throughput Claude route with optional adaptive reasoning "
+            "and native tools. Enforce OpenRouter ZDR routing before sending "
+            "confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "openai/gpt-6.1-terra",
+        "GPT-6.1 Terra",
+        "gpt",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1050000,
+        max_output_tokens=128000,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        unsupported_parameters=(
+            "n",
+            "temperature",
+            "top_p",
+            "frequency_penalty",
+            "presence_penalty",
+            "stop",
+        ),
+        aliases=("openai/gpt-6.1-terra-20261026",),
+        local=False,
+        performance_note=(
+            "Fast million-token OpenRouter route with optional reasoning, native tools, "
+            "and structured output. OpenAI retains prompts, while Azure provides a "
+            "zero-retention route; enforce OpenRouter ZDR before confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "particle-ai/particle-1",
+        "Particle-1",
+        "particle",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=131072,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        unsupported_parameters=("n",),
+        aliases=("particle-ai/particle-1-20261027",),
+        local=False,
+        performance_note=(
+            "Low-cost coding and data-analysis specialization with optional reasoning, "
+            "native tools, and best-effort schema-guided output. The current single "
+            "Particle route is ZDR-listed; enforce OpenRouter ZDR and re-check endpoint "
+            "policy before confidential workloads."
         ),
     ),
     # Heavyweight models are deliberately server-backed.
@@ -490,6 +725,49 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note="Hosted alternative to running the 31B Flash checkpoint on your own server.",
     ),
     ModelSpec(
+        "fireworks/ember-1",
+        "Fireworks Ember-1",
+        "ember",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=943718,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n",),
+        local=False,
+        performance_note=(
+            "Fireworks-hosted Kimi K3 specialization with optional reasoning, native "
+            "tools, and shorter reasoning traces. The current Fireworks route is zero "
+            "retention; re-check endpoint policy before confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "inclusionai/ling-3.1-flash",
+        "Ling 3.1 Flash",
+        "ling",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=262144,
+        max_output_tokens=32768,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=False,
+        parameter_count="560B",
+        activated_parameters="25B",
+        unsupported_parameters=("n",),
+        local=False,
+        performance_note=(
+            "Stable text-only OpenRouter route with optional reasoning and native tools. "
+            "The current single-provider Novita route is free and zero retention; "
+            "re-check pricing, availability, and endpoint policy before production use."
+        ),
+    ),
+    ModelSpec(
         "qwen/qwen3.8-max",
         "Qwen 3.8 Max",
         "qwen",
@@ -529,13 +807,13 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
-        "deepseek/deepseek-v4.1-flash",
-        "DeepSeek V4.1 Flash",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "DeepSeek V4.1 Flash 1017",
         "deepseek",
         provider="openrouter",
         backend="openai_compatible",
         context_window=1048576,
-        max_output_tokens=384000,
+        max_output_tokens=393216,
         supports_vision=True,
         supports_function_calling=True,
         supports_reasoning=True,
@@ -544,10 +822,12 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         unsupported_parameters=("n",),
         local=False,
         performance_note=(
-            "Stable multimodal OpenRouter route with optional reasoning. Default "
-            "routing can use DeepSeek's retaining/training endpoint; enforce "
-            "OpenRouter ZDR for confidential workloads."
+            "October 2026 stable snapshot with optional reasoning, native tools, "
+            "and stronger coding/agent results. Default routing can use DeepSeek's "
+            "retaining/training endpoint; enforce OpenRouter ZDR for confidential "
+            "workloads."
         ),
+        aliases=("deepseek/deepseek-v4.1-flash",),
     ),
     ModelSpec(
         "tencent/hy4-preview",
@@ -629,6 +909,72 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note=(
             "Low-cost Meta contributor tier with mandatory reasoning. Meta retains "
             "requests for 30 days; do not use for confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "meta/muse-wonder",
+        "Muse Wonder",
+        "muse",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=943718,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        unsupported_parameters=("n", "frequency_penalty", "presence_penalty", "stop"),
+        mandatory_reasoning_effort="medium",
+        local=False,
+        performance_note=(
+            "Stable Meta frontier model hosted through OpenRouter with mandatory "
+            "reasoning and native tools. Meta retains requests for 30 days and the "
+            "route is not ZDR-eligible; do not use for confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "meta/muse-spark-open",
+        "Muse Spark Open",
+        "muse",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=943718,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        parameter_count="816B",
+        activated_parameters="42B",
+        unsupported_parameters=("n",),
+        mandatory_reasoning_effort="medium",
+        local=False,
+        performance_note=(
+            "Stable open-weight coding and agent model hosted through OpenRouter with "
+            "mandatory reasoning, native tools, and multiple zero-retention routes. "
+            "Enforce OpenRouter ZDR routing before confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "meta/muse-spark-1.3-contributor",
+        "Muse Spark 1.3 Contributor",
+        "muse",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=943718,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        unsupported_parameters=("n", "frequency_penalty", "presence_penalty", "stop"),
+        mandatory_reasoning_effort="medium",
+        local=False,
+        performance_note=(
+            "Low-cost Meta contributor tier with mandatory reasoning. Prompts and "
+            "outputs may be used to improve Meta products, and Meta retains requests "
+            "for 30 days; do not use for confidential workloads."
         ),
     ),
     ModelSpec(
@@ -757,8 +1103,24 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
                 "at least 32B total parameters."
             ),
         )
+    curated_artifact_repos = {
+        "bartowski/mlabonne_qwen3-4b-abliterated-gguf": "mlabonne/Qwen3-4B-abliterated",
+        "mlx-community/qwen3-8b-abliterated-v2-mxfp4": "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        "mradermacher/huihui-qwen3-8b-abliterated-v2-gguf": (
+            "huihui-ai/Huihui-Qwen3-8B-abliterated-v2"
+        ),
+        "daguoagi/huihui-qwen3.8-27b-abliterated-mlx-4bit": (
+            "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+        ),
+        "mradermacher/huihui-qwen3.8-27b-abliterated-gguf": (
+            "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+        ),
+    }
+    if value in curated_artifact_repos:
+        return get_model_spec(curated_artifact_repos[value])
     prefix_map = (
         (("qwen/", "qwen", "deepseek-r1-distill-qwen"), "Qwen/Qwen3-4B"),
+        (("thinkingmachines/inkling", "inkling-2", "inkling2"), "thinkingmachines/Inkling-2-Mini"),
         (("mistralai/", "mistral", "mixtral"), "mistralai/Mistral-7B-Instruct-v0.3"),
         (("microsoft/phi", "phi-"), "microsoft/Phi-4-mini-instruct"),
         (("huggingfacetb/smollm", "smollm"), "HuggingFaceTB/SmolLM3-3B"),

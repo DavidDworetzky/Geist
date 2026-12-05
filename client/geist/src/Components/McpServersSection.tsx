@@ -1,9 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import SettingsSelect from './SettingsSelect';
 import SettingsToggle from './SettingsToggle';
+import McpOAuthAccount, { connectOAuth } from './McpOAuthAccount';
+import ProtonBridgeSetup from './ProtonBridgeSetup';
 import { McpCatalogueEntry, mcpCatalogue } from '../mcpCatalogue';
 import '../Tools.css';
 import {
+  ConnectorKind,
+  EmailConnectorProfile,
   McpServer,
   McpServerInput,
   McpTestResult,
@@ -21,8 +25,13 @@ interface FormState {
   command: string;
   args: string;
   env: string;
+  working_directory: string;
   url: string;
   headers: string;
+  connector_kind: ConnectorKind;
+  account_label: string;
+  recipient_allowlist: string;
+  max_writes_per_hour: string;
   timeout_seconds: string;
 }
 
@@ -32,8 +41,13 @@ const emptyForm: FormState = {
   command: '',
   args: '',
   env: '',
+  working_directory: '',
   url: '',
   headers: '',
+  connector_kind: 'custom',
+  account_label: '',
+  recipient_allowlist: '',
+  max_writes_per_hour: '20',
   timeout_seconds: '30',
 };
 
@@ -65,12 +79,19 @@ const formFromServer = (server: McpServer): FormState => ({
   command: server.command ?? '',
   args: (server.args || []).join('\n'),
   env: recordToLines(server.env || {}),
+  working_directory: server.working_directory ?? '',
   url: server.url ?? '',
   headers: recordToLines(server.headers || {}),
+  connector_kind: server.connector_kind ?? 'custom',
+  account_label: server.account_label ?? '',
+  recipient_allowlist: (server.recipient_allowlist || []).join('\n'),
+  max_writes_per_hour: String(server.max_writes_per_hour ?? 20),
   timeout_seconds: String(server.timeout_seconds),
 });
 
 const formFromCatalogue = (entry: McpCatalogueEntry): FormState => ({
+  ...emptyForm,
+  connector_kind: ({ gmail: 'gmail', 'google-workspace-mail': 'google_workspace', 'outlook-mail': 'outlook', 'proton-mail': 'proton' } as Record<string, ConnectorKind>)[entry.id] ?? 'custom',
   name: entry.id,
   transport: entry.transport,
   command: entry.command ?? '',
@@ -87,20 +108,28 @@ const inputFromForm = (form: FormState): McpServerInput => ({
   command: form.transport === 'stdio' ? form.command.trim() : null,
   args: form.transport === 'stdio' ? linesToList(form.args) : [],
   env: form.transport === 'stdio' ? linesToRecord(form.env) : {},
+  working_directory: form.transport === 'stdio' ? form.working_directory.trim() || null : null,
   url: form.transport === 'http' ? form.url.trim() : null,
   headers: form.transport === 'http' ? linesToRecord(form.headers) : {},
+  connector_kind: form.connector_kind,
+  account_label: form.account_label.trim() || null,
+  recipient_allowlist: linesToList(form.recipient_allowlist),
+  max_writes_per_hour: Number(form.max_writes_per_hour) || 20,
   timeout_seconds: Number(form.timeout_seconds) || 30,
 });
 
 const McpServersSection: React.FC = () => {
   const {
     servers,
+    connectorProfiles,
     loading,
     error,
     createServer,
+    createEmailConnector,
     updateServer,
     deleteServer,
     testServer,
+    refetch,
   } = useMcpServers();
 
   const [formOpen, setFormOpen] = useState(false);
@@ -140,6 +169,17 @@ const McpServersSection: React.FC = () => {
     setFormOpen(true);
   };
 
+  const openConnectorForm = (profile: EmailConnectorProfile) => {
+    setForm({
+      ...emptyForm,
+      connector_kind: profile.kind,
+      name: `${profile.kind}-mail`,
+    });
+    setEditingId(null);
+    setFormError(null);
+    setFormOpen(true);
+  };
+
   const openEditForm = (server: McpServer) => {
     setForm(formFromServer(server));
     setEditingId(server.mcp_server_id);
@@ -156,7 +196,7 @@ const McpServersSection: React.FC = () => {
     setFormError(null);
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (oauthProvider?: string) => {
     try {
       setSaving(true);
       setFormError(null);
@@ -170,10 +210,16 @@ const McpServersSection: React.FC = () => {
       if (input.transport === 'http' && !input.url) {
         throw new Error('Remote servers require a URL');
       }
-      if (editingId !== null) {
-        await updateServer(editingId, input);
-      } else {
-        await createServer(input);
+      const { connector_kind, ...update } = input;
+      const saved = editingId !== null
+        ? await updateServer(editingId, update)
+        : input.connector_kind !== 'custom'
+          ? await createEmailConnector(input)
+          : await createServer(input);
+      if (oauthProvider) {
+        setEditingId(saved.mcp_server_id);
+        await connectOAuth(saved.mcp_server_id, oauthProvider);
+        return;
       }
       closeForm();
     } catch (err) {
@@ -283,8 +329,32 @@ const McpServersSection: React.FC = () => {
           })}
         </div>
       </div>
+      {connectorProfiles.length > 0 && (
+        <div className="settings-field">
+          <span className="settings-label">Email connector profiles</span>
+          <p className="settings-description">
+            Geist stores the account policy and launch settings. Install and vet the MCP server
+            separately; email connectors remain disabled until security inspection is configured.
+          </p>
+          <div className="mcp-server-actions">
+            {connectorProfiles.map((profile) => (
+              <button
+                className="button button-small"
+                key={profile.kind}
+                type="button"
+                onClick={() => openConnectorForm(profile)}
+              >
+                Add {profile.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {error && <div className="notice notice-error">{error}</div>}
+      {new URLSearchParams(window.location.search).get('mcp_oauth') === 'connected' && (
+        <p role="status" className="notice notice-success">Account authorization completed. Test your MCP server before enabling its tools.</p>
+      )}
       {formError && !formOpen && <div className="notice notice-error">{formError}</div>}
 
       {loading ? (
@@ -301,6 +371,9 @@ const McpServersSection: React.FC = () => {
                   <div className="mcp-server-copy">
                     <span className="settings-label">{server.name}</span>
                     <p className="settings-description">
+                      {server.connector_kind && server.connector_kind !== 'custom'
+                        ? `${server.connector_kind.replace('_', ' ')} · ${server.account_label || 'account not labeled'} · `
+                        : ''}
                       {server.transport === 'stdio'
                         ? `${server.command ?? ''} ${(server.args || []).join(' ')}`.trim()
                         : server.url}
@@ -335,8 +408,11 @@ const McpServersSection: React.FC = () => {
                   label="Enabled"
                   checked={server.enabled}
                   onChange={(checked) => void handleToggleEnabled(server, checked)}
-                  description="Only enabled servers expose tools to chat."
+                  description={server.security_required
+                    ? 'Email connectors require the Security stack before they can expose tools.'
+                    : 'Only enabled servers expose tools to chat.'}
                 />
+                {server.transport === 'http' && <McpOAuthAccount serverId={server.mcp_server_id} onChange={refetch} />}
                 {testResult && (
                   <div
                     className={`notice ${testResult.ok ? 'notice-success' : 'notice-error'}`}
@@ -391,6 +467,7 @@ const McpServersSection: React.FC = () => {
           )}
 
           {formError && <div className="notice notice-error">{formError}</div>}
+          {selectedCatalogueEntry?.id === 'proton-mail' && <ProtonBridgeSetup />}
 
           <div className="settings-field">
             <label className="settings-label" htmlFor="mcp-name">Name</label>
@@ -406,6 +483,48 @@ const McpServersSection: React.FC = () => {
               onChange={(e) => updateForm('name', e.target.value)}
             />
           </div>
+
+          {form.connector_kind !== 'custom' && (
+            <>
+              <div className="settings-field">
+                <label className="settings-label" htmlFor="mcp-account-label">Account</label>
+                <input
+                  id="mcp-account-label"
+                  className="form-control"
+                  type="text"
+                  placeholder="name@example.com"
+                  value={form.account_label}
+                  onChange={(e) => updateForm('account_label', e.target.value)}
+                />
+              </div>
+              <div className="settings-field">
+                <label className="settings-label" htmlFor="mcp-recipients">
+                  Allowed recipients (one address per line)
+                </label>
+                <textarea
+                  id="mcp-recipients"
+                  className="form-control"
+                  rows={3}
+                  value={form.recipient_allowlist}
+                  onChange={(e) => updateForm('recipient_allowlist', e.target.value)}
+                />
+              </div>
+              <div className="settings-field">
+                <label className="settings-label" htmlFor="mcp-rate-limit">
+                  Maximum writes per hour
+                </label>
+                <input
+                  id="mcp-rate-limit"
+                  className="form-control"
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={form.max_writes_per_hour}
+                  onChange={(e) => updateForm('max_writes_per_hour', e.target.value)}
+                />
+              </div>
+            </>
+          )}
 
           <SettingsSelect
             label="Transport"
@@ -426,6 +545,18 @@ const McpServersSection: React.FC = () => {
                   placeholder="npx"
                   value={form.command}
                   onChange={(e) => updateForm('command', e.target.value)}
+                />
+              </div>
+              <div className="settings-field">
+                <label className="settings-label" htmlFor="mcp-working-directory">
+                  Working directory (optional)
+                </label>
+                <input
+                  id="mcp-working-directory"
+                  className="form-control"
+                  type="text"
+                  value={form.working_directory}
+                  onChange={(e) => updateForm('working_directory', e.target.value)}
                 />
               </div>
               <div className="settings-field">
@@ -495,6 +626,12 @@ const McpServersSection: React.FC = () => {
           </div>
 
           <div className="mcp-server-actions">
+            {selectedCatalogueEntry?.oauthProvider && (
+              <button className="button" type="button" disabled={saving}
+                onClick={() => void handleSubmit(selectedCatalogueEntry.oauthProvider)}>
+                {saving ? 'Connecting...' : `Save and connect with ${selectedCatalogueEntry.oauthLabel ?? 'Google'}`}
+              </button>
+            )}
             <button className="button" type="button" disabled={saving} onClick={() => void handleSubmit()}>
               {saving ? 'Saving...' : editingId !== null ? 'Save Server' : 'Add Server'}
             </button>

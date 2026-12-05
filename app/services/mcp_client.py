@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -108,12 +108,14 @@ class McpServerConfig:
     command: str | None = None
     args: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
+    working_directory: str | None = None
     url: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
     timeout_seconds: float = 30.0
     cwd: str | None = None
     plugin_root: str | None = None
     plugin_data_dir: str | None = None
+    oauth_workspace_id: int | None = None
 
     @property
     def fingerprint(self) -> str:
@@ -123,11 +125,13 @@ class McpServerConfig:
                 "command": self.command,
                 "args": list(self.args),
                 "env": self.env,
+                "working_directory": self.working_directory,
                 "url": self.url,
                 "headers": self.headers,
                 "cwd": self.cwd,
                 "plugin_root": self.plugin_root,
                 "plugin_data_dir": self.plugin_data_dir,
+                "oauth_workspace_id": self.oauth_workspace_id,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -161,7 +165,7 @@ class _StdioTransport:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=environment,
-                cwd=config.cwd,
+                cwd=config.working_directory or config.cwd,
                 text=True,
                 bufsize=1,
             )
@@ -318,6 +322,7 @@ class _HttpTransport:
         ):
             raise McpError(f"MCP server '{config.name}' has an invalid HTTP URL")
         self._url = config.url
+        self._oauth_managed = config.oauth_workspace_id is not None
         self._session = requests.Session()
         configured_headers = {
             name: value
@@ -397,6 +402,12 @@ class _HttpTransport:
             response.close()
             raise McpError("MCP server redirects are not allowed")
         if response.status_code >= 400:
+            if self._oauth_managed:
+                status_code = response.status_code
+                response.close()
+                raise McpError(
+                    f"MCP server returned HTTP {status_code}; check account authorization and provider access"
+                )
             body = self._read_bounded_body(response)[:500]
             response.close()
             raise McpError(f"MCP server returned HTTP {response.status_code}: {body}")
@@ -538,12 +549,21 @@ class McpConnection:
         *,
         deadline: float | None = None,
         cancellation: threading.Event | None = None,
+        idempotency_key: str | None = None,
     ) -> str:
         deadline = deadline or (time.monotonic() + self.config.timeout_seconds)
         with self._operation_lock:
             result = self._transport.request(
                 "tools/call",
-                {"name": name, "arguments": arguments},
+                {
+                    "name": name,
+                    "arguments": arguments,
+                    **(
+                        {"_meta": {"geist/idempotencyKey": idempotency_key}}
+                        if idempotency_key
+                        else {}
+                    ),
+                },
                 timeout=_remaining_seconds(deadline, "tools/call"),
                 cancellation=cancellation,
             )
@@ -586,6 +606,26 @@ class McpClientManager:
         deadline: float | None = None,
     ) -> McpConnection:
         deadline = deadline or (time.monotonic() + config.timeout_seconds)
+        if config.oauth_workspace_id is not None:
+            from app.services.mcp_oauth import access_token
+            from app.services.mcp_oauth_providers import OAuthError
+            from app.services.mcp_oauth_store import CredentialStoreError
+
+            try:
+                token = access_token(
+                    config.server_id,
+                    config.oauth_workspace_id,
+                    config.url or "",
+                    timeout_seconds=_remaining_seconds(deadline, "authorization"),
+                )
+            except (OAuthError, CredentialStoreError) as error:
+                raise McpError(str(error)) from error
+            headers = {
+                key: value
+                for key, value in config.headers.items()
+                if key.lower() != "authorization"
+            }
+            config = replace(config, headers={**headers, "Authorization": f"Bearer {token}"})
         while True:
             stale_connection: McpConnection | None = None
             with self._lock:
@@ -663,6 +703,7 @@ class McpClientManager:
         arguments: dict[str, Any],
         *,
         cancellation: threading.Event | None = None,
+        idempotency_key: str | None = None,
     ) -> str:
         deadline = time.monotonic() + config.timeout_seconds
         try:
@@ -671,6 +712,7 @@ class McpClientManager:
                 arguments,
                 deadline=deadline,
                 cancellation=cancellation,
+                idempotency_key=idempotency_key,
             )
         except McpError:
             self.invalidate(config.server_id)
