@@ -201,6 +201,74 @@ describe('McpServersSection', () => {
     expect(payload.name).toBe('updated-server');
   });
 
+  it('edits a managed Proton server with saved credentials and supports dry-run testing', async () => {
+    const managedProton = {
+      ...stdioServer,
+      mcp_server_id: 9,
+      name: 'proton-mail',
+      connector_kind: 'proton',
+      account_label: 'me@example.test',
+      managed_email: {
+        host: '127.0.0.1',
+        imap_port: 1143,
+        smtp_port: 1025,
+        imap_security: 'starttls',
+        smtp_security: 'starttls',
+        username: 'me@example.test',
+        sender: 'me@example.test',
+        certificate: 'synthetic-cert',
+      },
+    };
+    const fetchMock = jest.fn((url: string, options?: RequestInit) => {
+      if (url.endsWith('/email-connectors/profiles')) return jsonResponse([]);
+      if (url === '/api/v1/mcp/proton-bridge/9/test' && options?.method === 'POST') {
+        return jsonResponse({ ok: true });
+      }
+      if (url === '/api/v1/mcp/proton-bridge/9' && options?.method === 'PUT') {
+        return jsonResponse(managedProton);
+      }
+      return jsonResponse([managedProton]);
+    });
+    global.fetch = fetchMock as any;
+    render(<McpServersSection />);
+    await screen.findByText('proton-mail');
+    fireEvent.click(screen.getByText('Edit'));
+    const testButton = screen.getByRole('button', { name: 'Test connection' });
+    expect(testButton).toBeEnabled();
+    fireEvent.click(testButton);
+    expect(await screen.findByRole('status')).toHaveTextContent('No email was sent');
+    fireEvent.submit(screen.getByRole('form', { name: 'Proton Bridge connection' }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/v1/mcp/proton-bridge/9',
+        expect.objectContaining({ method: 'PUT' })
+      );
+    });
+    const [, putOptions] = fetchMock.mock.calls.find(
+      ([url, opts]: [string, RequestInit?]) =>
+        url === '/api/v1/mcp/proton-bridge/9' && opts?.method === 'PUT'
+    )!;
+    expect(JSON.parse((putOptions as RequestInit).body as string).password).toBeNull();
+  });
+
+  it('explains migration to the bundled connector when editing a legacy Proton server', async () => {
+    const legacyProton = {
+      ...stdioServer,
+      mcp_server_id: 10,
+      name: 'legacy-proton',
+      connector_kind: 'proton',
+      managed_email: null,
+    };
+    global.fetch = jest.fn((url: string) =>
+      url.endsWith('/email-connectors/profiles') ? jsonResponse([]) : jsonResponse([legacyProton])
+    ) as any;
+    render(<McpServersSection />);
+    await screen.findByText('legacy-proton');
+    fireEvent.click(screen.getByText('Edit'));
+    expect(screen.getByText(/switch this legacy Proton connector/i)).toBeInTheDocument();
+    expect(screen.getByLabelText('Bridge password')).toBeRequired();
+  });
+
   it('requires a command before submitting a stdio server', async () => {
     global.fetch = jest.fn(() => jsonResponse([])) as any;
 

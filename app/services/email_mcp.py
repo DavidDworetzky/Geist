@@ -268,8 +268,9 @@ class MailClient:
             raw = next((row[1] for row in rows if isinstance(row, tuple)), None)
             if raw is None:
                 raise EmailError("Message not found")
-            if len(raw) > MAX_MESSAGE_BYTES:
-                raise EmailError("Message exceeds the supported 512 KB reading limit")
+            source_truncated = len(raw) > MAX_MESSAGE_BYTES
+            if source_truncated:
+                raw = raw[:MAX_MESSAGE_BYTES]
             message = cast(EmailMessage, BytesParser(policy=email.policy.default).parsebytes(raw))
             part = message.get_body(preferencelist=("plain", "html"))
             body = part.get_content() if part else ""
@@ -289,7 +290,7 @@ class MailClient:
                 "subject": str(message.get("Subject", ""))[:2000],
                 "date": str(message.get("Date", ""))[:200],
                 "body": str(body)[:20000],
-                "truncated": len(str(body)) > 20000,
+                "truncated": source_truncated or len(str(body)) > 20000,
                 "attachments": attachments,
             }
 

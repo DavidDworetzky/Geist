@@ -33,3 +33,10 @@ it('shows connection failures and keeps the form editable', async () => {
   expect(onSaved).not.toHaveBeenCalled();
   expect(screen.getByLabelText('Bridge username')).toBeEnabled();
 });
+
+it('treats an explicit ok: false response as a failure even on HTTP 200', async () => {
+  global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: false, error: 'Bridge rejected login' }) });
+  render(<ProtonBridgeSetup onSaved={jest.fn()} onCancel={() => {}} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Bridge rejected login');
+});

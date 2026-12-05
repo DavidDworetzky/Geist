@@ -18,4 +18,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_column("mcp_server", "managed_email")
+    with op.batch_alter_table("mcp_server") as batch_op:
+        batch_op.drop_column("managed_email")

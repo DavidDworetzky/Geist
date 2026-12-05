@@ -455,13 +455,22 @@ async def delete_server(
             from app.services.mcp_oauth import disconnect
 
             await run_in_threadpool(disconnect, server)
-        if server.managed_email:
-            from app.services.email_credentials import credentials
-
-            await run_in_threadpool(credentials, server.managed_email["credential_id"], delete=True)
         if not delete_mcp_server(mcp_server_id, workspace_id=operator.workspace_id):
             raise HTTPException(status_code=404, detail="MCP server not found")
         _invalidate(mcp_server_id)
+        if server.managed_email:
+            from app.services.email_credentials import credentials
+
+            try:
+                await run_in_threadpool(
+                    credentials, server.managed_email["credential_id"], delete=True
+                )
+            except EmailCredentialError as error:
+                logger.warning(
+                    "Deleted MCP server %s, but could not remove its OS credential: %s",
+                    mcp_server_id,
+                    error,
+                )
     except HTTPException:
         raise
     except Exception as e:
@@ -538,6 +547,24 @@ async def test_proton_bridge(
     _require_local_bridge(operator)
     try:
         settings = await run_in_threadpool(connection_settings, request)
+        await run_in_threadpool(test_connection, settings)
+    except (EmailError, EmailCredentialError) as error:
+        raise HTTPException(400, str(error)) from error
+    return {"ok": True}
+
+
+@router.post("/proton-bridge/{mcp_server_id}/test")
+async def test_saved_proton_bridge(
+    mcp_server_id: int,
+    request: ProtonBridgeRequest,
+    operator: OperatorPrincipal = Depends(_require_tools_operator),
+):
+    _require_local_bridge(operator)
+    existing = _owned_server_or_404(mcp_server_id, operator.workspace_id)
+    if existing.connector_kind != "proton":
+        raise HTTPException(409, "Only Proton connections can use Bridge setup")
+    try:
+        settings = await run_in_threadpool(connection_settings, request, existing)
         await run_in_threadpool(test_connection, settings)
     except (EmailError, EmailCredentialError) as error:
         raise HTTPException(400, str(error)) from error

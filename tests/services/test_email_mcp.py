@@ -134,3 +134,28 @@ def test_unicode_message_survives_stdio_result_limit(tmp_path, monkeypatch):
             assert result["body"] == "字" * 20000
         finally:
             connection.close()
+
+
+def test_read_message_truncates_large_attachment_instead_of_failing(tmp_path):
+    from email.message import EmailMessage
+
+    msg = EmailMessage()
+    msg["From"] = "alice@example.test"
+    msg["To"] = "test@example.test"
+    msg["Subject"] = "Quarterly report"
+    msg.set_content("See attached report.")
+    msg.add_attachment(
+        b"%PDF-1.4\n" + (b"x" * (600 * 1024)),
+        maintype="application",
+        subtype="pdf",
+        filename="report.pdf",
+    )
+    with bridge_fixture(tmp_path) as (settings, state):
+        state["raw_message"] = msg.as_bytes()
+        result = MailClient(settings).call("read_message", {"uid": 42, "uid_validity": 123})
+        assert result["subject"] == "Quarterly report"
+        assert "See attached report." in result["body"]
+        assert result["truncated"] is True
+        assert result["attachments"] == [
+            {"filename": "report.pdf", "content_type": "application/pdf"}
+        ]

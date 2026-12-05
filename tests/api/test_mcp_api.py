@@ -553,3 +553,62 @@ def test_bridge_edit_preserves_send_history(
             assert len(state["messages"]) == 1
         finally:
             connection.close()
+
+
+def test_delete_managed_bridge_succeeds_when_keychain_delete_fails(
+    mcp_client, bridge_store, monkeypatch
+):
+    from app.services import email_credentials
+    from app.services.email_credentials import EmailCredentialError
+
+    payload = {
+        "name": "delete-resilient",
+        "username": "user@example.com",
+        "sender": "user@example.com",
+        "password": "synthetic-bridge-password",
+        "certificate": "synthetic-public-cert",
+    }
+    created = mcp_client.post("/api/v1/mcp/proton-bridge", json=payload)
+    assert created.status_code == 201, created.text
+    server_id = created.json()["mcp_server_id"]
+
+    def failing_credentials(reference, password=None, *, delete=False):
+        if delete:
+            raise EmailCredentialError("Keychain unavailable")
+        return bridge_store[reference]
+
+    monkeypatch.setattr(email_credentials, "credentials", failing_credentials)
+    response = mcp_client.delete(f"/api/v1/mcp/servers/{server_id}")
+    assert response.status_code == 204
+    assert get_mcp_server(server_id) is None
+
+
+def test_saved_bridge_can_be_tested_without_reentering_password(
+    mcp_client, bridge_store, monkeypatch
+):
+    from app.services import proton_bridge
+
+    tested_passwords: list[str] = []
+    monkeypatch.setattr(
+        proton_bridge,
+        "test_connection",
+        lambda settings: tested_passwords.append(settings["password"]),
+    )
+    payload = {
+        "name": "dry-run-edit",
+        "username": "user@example.com",
+        "sender": "user@example.com",
+        "password": "synthetic-bridge-password",
+        "certificate": "synthetic-public-cert",
+    }
+    created = mcp_client.post("/api/v1/mcp/proton-bridge", json=payload)
+    assert created.status_code == 201, created.text
+    server_id = created.json()["mcp_server_id"]
+
+    tested = mcp_client.post(
+        f"/api/v1/mcp/proton-bridge/{server_id}/test",
+        json={**payload, "password": None, "imap_port": 2143},
+    )
+    assert tested.status_code == 200, tested.text
+    assert tested.json() == {"ok": True}
+    assert tested_passwords == [payload["password"], payload["password"]]
