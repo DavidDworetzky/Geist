@@ -131,9 +131,34 @@ class RunControlRegistry:
             )
         return cancellation
 
+    def active_run_id(self, chat_id: int, *, workspace_id: int) -> str | None:
+        with self._lock:
+            for run_id, control in self._runs.items():
+                if (
+                    control.chat_id == chat_id
+                    and control.workspace_id == workspace_id
+                    and control.accepting_input
+                    and not control.cancellation.is_set()
+                ):
+                    return run_id
+            return None
+
+    def chat_id_for_run(self, run_id: str, *, workspace_id: int) -> int | None:
+        with self._lock:
+            control = self._runs.get(run_id)
+            if control is None or control.workspace_id != workspace_id:
+                return None
+            return control.chat_id
+
     def enqueue(
-        self, run_id: str, workspace_id: int, instruction_id: str, text: str
-    ) -> dict[str, str] | None:
+        self,
+        run_id: str,
+        workspace_id: int,
+        instruction_id: str,
+        text: str,
+        *,
+        author: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
             control = self._runs.get(run_id)
         if control is None or control.workspace_id != workspace_id:
@@ -156,7 +181,13 @@ class RunControlRegistry:
                         "Too many queued instructions; wait for the agent to read them."
                     )
                 control.pending_accepts += 1
-            instruction = {"id": instruction_id, "text": text, "status": "queued"}
+            instruction: dict[str, Any] = {
+                "id": instruction_id,
+                "text": text,
+                "status": "queued",
+            }
+            if author:
+                instruction["author"] = dict(author)
             try:
                 if control.on_instruction:
                     control.on_instruction(instruction)
@@ -574,7 +605,11 @@ class ChatOrchestrator:
         agentic_mode: bool = False,
         yield_approval_wait: bool = False,
         cancellation: threading.Event | None = None,
+        author: dict[str, str] | None = None,
+        shared_chat: bool = False,
     ) -> Iterator[ChatStreamEvent]:
+        if shared_chat:
+            memory_enabled = False
         conversation = ConversationState(chat_id=chat_id, user_id=workspace_id)
         conversation.add_system_prompt(system_prompt)
         if chat_id is not None:
@@ -608,6 +643,9 @@ class ChatOrchestrator:
             permission_mode=permissions.mode,
             always_allow_tools=frozenset(permissions.always_allow),
             agentic_mode=goal_loop_enabled,
+            actor_sub=author.get("sub") if author else None,
+            actor_name=author.get("display_name") if author else None,
+            shared_chat=shared_chat,
         )
         runtime: GoalRuntime | None = None
         run_instructions: list[dict[str, str]] = []
@@ -642,6 +680,8 @@ class ChatOrchestrator:
                 snapshot["memory_mode"] = memory_mode
                 snapshot["folder_id"] = folder_id
                 snapshot["orchestration"] = runtime.snapshot() if runtime is not None else None
+                if author:
+                    snapshot["author"] = dict(author)
                 snapshot["instructions"] = list(run_instructions)
                 snapshot["artifacts"] = [
                     self._artifact_for_history(artifact) for artifact in list(run.artifacts)
