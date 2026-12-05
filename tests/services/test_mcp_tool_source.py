@@ -326,7 +326,7 @@ def test_invalidation_discards_in_flight_discovery():
     assert source.definitions(_context()) == []
 
 
-def test_quota_is_reserved_only_for_approved_valid_unique_dispatches(monkeypatch):
+def test_quota_is_reserved_only_for_approved_valid_unique_dispatches(monkeypatch, caplog):
     from types import SimpleNamespace
 
     from app.services.mcp_client import McpClientManager
@@ -354,11 +354,15 @@ def test_quota_is_reserved_only_for_approved_valid_unique_dispatches(monkeypatch
     assert registry.execute(call, _approved_context(call)).succeeded
     assert len(calls) == 1
     another = ToolCall.create("mcp.fake.echo", {"text": "different"})
-    assert not registry.execute(another, _approved_context(another)).succeeded
+    caplog.clear()
+    blocked = registry.execute(another, _approved_context(another))
+    assert not blocked.succeeded
+    assert blocked.error == "tool_execution_failed"
+    assert "write_rate_limit" in caplog.text
     assert len(calls) == 1
 
 
-def test_failed_dispatch_releases_its_own_quota_reservation(monkeypatch):
+def test_failed_dispatch_releases_its_own_quota_reservation(monkeypatch, caplog):
     from types import SimpleNamespace
 
     from app.services.mcp_client import McpClientManager
@@ -381,7 +385,11 @@ def test_failed_dispatch_releases_its_own_quota_reservation(monkeypatch):
     registry = ToolRegistry()
     registry.add_source(McpToolSource(manager, servers_loader=lambda user_id: [server]))
     call = ToolCall.create("mcp.fake.echo", {"text": "hello"})
-    assert not registry.execute(call, _approved_context(call)).succeeded
+    caplog.clear()
+    failed = registry.execute(call, _approved_context(call))
+    assert not failed.succeeded
+    assert failed.error == "tool_execution_failed"
+    assert "McpError: failed" in caplog.text
     assert registry.execute(call, _approved_context(call)).succeeded
     assert len(calls) == 2
 

@@ -86,9 +86,10 @@ def safe_text(value: str) -> str:
     parser = _SafeTextParser()
     try:
         parser.feed(value)
+        parser.close()
         text = "".join(parser.parts)
     except Exception:
-        text = value
+        return ""
     return re.sub(r"[ \t]+", " ", re.sub(r"\n{3,}", "\n\n", text)).strip()
 
 
@@ -180,8 +181,16 @@ class McpWritePolicy:
         self._lock = threading.Lock()
         self._writes: dict[tuple[int, int], deque[tuple[float, str]]] = defaultdict(deque)
 
+    _MAX_RECIPIENT_DEPTH = 16
+
     @staticmethod
-    def _recipients(arguments: Any, recipient_field: bool = False) -> set[str]:
+    def _recipients(
+        arguments: Any,
+        recipient_field: bool = False,
+        depth: int = 0,
+    ) -> set[str]:
+        if depth >= McpWritePolicy._MAX_RECIPIENT_DEPTH:
+            return {"<unknown recipient>"}
         recipients: set[str] = set()
         if isinstance(arguments, dict):
             if recipient_field and not any(
@@ -195,10 +204,10 @@ class McpWritePolicy:
                 nested = normalized in _RECIPIENT_KEYS or (
                     recipient_field and normalized in {"emailaddress", "address"}
                 )
-                recipients.update(McpWritePolicy._recipients(value, nested))
+                recipients.update(McpWritePolicy._recipients(value, nested, depth + 1))
         elif isinstance(arguments, list):
             for value in arguments:
-                recipients.update(McpWritePolicy._recipients(value, recipient_field))
+                recipients.update(McpWritePolicy._recipients(value, recipient_field, depth + 1))
         elif recipient_field and isinstance(arguments, str):
             for address in re.split(r"[,;\s]+", arguments):
                 if address:
@@ -320,10 +329,13 @@ class McpSecurityInspector:
         categories = value.get("categories")
         normalized_safe_text = value.get("safe_text")
         if (
-            verdict not in _VERDICTS
+            not isinstance(verdict, str)
+            or verdict not in _VERDICTS
             or not isinstance(reason, str)
             or not isinstance(categories, list)
-            or not all(category in _CATEGORIES for category in categories)
+            or not all(
+                isinstance(category, str) and category in _CATEGORIES for category in categories
+            )
             or (normalized_safe_text is not None and not isinstance(normalized_safe_text, str))
         ):
             return SecurityInspection(
@@ -350,7 +362,9 @@ class McpSecurityInspector:
         source: str,
     ) -> SecurityInspection:
         serialized = (
-            payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+            payload
+            if isinstance(payload, str)
+            else json.dumps(payload, ensure_ascii=False, default=str)
         )
         metadata_cache_key: tuple[Any, ...] | None = None
         if surface == "tool_metadata":

@@ -174,6 +174,8 @@ class ToolContext:
     always_allow_tools: frozenset[str] = frozenset()
     agentic_mode: bool = False
     coding_workspace_id: str | None = None
+    workspace_root: str | None = None
+    current_call_id: str | None = None
     cancellation: threading.Event | None = None
     invocation_approval: InvocationApproval | None = None
 
@@ -204,6 +206,7 @@ class ToolExecutionOutput:
     summary: str | None = None
     artifacts: list[WorkArtifact] = field(default_factory=list)
     error: str | None = None
+    preview: dict[str, Any] | None = None
 
 
 # Argument models are validated by ToolRegistry immediately before dispatch.
@@ -306,6 +309,8 @@ def tool_requires_approval(definition: ToolDefinition, context: ToolContext) -> 
     """
     if definition.requires_per_call_approval:
         return True
+    if context.workspace_root and definition.side_effect in {"filesystem_write", "process"}:
+        return True
     if definition.approval_exempt:
         return False
     if context.permission_mode == PERMISSION_MODE_AUTO_APPROVE:
@@ -325,6 +330,7 @@ class ToolResult:
     summary: str | None = None
     artifacts: list[WorkArtifact] = field(default_factory=list)
     error: str | None = None
+    preview: dict[str, Any] | None = None
     blocked_content_id: str | None = None
 
     @property

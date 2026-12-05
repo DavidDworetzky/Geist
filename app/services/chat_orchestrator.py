@@ -566,6 +566,7 @@ class ChatOrchestrator:
         requires_approval: bool = False,
         requires_per_call_approval: bool = False,
         can_grant: bool = False,
+        preview: dict[str, Any] | None = None,
     ) -> ToolCallResult:
         return ToolCallResult.create(
             id=call.id,
@@ -579,7 +580,23 @@ class ChatOrchestrator:
             requires_approval=requires_approval,
             requires_per_call_approval=requires_per_call_approval,
             can_grant=can_grant,
+            preview=preview,
         )
+
+    def _build_tool_preview(self, call: ToolCall, context: ToolContext) -> dict[str, Any] | None:
+        if call.name not in {"workspace.write_file", "workspace.edit_file"}:
+            return None
+        coding_workspace = getattr(self.registry, "coding_workspace", None)
+        if coding_workspace is None or not coding_workspace.is_available_for(context):
+            return None
+        operation = "preview_write" if call.name == "workspace.write_file" else "preview_edit"
+        try:
+            preview = coding_workspace.file_operation(context, operation, dict(call.arguments))
+            if isinstance(preview, dict):
+                return preview
+        except Exception as error:
+            return {"error": str(error), "path": call.arguments.get("path")}
+        return None
 
     @staticmethod
     def _artifact_for_history(artifact: WorkArtifact) -> dict[str, Any]:
@@ -628,6 +645,7 @@ class ChatOrchestrator:
         memory_enabled: bool = True,
         memory_mode: str = "public",
         folder_id: int | None = None,
+        workspace_root: str | None = None,
         interactive: bool = True,
         agentic_mode: bool = False,
         yield_approval_wait: bool = False,
@@ -666,6 +684,7 @@ class ChatOrchestrator:
             permission_mode=permissions.mode,
             always_allow_tools=frozenset(permissions.always_allow),
             agentic_mode=goal_loop_enabled,
+            workspace_root=workspace_root,
         )
         runtime: GoalRuntime | None = None
         run_instructions: list[dict[str, str]] = []
@@ -717,6 +736,18 @@ class ChatOrchestrator:
                 persisted_chat_id = getattr(history, "chat_session_id", conversation.chat_id)
                 if conversation.chat_id is None and persisted_chat_id is not None:
                     self.grants.promote_run(workspace_id, run.run_id, persisted_chat_id)
+                    if workspace_root:
+                        from app.services.workspace_root_service import workspace_root_registry
+
+                        try:
+                            workspace_root_registry.set_workspace_root(
+                                workspace_id, workspace_root, chat_id=persisted_chat_id
+                            )
+                        except (ValueError, OSError):
+                            logger.warning(
+                                "Could not bind workspace_root to persisted chat %s",
+                                persisted_chat_id,
+                            )
                     if self.registry.session_manager is not None:
                         self.registry.session_manager.promote_scope(
                             f"workspace:{workspace_id}:run:{run.run_id}",
@@ -1092,12 +1123,19 @@ class ChatOrchestrator:
                     invocation_approval = None
                     pending = None
                     requires_per_call_approval = bool(
-                        definition and definition.requires_per_call_approval
+                        definition
+                        and (
+                            definition.requires_per_call_approval
+                            or (
+                                context.workspace_root
+                                and definition.side_effect in {"filesystem_write", "process"}
+                            )
+                        )
                     )
                     fingerprint = definition.approval_fingerprint() if definition else ""
                     can_grant = bool(
                         definition
-                        and not definition.requires_per_call_approval
+                        and not requires_per_call_approval
                         and definition.allows_standing_grant
                     )
                     session_approved = can_grant and self.grants.allows(
@@ -1108,11 +1146,13 @@ class ChatOrchestrator:
                         and tool_requires_approval(definition, context)
                         and not session_approved
                     )
+                    tool_preview = self._build_tool_preview(call, context)
                     proposed = self._tool_state(
                         call,
                         "proposed",
                         requires_approval=requires_approval,
                         requires_per_call_approval=requires_per_call_approval,
+                        preview=tool_preview,
                     )
                     yield ChatStreamEvent("tool_call", proposed)
 
@@ -1208,6 +1248,7 @@ class ChatOrchestrator:
                                 requires_approval=True,
                                 can_grant=can_grant,
                                 requires_per_call_approval=requires_per_call_approval,
+                                preview=tool_preview,
                             )
                             run.record_tool_call(awaiting)
                             yield ChatStreamEvent("tool_call", awaiting)
@@ -1362,6 +1403,7 @@ class ChatOrchestrator:
                         blocked_content_id=result.blocked_content_id,
                         requires_approval=requires_approval,
                         requires_per_call_approval=requires_per_call_approval,
+                        preview=result.preview or tool_preview,
                     )
                     run.record_tool_call(state)
                     run.record_artifacts(result.artifacts)

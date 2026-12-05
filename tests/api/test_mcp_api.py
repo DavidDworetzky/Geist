@@ -409,6 +409,18 @@ def test_test_route_missing_server_404(mcp_client):
     assert mcp_client.post("/api/v1/mcp/servers/999/test").status_code == 404
 
 
+def test_update_server_rejects_connector_kind_mutation(mcp_client):
+    created = mcp_client.post("/api/v1/mcp/servers", json=_stdio_payload())
+    assert created.status_code == 201
+    server_id = created.json()["mcp_server_id"]
+
+    mutated = mcp_client.put(
+        f"/api/v1/mcp/servers/{server_id}",
+        json={"connector_kind": "proton"},
+    )
+    assert mutated.status_code == 422
+
+
 @pytest.fixture()
 def bridge_store(monkeypatch):
     from app.services import email_credentials, proton_bridge

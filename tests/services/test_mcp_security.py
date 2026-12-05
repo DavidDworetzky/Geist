@@ -248,3 +248,112 @@ def test_unknown_write_names_and_recipient_shapes_fail_closed(tmp_path):
         )
     assert policy.check_and_record(1, definition, {"to_email": "allowed@example.com"}) is None
     assert policy.check_and_record(1, definition, {"to_email": "allowed@example.com"})
+
+
+def test_safe_text_fails_closed_when_html_parser_raises(monkeypatch):
+    from app.services import mcp_security
+
+    def boom(self, value):
+        raise RuntimeError("parse error")
+
+    monkeypatch.setattr(mcp_security._SafeTextParser, "feed", boom)
+    assert safe_text("<script>alert(1)</script>hello") == ""
+
+
+def test_parse_verdict_handles_unhashable_json_values_without_type_error():
+    bad_verdict = '{"verdict":[],"reason":"x","categories":[],"safe_text":null}'
+    bad_category = '{"verdict":"allow","reason":"x","categories":[{}],"safe_text":null}'
+    assert McpSecurityInspector._parse_verdict(bad_verdict).verdict == "inspector_compromised"
+    assert McpSecurityInspector._parse_verdict(bad_category).verdict == "inspector_compromised"
+
+
+def test_recipient_extraction_bounds_nesting_depth_and_fails_closed(tmp_path):
+    definition = ToolDefinition(
+        name="mcp.mail.send",
+        description="mail",
+        arguments_schema={},
+        handler=lambda context, arguments: None,
+        side_effect="external_write",
+        recipient_allowlist=("allowed@example.com",),
+        max_writes_per_hour=5,
+    )
+    nested: dict = {"to": "allowed@example.com"}
+    for _ in range(50):
+        nested = {"wrapper": nested}
+    error = _inspector(tmp_path).write_policy.validate_recipients(1, definition, nested)
+    assert error is not None
+    assert "recipient_anomaly" in error
+
+
+def test_inspector_backend_exception_fails_closed_without_raising(tmp_path):
+    class RaisingBackend:
+        def stream_model_turn(self, messages, tools, config):
+            raise RuntimeError("backend timeout")
+
+    inspection = _inspector(tmp_path).inspect(
+        backend=RaisingBackend(),
+        model_config=ModelRequestConfig(),
+        policy=_policy(),
+        surface="tool_metadata",
+        payload=[{"name": "mcp.mail.send"}],
+        user_id=1,
+        run_id="run-err",
+        source="mcp-catalog",
+    )
+    assert inspection.verdict == "inspector_compromised"
+    assert not inspection.allowed
+
+
+def test_security_policy_get_or_create_recovers_from_integrity_error_race(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.database import mcp_security_policy as policy_module
+    from app.models.database.database import Base
+    from app.models.database.geist_user import GeistUser
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'policy-race.sqlite3'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
+    with sessions() as session:
+        session.add(
+            GeistUser(
+                user_id=1,
+                workspace_key="default",
+                username="workspace",
+                name="Default",
+                email="workspace@local",
+                password="",
+            )
+        )
+        session.commit()
+
+    def racing_session():
+        session = sessions()
+        original_commit = session.commit
+        raced = {"done": False}
+
+        def commit_with_race():
+            if not raced["done"]:
+                raced["done"] = True
+                with sessions() as other:
+                    other.add(policy_module.McpSecurityPolicy(user_id=1))
+                    other.commit()
+                raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+            return original_commit()
+
+        session.commit = commit_with_race
+        return session
+
+    monkeypatch.setattr(policy_module, "SessionLocal", racing_session)
+    created = policy_module.get_or_create_mcp_security_policy(1)
+    assert created.user_id == 1
+    assert created.enabled is True
+
+    monkeypatch.setattr(policy_module, "SessionLocal", sessions)
+    updated = policy_module.update_mcp_security_policy(1, {"enabled": False})
+    assert updated.enabled is False
