@@ -60,7 +60,8 @@ COPY --from=uv /uv /uvx /bin/
 # Copy only the files needed to build the Python environment, so source code
 # changes do not invalidate this expensive layer
 COPY pyproject.toml uv.lock uv-install.sh ./
-RUN chmod +x uv-install.sh && ./uv-install.sh
+RUN chmod +x uv-install.sh && ./uv-install.sh && \
+    /opt/venv/bin/python -c "import importlib.metadata as m, certifi, fastapi, aiohttp, requests, setuptools, torch, torch.utils.cpp_extension, torch._inductor, transformers, accelerate, sentencepiece; assert int(m.version('setuptools').split('.', 1)[0]) >= 84; assert certifi.where()"
 
 # Keep the environment outside /opt/geist because Docker Compose bind-mounts
 # the source tree over that path during development.

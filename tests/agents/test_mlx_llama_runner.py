@@ -1057,3 +1057,34 @@ def test_mlx_lm_discards_cache_when_the_prefix_changes(monkeypatch, cache_offset
     assert backend.last_stats["cached_prompt_tokens"] == 0
     assert backend._prompt_cache is (fresh_cache if retained else None)
     cache_module.make_prompt_cache.assert_called_once_with(backend.model)
+
+
+def test_mlx_runtime_imports_with_installed_setuptools():
+    """Verify native MLX stack and setuptools>=84 install and import cleanly on Apple silicon."""
+    import importlib
+    import importlib.util
+    from importlib import metadata
+
+    mx = pytest.importorskip("mlx.core")
+
+    if (
+        importlib.util.find_spec("PyInstaller") is not None
+        or importlib.util.find_spec("setuptools") is not None
+    ):
+        setuptools_version = metadata.version("setuptools")
+        assert int(setuptools_version.split(".", 1)[0]) >= 84
+        importlib.import_module("setuptools")
+
+    for module_name in (
+        "mlx_lm",
+        "transformers",
+        "sentencepiece",
+        "safetensors",
+        "agents.architectures.mlx_llama_runner",
+        "agents.architectures.llama.mlx_lm_backend",
+    ):
+        importlib.import_module(module_name)
+
+    result = mx.add(mx.array([1.0, 2.0]), mx.array([3.0, 4.0]))
+    assert result.tolist() == [4.0, 6.0]
+
