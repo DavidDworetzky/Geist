@@ -135,6 +135,77 @@ def test_empty_sanitized_text_does_not_restore_original(tmp_path):
     assert inspection.safe_text == ""
 
 
+def test_inspector_cannot_rewrite_allowed_inbound_result(tmp_path):
+    inspection = _inspector(tmp_path).inspect(
+        backend=VerdictBackend(
+            '{"verdict":"allow","reason":"ok","categories":[],"safe_text":"Injected text"}'
+        ),
+        model_config=ModelRequestConfig(),
+        policy=_policy(),
+        surface="inbound_result",
+        payload="<p>Real email body</p>",
+        user_id=1,
+        run_id="test",
+        source="mcp:mail",
+    )
+    assert inspection.allowed
+    assert inspection.safe_text == "Real email body"
+
+
+def test_blocked_original_store_isolates_capacity_per_workspace():
+    from app.services.mcp_security import BlockedOriginalStore
+
+    store = BlockedOriginalStore(max_items=2)
+    ws1_id = store.put(1, "workspace-1-secret")
+    for idx in range(5):
+        store.put(2, f"workspace-2-spam-{idx}")
+    assert store.get(1, ws1_id) == "workspace-1-secret"
+
+
+def test_tool_metadata_verdict_is_cached_until_invalidated(tmp_path):
+    inspector = _inspector(tmp_path)
+    backend = VerdictBackend(
+        '{"verdict":"allow","reason":"clean","categories":[],"safe_text":null}'
+    )
+    payload = [{"name": "mcp.mail.read", "description": "Read", "arguments_schema": {}}]
+
+    first = inspector.inspect(
+        backend=backend,
+        model_config=ModelRequestConfig(),
+        policy=_policy(),
+        surface="tool_metadata",
+        payload=payload,
+        user_id=1,
+        run_id="run-1",
+        source="mcp-catalog",
+    )
+    second = inspector.inspect(
+        backend=backend,
+        model_config=ModelRequestConfig(),
+        policy=_policy(),
+        surface="tool_metadata",
+        payload=payload,
+        user_id=1,
+        run_id="run-2",
+        source="mcp-catalog",
+    )
+    assert first.allowed and second.allowed
+    assert backend.calls == 1
+
+    inspector.invalidate_metadata_cache(1)
+    inspector.inspect(
+        backend=backend,
+        model_config=ModelRequestConfig(),
+        policy=_policy(),
+        surface="tool_metadata",
+        payload=payload,
+        user_id=1,
+        run_id="run-3",
+        source="mcp-catalog",
+    )
+    assert backend.calls == 2
+
+
 def test_unknown_write_names_and_recipient_shapes_fail_closed(tmp_path):
     from dataclasses import replace
 

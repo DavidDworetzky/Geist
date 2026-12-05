@@ -390,6 +390,48 @@ def test_write_accounting_only_runs_on_dispatch(monkeypatch):
     assert len(reservations) == 1
 
 
+def test_policy_rejection_does_not_invalidate_live_connection(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services.mcp_client import McpPolicyError
+
+    manager = McpClientManager()
+    config = McpServerConfig(server_id=991, name="mail", transport="stdio", command="unused")
+    invalidated: list[int] = []
+    connection = SimpleNamespace(call_tool=lambda *args, **kwargs: "ok")
+    monkeypatch.setattr(manager, "_connection", lambda cfg, **kwargs: connection)
+    monkeypatch.setattr(manager, "invalidate", lambda server_id: invalidated.append(server_id))
+
+    def reject():
+        raise McpPolicyError("write_rate_limit: maximum writes per hour reached")
+
+    with pytest.raises(McpPolicyError, match="write_rate_limit"):
+        manager.call_tool(config, "deliver", {}, before_dispatch=reject)
+    assert invalidated == []
+
+
+def test_invalidate_clears_cached_idempotency_results_for_server(monkeypatch):
+    from types import SimpleNamespace
+
+    manager = McpClientManager()
+    config = McpServerConfig(server_id=992, name="mail", transport="stdio", command="unused")
+    calls = 0
+
+    def call_tool(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return f"result-{calls}"
+
+    connection = SimpleNamespace(call_tool=call_tool)
+    monkeypatch.setattr(manager, "_connection", lambda cfg, **kwargs: connection)
+
+    assert manager.call_tool(config, "deliver", {}, idempotency_key="k1") == "result-1"
+    assert manager.call_tool(config, "deliver", {}, idempotency_key="k1") == "result-1"
+    manager.invalidate(config.server_id)
+    assert manager.call_tool(config, "deliver", {}, idempotency_key="k1") == "result-2"
+    assert calls == 2
+
+
 def test_http_transport_client_headers_take_precedence():
     transport = _HttpTransport(
         McpServerConfig(

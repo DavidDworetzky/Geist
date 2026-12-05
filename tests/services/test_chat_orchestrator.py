@@ -2651,7 +2651,6 @@ def test_untrusted_tool_is_inspected_at_all_three_boundaries(tmp_path):
                 content='<p>Hello</p><img src="https://tracker">'
             ),
             untrusted_external=True,
-            always_untrusted_content=True,
             source_adapter="mcp:mail",
         )
     )

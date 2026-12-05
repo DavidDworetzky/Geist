@@ -229,7 +229,6 @@ class ToolDefinition:
     max_result_chars: int = 20_000
     source_adapter: str | None = None
     untrusted_external: bool = False
-    always_untrusted_content: bool = False
     security_source_id: int | None = None
     recipient_allowlist: tuple[str, ...] = ()
     max_writes_per_hour: int = 20

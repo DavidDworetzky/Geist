@@ -198,6 +198,33 @@ def test_email_connector_starts_disabled_untrusted_and_security_gated(mcp_client
     assert mcp_client.get("/api/v1/mcp/tools").json() == []
 
 
+def test_partial_security_policy_disable_blocks_email_connectors(mcp_client):
+    from app.models.database.mcp_server import list_enabled_mcp_servers
+
+    payload = {
+        **_stdio_payload("partial-mail"),
+        "connector_kind": "google_workspace",
+        "account_label": "person@example.com",
+    }
+    created = mcp_client.post("/api/v1/mcp/email-connectors", json=payload)
+    assert created.status_code == 201
+    server_id = created.json()["mcp_server_id"]
+
+    assert (
+        mcp_client.put(f"/api/v1/mcp/servers/{server_id}", json={"enabled": True}).status_code
+        == 200
+    )
+    assert any(s.mcp_server_id == server_id for s in list_enabled_mcp_servers(workspace_id=1))
+
+    partial = mcp_client.put("/api/v1/security/policy", json={"inspect_inbound_results": False})
+    assert partial.status_code == 200
+    assert partial.json()["inspect_inbound_results"] is False
+    assert not any(s.mcp_server_id == server_id for s in list_enabled_mcp_servers(workspace_id=1))
+
+    reenable = mcp_client.put(f"/api/v1/mcp/servers/{server_id}", json={"enabled": True})
+    assert reenable.status_code == 409
+
+
 def test_security_policy_defaults_to_fail_closed_inspection(mcp_client):
     response = mcp_client.get("/api/v1/security/policy")
 

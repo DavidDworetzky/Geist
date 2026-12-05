@@ -80,6 +80,9 @@ const ChatTurn = memo(({ element, onToolApproval }: {
   const revealBlockedContent = async (callId: string, blockedId: string) => {
     try {
       const response = await fetch(`/api/v1/security/blocked/${encodeURIComponent(blockedId)}`);
+      if (response.status === 404) {
+        throw new Error('Blocked content is no longer available (expired or cleared on restart).');
+      }
       if (!response.ok) throw new Error(`Reveal failed: ${response.status}`);
       const body = await response.json();
       setRevealedContent((current) => ({ ...current, [callId]: body.content }));

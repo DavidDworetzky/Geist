@@ -10,7 +10,7 @@ from app.models.database.mcp_security_policy import (
     update_mcp_security_policy,
 )
 from app.security.operator import OperatorCapability, OperatorPrincipal, require_operator_capability
-from app.services.mcp_security import blocked_originals
+from app.services.mcp_security import blocked_originals, security_inspector
 from app.services.mcp_tool_source import get_mcp_tool_source
 
 
@@ -61,6 +61,7 @@ async def update_policy(
         operator.workspace_id,
         request.model_dump(exclude_unset=True),
     )
+    security_inspector.invalidate_metadata_cache(operator.workspace_id)
     get_mcp_tool_source().invalidate()
     return SecurityPolicyResponse(**policy.__dict__)
 

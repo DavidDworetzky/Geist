@@ -66,6 +66,16 @@ def _to_model(policy: McpSecurityPolicy) -> McpSecurityPolicyModel:
     )
 
 
+def policy_enforces_full_inspection(policy: McpSecurityPolicyModel) -> bool:
+    """Return True only when inspection and all three boundary checks are enabled."""
+    return bool(
+        policy.enabled
+        and policy.inspect_tool_metadata
+        and policy.inspect_outbound_arguments
+        and policy.inspect_inbound_results
+    )
+
+
 def get_or_create_mcp_security_policy(user_id: int) -> McpSecurityPolicyModel:
     with SessionLocal() as session:
         policy = session.query(McpSecurityPolicy).filter_by(user_id=user_id).first()
@@ -87,7 +97,7 @@ def update_mcp_security_policy(
             policy = McpSecurityPolicy(user_id=user_id)
             session.add(policy)
         for field in _MUTABLE_FIELDS:
-            if field in updates:
+            if field in updates and updates[field] is not None:
                 setattr(policy, field, updates[field])
         policy.update_date = datetime.datetime.utcnow()
         session.commit()
