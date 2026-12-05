@@ -45,13 +45,40 @@ class OperatorPrincipal:
     audience: str | None = None
     expires_at: datetime | None = None
     credential_id: str | None = None
+    scoped_chat_id: int | None = None
+    actor_sub: str | None = None
+    actor_name: str | None = None
+    chat_role: str | None = None
 
     def has_capability(self, capability: OperatorCapability) -> bool:
         return capability in self.capabilities
 
     @property
     def is_local_operator(self) -> bool:
-        return self.is_loopback or self.authentication_method == "local-token-file"
+        return (
+            not self.is_chat_scoped
+            and (self.is_loopback or self.authentication_method == "local-token-file")
+        )
+
+    @property
+    def is_chat_scoped(self) -> bool:
+        return self.scoped_chat_id is not None
+
+    @property
+    def is_chat_owner(self) -> bool:
+        return not self.is_chat_scoped or self.chat_role == "owner"
+
+    def can_access_chat(self, chat_session_id: int) -> bool:
+        if self.scoped_chat_id is None:
+            return True
+        return int(self.scoped_chat_id) == int(chat_session_id)
+
+    def author_metadata(self) -> dict[str, str]:
+        return {
+            "sub": self.actor_sub or self.subject,
+            "display_name": self.actor_name or ("Host" if self.is_chat_owner else self.subject),
+            "role": self.chat_role or ("owner" if self.is_chat_owner else "collaborator"),
+        }
 
 
 @dataclass(frozen=True)
@@ -66,6 +93,10 @@ class OperatorAuthentication:
     audience: str | None = None
     expires_at: datetime | None = None
     credential_id: str | None = None
+    scoped_chat_id: int | None = None
+    actor_sub: str | None = None
+    actor_name: str | None = None
+    chat_role: str | None = None
 
 
 class OperatorAuthenticator(ABC):
@@ -127,7 +158,56 @@ class LoopbackAuthenticator(OperatorAuthenticator):
         )
 
 
+COLLABORATOR_CHAT_CAPABILITIES = frozenset(
+    {
+        OperatorCapability.WORKSPACE_READ,
+        OperatorCapability.WORKSPACE_WRITE,
+    }
+)
+
+
+class CollaboratorShareTokenAuthenticator(OperatorAuthenticator):
+    """Authenticate Pitchblend-bound, single-chat collaborator share tokens."""
+
+    def authenticate(
+        self, connection: HTTPConnection, *, is_loopback: bool
+    ) -> OperatorAuthentication | None:
+        del is_loopback
+        token = _share_token_from_request(connection)
+        if token is None:
+            return None
+
+        from app.services.chat_collaboration import (
+            get_active_participant,
+            verify_chat_share_token,
+        )
+
+        verified = verify_chat_share_token(token)
+        if verified is None:
+            raise _not_authenticated()
+
+        participant = get_active_participant(
+            verified.chat_session_id,
+            pitchblend_sub=verified.pitchblend_sub,
+        )
+        if participant is None or participant.participant_id != verified.participant_id:
+            raise _not_authenticated()
+
+        return OperatorAuthentication(
+            subject=f"pitchblend:{participant.pitchblend_sub}",
+            authentication_method="chat-share-token",
+            capabilities=COLLABORATOR_CHAT_CAPABILITIES,
+            expires_at=verified.expires_at,
+            credential_id=f"participant:{participant.participant_id}",
+            scoped_chat_id=participant.chat_session_id,
+            actor_sub=participant.pitchblend_sub,
+            actor_name=participant.display_name,
+            chat_role=participant.role,
+        )
+
+
 DEFAULT_OPERATOR_AUTHENTICATORS: tuple[OperatorAuthenticator, ...] = (
+    CollaboratorShareTokenAuthenticator(),
     ConfiguredTokenAuthenticator(),
     LoopbackAuthenticator(),
 )
@@ -168,6 +248,10 @@ def authenticate_operator(
         audience=authentication.audience,
         expires_at=authentication.expires_at,
         credential_id=authentication.credential_id,
+        scoped_chat_id=authentication.scoped_chat_id,
+        actor_sub=authentication.actor_sub,
+        actor_name=authentication.actor_name,
+        chat_role=authentication.chat_role,
     )
     connection.state.operator_principal = principal
     return principal
@@ -176,6 +260,31 @@ def authenticate_operator(
 def get_operator_principal(connection: HTTPConnection) -> OperatorPrincipal:
     """FastAPI dependency for the authenticated local-server request principal."""
     return authenticate_operator(connection)
+
+
+def require_workspace_operator(
+    principal: OperatorPrincipal = Depends(get_operator_principal),
+) -> OperatorPrincipal:
+    """Require a non-chat-scoped workspace owner principal."""
+    if principal.is_chat_scoped:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Workspace owner access is required",
+        )
+    return principal
+
+
+def require_chat_access(
+    chat_session_id: int,
+    principal: OperatorPrincipal,
+) -> OperatorPrincipal:
+    """Verify the principal is allowed to access the specified chat session."""
+    if not principal.can_access_chat(chat_session_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized for this chat session",
+        )
+    return principal
 
 
 def require_operator_capability(
@@ -192,6 +301,30 @@ def require_operator_capability(
         return principal
 
     return dependency
+
+
+def _share_token_from_request(connection: HTTPConnection) -> str | None:
+    """Extract an explicit GeistShare token from Authorization or X-Geist-Share-Token."""
+    from app.services.chat_collaboration import SHARE_TOKEN_HEADER, SHARE_TOKEN_SCHEME
+
+    explicit_headers = [
+        value.decode("latin-1").strip()
+        for name, value in connection.scope.get("headers", [])
+        if name.lower() == SHARE_TOKEN_HEADER.encode("ascii")
+    ]
+    if explicit_headers:
+        return explicit_headers[0] if len(explicit_headers) == 1 else ""
+
+    authorization_headers = [
+        value.decode("latin-1").strip()
+        for name, value in connection.scope.get("headers", [])
+        if name.lower() == b"authorization"
+    ]
+    if len(authorization_headers) == 1:
+        scheme, separator, token = authorization_headers[0].partition(" ")
+        if scheme == SHARE_TOKEN_SCHEME and separator == " ":
+            return token
+    return None
 
 
 def _operator_token_from_request(connection: HTTPConnection) -> str | None:
