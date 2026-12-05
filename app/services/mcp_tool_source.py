@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from agents.models.tool_calling import ToolContext, ToolDefinition, ToolExecutionOutput
 from app.models.database.mcp_server import McpServerModel, list_enabled_mcp_servers
-from app.services.mcp_client import McpClientManager, McpError, McpServerConfig
+from app.services.mcp_client import McpClientManager, McpError, McpPolicyError, McpServerConfig
 from app.services.mcp_security import security_inspector
 
 
@@ -203,17 +203,22 @@ class McpToolSource:
                     context.workspace_id, definition, arguments, reservation_id
                 )
                 if error:
-                    raise McpError(error)
+                    raise McpPolicyError(error)
                 return lambda: security_inspector.write_policy.release(
                     context.workspace_id, _config.server_id, reservation_id
                 )
 
+            idempotency_key = (
+                _idempotency_key(context, _config, _tool, arguments)
+                if definition.side_effect == "external_write"
+                else None
+            )
             content = self._manager.call_tool(
                 _config,
                 _tool,
                 arguments,
                 cancellation=context.cancellation,
-                idempotency_key=_idempotency_key(context, _config, _tool, arguments),
+                idempotency_key=idempotency_key,
                 before_dispatch=before_dispatch,
             )
             return ToolExecutionOutput(
@@ -239,7 +244,6 @@ class McpToolSource:
             # Email remains untrusted even after an operator promotes its
             # server. Trust promotion only affects non-email MCP servers.
             untrusted_external=(not config.trusted or config.connector_kind != "custom"),
-            always_untrusted_content=config.connector_kind != "custom",
             security_source_id=config.server_id,
             recipient_allowlist=config.recipient_allowlist,
             max_writes_per_hour=config.max_writes_per_hour,

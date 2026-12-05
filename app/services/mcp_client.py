@@ -64,6 +64,10 @@ class McpError(RuntimeError):
     """A transport, protocol, or server-reported MCP failure."""
 
 
+class McpPolicyError(McpError):
+    """A local policy rejection (quota/recipient) that should not close the server connection."""
+
+
 def _remaining_seconds(deadline: float, operation: str) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -610,11 +614,18 @@ class McpConnection:
 class McpClientManager:
     """Caches one live connection per configured server, reconnecting on change."""
 
-    def __init__(self) -> None:
+    _IDEMPOTENCY_CACHE_TTL_SECONDS = 600.0
+
+    def __init__(self, *, idempotency_ttl_seconds: float | None = None) -> None:
         self._lock = threading.Lock()
         self._connections: dict[int, McpConnection] = {}
         self._idempotency_lock = threading.Lock()
-        self._idempotency_results: OrderedDict[str, str] = OrderedDict()
+        self._idempotency_ttl_seconds = (
+            self._IDEMPOTENCY_CACHE_TTL_SECONDS
+            if idempotency_ttl_seconds is None
+            else idempotency_ttl_seconds
+        )
+        self._idempotency_results: OrderedDict[str, tuple[int, float, str]] = OrderedDict()
         self._generations: dict[int, int] = {}
         self._connecting: dict[tuple[int, int, str], threading.Event] = {}
         self._closed = False
@@ -728,11 +739,14 @@ class McpClientManager:
     ) -> str:
         deadline = time.monotonic() + config.timeout_seconds
         if idempotency_key:
+            now = time.monotonic()
             with self._idempotency_lock:
                 cached = self._idempotency_results.get(idempotency_key)
                 if cached is not None:
-                    self._idempotency_results.move_to_end(idempotency_key)
-                    return cached
+                    if cached[1] > now:
+                        self._idempotency_results.move_to_end(idempotency_key)
+                        return cached[2]
+                    self._idempotency_results.pop(idempotency_key, None)
         rollback: Callable[[], None] | None = None
         try:
             connection = self._connection(config, deadline=deadline)
@@ -747,10 +761,16 @@ class McpClientManager:
             )
             if idempotency_key:
                 with self._idempotency_lock:
-                    self._idempotency_results[idempotency_key] = content
+                    self._idempotency_results[idempotency_key] = (
+                        config.server_id,
+                        time.monotonic() + self._idempotency_ttl_seconds,
+                        content,
+                    )
                     while len(self._idempotency_results) > 1000:
                         self._idempotency_results.popitem(last=False)
             return content
+        except McpPolicyError:
+            raise
         except McpError:
             if rollback is not None:
                 rollback()
@@ -766,6 +786,13 @@ class McpClientManager:
         with self._lock:
             self._generations[server_id] = self._generations.get(server_id, 0) + 1
             connection = self._connections.pop(server_id, None)
+        with self._idempotency_lock:
+            for key in [
+                key
+                for key, entry in self._idempotency_results.items()
+                if entry[0] == server_id
+            ]:
+                self._idempotency_results.pop(key, None)
         if connection is not None:
             connection.close()
 

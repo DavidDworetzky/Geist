@@ -15,7 +15,10 @@ from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
 from agents.models.tool_calling import ToolContext
-from app.models.database.mcp_security_policy import get_or_create_mcp_security_policy
+from app.models.database.mcp_security_policy import (
+    get_or_create_mcp_security_policy,
+    policy_enforces_full_inspection,
+)
 from app.models.database.mcp_server import (
     McpServerModel,
     create_mcp_server,
@@ -232,11 +235,14 @@ def _validate_email_policy(values: dict[str, Any], user_id: int) -> None:
     if (
         values.get("connector_kind") != "custom"
         and values.get("enabled")
-        and not get_or_create_mcp_security_policy(user_id).enabled
+        and not policy_enforces_full_inspection(get_or_create_mcp_security_policy(user_id))
     ):
         raise HTTPException(
             status_code=409,
-            detail="Email connectors cannot be enabled until MCP security inspection is configured",
+            detail=(
+                "Email connectors cannot be enabled until full MCP security inspection "
+                "(metadata, outbound arguments, and inbound results) is enabled"
+            ),
         )
 
 

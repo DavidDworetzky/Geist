@@ -175,9 +175,12 @@ def list_enabled_mcp_servers(workspace_id: int | None = None) -> list[McpServerM
         if workspace_id is not None:
             from app.models.database.mcp_security_policy import (
                 get_or_create_mcp_security_policy,
+                policy_enforces_full_inspection,
             )
 
-            security_enabled = get_or_create_mcp_security_policy(workspace_id).enabled
+            security_enabled = policy_enforces_full_inspection(
+                get_or_create_mcp_security_policy(workspace_id)
+            )
             servers = [
                 server for server in servers if not server.security_required or security_enabled
             ]
