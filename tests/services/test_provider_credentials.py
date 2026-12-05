@@ -308,6 +308,21 @@ def test_hugging_face_token_credential_store_and_env_fallbacks(
         ProviderCredentialService.resolve_hugging_face_token(workspace_id=workspace_id)
         == vault_token
     )
+    # Hub tokens must never be resolved via arbitrary inference base URLs.
+    assert (
+        ProviderCredentialService.resolve_provider_api_key(
+            base_url="https://huggingface.co/v1",
+            workspace_id=workspace_id,
+        )
+        is None
+    )
+    assert (
+        ProviderCredentialService.resolve_provider_api_key(
+            base_url="https://huggingface.co.attacker.example/v1",
+            workspace_id=workspace_id,
+        )
+        is None
+    )
     assert vault_token.encode("utf-8") not in db_path.read_bytes()
     assert vault_token not in (data_dir / "provider_vault.json").read_text(encoding="utf-8")
 

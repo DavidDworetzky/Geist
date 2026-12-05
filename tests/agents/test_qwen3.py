@@ -142,11 +142,10 @@ class TestQwen3RunnerLoadHub:
 
         assert runner.supports_native_tool_calling is True
 
-    @patch("agents.architectures.vllm_runner.login")
     @patch("agents.architectures.vllm_runner.AutoModelForCausalLM")
     @patch("agents.architectures.vllm_runner.AutoTokenizer")
     @patch("agents.architectures.vllm_runner.os.path.exists", return_value=False)
-    def test_hub_login_with_token(self, mock_exists, mock_tok_cls, mock_model_cls, mock_login):
+    def test_hub_login_with_token(self, mock_exists, mock_tok_cls, mock_model_cls):
         from agents.architectures.qwen3_runner import Qwen3Runner
 
         mock_tok_cls.from_pretrained.return_value = _mock_tokenizer()
@@ -156,15 +155,17 @@ class TestQwen3RunnerLoadHub:
             runner = Qwen3Runner()
             runner.load("Qwen/Qwen3-4B")
 
-        mock_login.assert_called_once_with(token="hf_test_token")
+        mock_tok_cls.from_pretrained.assert_called_once_with("Qwen/Qwen3-4B", token="hf_test_token")
+        mock_model_cls.from_pretrained.assert_called_once_with(
+            "Qwen/Qwen3-4B",
+            torch_dtype=torch.float16,
+            token="hf_test_token",
+        )
 
-    @patch("agents.architectures.vllm_runner.login")
     @patch("agents.architectures.vllm_runner.AutoModelForCausalLM")
     @patch("agents.architectures.vllm_runner.AutoTokenizer")
     @patch("agents.architectures.vllm_runner.os.path.exists", return_value=False)
-    def test_hub_no_login_without_token(
-        self, mock_exists, mock_tok_cls, mock_model_cls, mock_login
-    ):
+    def test_hub_no_login_without_token(self, mock_exists, mock_tok_cls, mock_model_cls):
         from agents.architectures.qwen3_runner import Qwen3Runner
 
         mock_tok_cls.from_pretrained.return_value = _mock_tokenizer()
@@ -174,7 +175,41 @@ class TestQwen3RunnerLoadHub:
             runner = Qwen3Runner()
             runner.load("Qwen/Qwen3-4B")
 
-        mock_login.assert_not_called()
+        mock_tok_cls.from_pretrained.assert_called_once_with("Qwen/Qwen3-4B")
+        mock_model_cls.from_pretrained.assert_called_once_with(
+            "Qwen/Qwen3-4B",
+            torch_dtype=torch.float16,
+        )
+
+    @patch("agents.architectures.vllm_runner.AutoModelForCausalLM")
+    @patch("agents.architectures.vllm_runner.AutoTokenizer")
+    @patch("agents.architectures.vllm_runner.os.path.exists", return_value=False)
+    def test_hub_uses_credential_store_token(self, mock_exists, mock_tok_cls, mock_model_cls):
+        from agents.architectures.qwen3_runner import Qwen3Runner
+        from app.services.provider_credentials import ProviderCredentialService
+
+        mock_tok_cls.from_pretrained.return_value = _mock_tokenizer()
+        mock_model_cls.from_pretrained.return_value = _mock_model()
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                ProviderCredentialService,
+                "resolve_hugging_face_token",
+                staticmethod(lambda **_kwargs: "hf_vault_token"),
+            ),
+        ):
+            runner = Qwen3Runner()
+            runner.load("Qwen/Qwen3-4B")
+
+        mock_tok_cls.from_pretrained.assert_called_once_with(
+            "Qwen/Qwen3-4B", token="hf_vault_token"
+        )
+        mock_model_cls.from_pretrained.assert_called_once_with(
+            "Qwen/Qwen3-4B",
+            torch_dtype=torch.float16,
+            token="hf_vault_token",
+        )
 
 
 class TestQwen3RunnerLoadLocal:

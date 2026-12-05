@@ -40,17 +40,9 @@ logger = logging.getLogger(__name__)
 
 def _resolve_hugging_face_token() -> str | None:
     """Resolve a Hugging Face token from the credential store, falling back to env vars."""
-    try:
-        from app.services.provider_credentials import ProviderCredentialService
+    from app.services.provider_credentials import ProviderCredentialService
 
-        return ProviderCredentialService.resolve_hugging_face_token()
-    except Exception:
-        logger.debug("Falling back to Hugging Face environment token lookup", exc_info=True)
-        for env_name in ("HUGGING_FACE_HUB_TOKEN", "HF_TOKEN"):
-            value = os.getenv(env_name)
-            if value and value.strip():
-                return value.strip()
-        return None
+    return ProviderCredentialService.resolve_hugging_face_token()
 
 
 GGUF_MAGIC = b"GGUF"

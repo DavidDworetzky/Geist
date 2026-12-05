@@ -60,9 +60,11 @@ _PROVIDER_ALIASES: dict[str, str] = {
 
 _EXTRA_PROVIDERS: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
     "mistral": ("Mistral AI", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", ()),
+    # Leave base_url empty so OnlineAgent / backup-provider base_url inference
+    # never sends the Hugging Face Hub token to an inference endpoint.
     "huggingface": (
         "Hugging Face",
-        "https://huggingface.co",
+        "",
         "HUGGING_FACE_HUB_TOKEN",
         ("HF_TOKEN",),
     ),
@@ -174,7 +176,6 @@ def infer_provider_id_from_base_url(base_url: str | None) -> str | None:
         ("moonshot.ai", "moonshot"),
         ("api.z.ai", "zai"),
         ("api.meta.ai", "meta"),
-        ("huggingface.co", "huggingface"),
     )
     for host_fragment, provider_id in host_fallbacks:
         if host_fragment in normalized_url:

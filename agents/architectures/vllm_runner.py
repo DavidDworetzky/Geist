@@ -15,7 +15,6 @@ from typing import Any
 import safetensors.torch
 import torch
 import transformers
-from huggingface_hub import login
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from agents.architectures.chat_template_tools import (
@@ -39,21 +38,6 @@ from .base_runner import BaseRunner, GenerationConfig
 logger = logging.getLogger(__name__)
 
 DEFAULT_QWEN3_MODEL_ID = "Qwen/Qwen3-8B"
-
-
-def _resolve_hugging_face_token() -> str | None:
-    """Resolve a Hugging Face token from the credential store, falling back to env vars."""
-    try:
-        from app.services.provider_credentials import ProviderCredentialService
-
-        return ProviderCredentialService.resolve_hugging_face_token()
-    except Exception:
-        logger.debug("Falling back to Hugging Face environment token lookup", exc_info=True)
-        for env_name in ("HUGGING_FACE_HUB_TOKEN", "HF_TOKEN"):
-            value = os.getenv(env_name)
-            if value and value.strip():
-                return value.strip()
-        return None
 
 
 class VLLMRunner(BaseRunner):
@@ -200,14 +184,16 @@ class VLLMRunner(BaseRunner):
         model_id = self.model_id
         if model_id is None:
             raise RuntimeError("Runner model ID is not configured")
-        token = _resolve_hugging_face_token()
-        if token:
-            login(token=token)
+        from app.services.provider_credentials import ProviderCredentialService
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        token = ProviderCredentialService.resolve_hugging_face_token()
+        auth_kwargs: dict[str, Any] = {"token": token} if token else {}
+
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id, **auth_kwargs)
         self.model = AutoModelForCausalLM.from_pretrained(
             model_id,
             torch_dtype=torch.float16,
+            **auth_kwargs,
         )
         self.model = self.model.to(self.device)
         logger.info(f"Model loaded from HuggingFace hub. Parameters: {self.model.num_parameters()}")

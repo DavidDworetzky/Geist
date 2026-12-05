@@ -40,21 +40,6 @@ def _version_tuple(value: str) -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", value)[:3])
 
 
-def _resolve_hugging_face_token() -> str | None:
-    """Resolve a Hugging Face token from the credential store, falling back to env vars."""
-    try:
-        from app.services.provider_credentials import ProviderCredentialService
-
-        return ProviderCredentialService.resolve_hugging_face_token()
-    except Exception:
-        logger.debug("Falling back to Hugging Face environment token lookup", exc_info=True)
-        for env_name in ("HUGGING_FACE_HUB_TOKEN", "HF_TOKEN"):
-            value = os.getenv(env_name)
-            if value and value.strip():
-                return value.strip()
-        return None
-
-
 class TransformersRunner(BaseRunner):
     """Run standard Hugging Face causal LMs without family-specific code."""
 
@@ -138,7 +123,9 @@ class TransformersRunner(BaseRunner):
             torch.set_float32_matmul_precision("high")
 
         common_kwargs: dict[str, Any] = {"trust_remote_code": self.trust_remote_code}
-        token = _resolve_hugging_face_token()
+        from app.services.provider_credentials import ProviderCredentialService
+
+        token = ProviderCredentialService.resolve_hugging_face_token()
         if token:
             common_kwargs["token"] = token
         for option in ("revision", "cache_dir", "local_files_only", "subfolder"):
