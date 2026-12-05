@@ -131,7 +131,7 @@ class MemoryProjectionCheckpoint(Base):
 
 _PG_BLOCK_MUTATION_FN = (
     "CREATE OR REPLACE FUNCTION memory_event_block_mutation() RETURNS trigger AS $$ "
-    "BEGIN RAISE EXCEPTION 'memory_event is append-only'; END; $$ LANGUAGE plpgsql"
+    "BEGIN RAISE EXCEPTION USING MESSAGE = TG_TABLE_NAME || ' is append-only'; END; $$ LANGUAGE plpgsql"
 )
 
 _TRIGGERS_BY_TABLE: dict[str, dict[str, tuple[str, ...]]] = {

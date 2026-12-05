@@ -1,4 +1,5 @@
 import datetime
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,12 @@ from app.models.database import database as db_module
 from app.models.database.database import Base, Session, configure_database
 from app.models.database.database_config import DatabaseConfig
 from app.models.database.geist_user import GeistUser
-from app.models.database.memory_event import MemoryEvent, MemoryEventKey, MemoryEventPayload
+from app.models.database.memory_event import (
+    _TRIGGERS_BY_TABLE,
+    MemoryEvent,
+    MemoryEventKey,
+    MemoryEventPayload,
+)
 
 
 def _alembic_config() -> Config:
@@ -176,6 +182,45 @@ def test_orm_append_only_guards_fail_fast(tmp_path):
         engine.dispose()
 
 
+def test_metadata_and_migration_trigger_ddl_stay_in_sync(tmp_path):
+    migration_path = (
+        Path(__file__).resolve().parents[2]
+        / "migrations"
+        / "versions"
+        / "e3f6a9b2c5d8_add_memory_event_log.py"
+    )
+    spec = importlib.util.spec_from_file_location("e3f6a9b2c5d8_add_memory_event_log", migration_path)
+    assert spec is not None and spec.loader is not None
+    migration_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration_module)
+
+    model_pg_ddl = tuple(
+        dict.fromkeys(
+            statement
+            for table_name in ("memory_event", "memory_event_payload", "memory_event_key")
+            for statement in _TRIGGERS_BY_TABLE[table_name]["postgresql"]
+        )
+    )
+    assert model_pg_ddl == migration_module._PG_CREATE_TRIGGERS
+
+    metadata_engine = _build_sqlite_engine(tmp_path, "metadata")
+    migration_engine = _build_sqlite_engine(tmp_path, "migration")
+    query = text(
+        "SELECT name, tbl_name, sql FROM sqlite_master "
+        "WHERE type = 'trigger' AND name LIKE 'trg_memory_event%' ORDER BY name"
+    )
+    try:
+        with metadata_engine.connect() as conn:
+            metadata_triggers = conn.execute(query).fetchall()
+        with migration_engine.connect() as conn:
+            migration_triggers = conn.execute(query).fetchall()
+        assert len(metadata_triggers) == 6
+        assert metadata_triggers == migration_triggers
+    finally:
+        metadata_engine.dispose()
+        migration_engine.dispose()
+
+
 def test_postgresql_triggers_block_update_delete_and_truncate():
     if db_module.DATABASE_PROVIDER != "postgresql":
         pytest.skip("PostgreSQL trigger check runs on postgres backend")
@@ -184,6 +229,8 @@ def test_postgresql_triggers_block_update_delete_and_truncate():
         try:
             seq, dek_id = _seed_event_rows(conn, user_id=990011, event_id="01JEV00000000000000000PG01")
             _assert_raw_sql_guards(conn, user_id=990011, seq=seq, dek_id=dek_id)
-            _expect_blocked(conn, "TRUNCATE TABLE memory_event CASCADE", {}, "append-only")
+            _expect_blocked(conn, "TRUNCATE TABLE memory_event CASCADE", {}, "memory_event is append-only")
+            _expect_blocked(conn, "TRUNCATE TABLE memory_event_payload", {}, "memory_event_payload is append-only")
+            _expect_blocked(conn, "TRUNCATE TABLE memory_event_key CASCADE", {}, "memory_event_key is append-only")
         finally:
             outer.rollback()

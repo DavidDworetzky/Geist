@@ -50,7 +50,7 @@ _SQLITE_DROP_TRIGGERS = (
 
 _PG_CREATE_TRIGGERS = (
     "CREATE OR REPLACE FUNCTION memory_event_block_mutation() RETURNS trigger AS $$ "
-    "BEGIN RAISE EXCEPTION 'memory_event is append-only'; END; $$ LANGUAGE plpgsql",
+    "BEGIN RAISE EXCEPTION USING MESSAGE = TG_TABLE_NAME || ' is append-only'; END; $$ LANGUAGE plpgsql",
     "DROP TRIGGER IF EXISTS trg_memory_event_no_update_or_delete ON memory_event",
     "CREATE TRIGGER trg_memory_event_no_update_or_delete BEFORE UPDATE OR DELETE ON memory_event "
     "FOR EACH ROW EXECUTE FUNCTION memory_event_block_mutation()",
