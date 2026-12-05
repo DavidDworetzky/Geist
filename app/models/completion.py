@@ -28,6 +28,7 @@ class CompleteTextParams(BaseModel):
     memory_enabled: bool = True
     memory_mode: str = "public"
     folder_id: int | None = None
+    workspace_root: str | None = None
 
 
 class InitializeAgentParams(BaseModel):

@@ -174,6 +174,7 @@ class ToolContext:
     always_allow_tools: frozenset[str] = frozenset()
     agentic_mode: bool = False
     coding_workspace_id: str | None = None
+    workspace_root: str | None = None
     cancellation: threading.Event | None = None
     invocation_approval: InvocationApproval | None = None
 
@@ -301,6 +302,8 @@ def tool_requires_approval(definition: ToolDefinition, context: ToolContext) -> 
     falls back to the tool's flag. Mutable sources cannot redeem name-only grants.
     """
     if definition.requires_per_call_approval:
+        return True
+    if context.workspace_root and definition.side_effect in {"filesystem_write", "process"}:
         return True
     if definition.approval_exempt:
         return False
