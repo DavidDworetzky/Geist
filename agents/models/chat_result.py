@@ -72,6 +72,7 @@ class ToolCallResult:
     requires_approval: bool = False
     requires_per_call_approval: bool = False
     can_grant: bool = False
+    preview: dict[str, Any] | None = None
 
     @classmethod
     def create(
@@ -88,6 +89,7 @@ class ToolCallResult:
         requires_approval: bool = False,
         requires_per_call_approval: bool = False,
         can_grant: bool = False,
+        preview: dict[str, Any] | None = None,
     ) -> "ToolCallResult":
         return cls(
             id=id or f"toolcall_{uuid.uuid4().hex}",
@@ -101,7 +103,11 @@ class ToolCallResult:
             requires_approval=requires_approval,
             requires_per_call_approval=requires_per_call_approval,
             can_grant=can_grant,
+            preview=preview,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.preview is None:
+            data.pop("preview", None)
+        return data
