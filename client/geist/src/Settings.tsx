@@ -3,10 +3,12 @@ import { useLocation } from 'react-router-dom';
 import './Settings.css';
 import { useUserSettings, UserSettingsUpdate } from './Hooks/useUserSettings';
 import AgentConfigSection from './Components/AgentConfigSection';
+import ProviderCredentialsSection from './Components/ProviderCredentialsSection';
 import { LLAMA_COMPUTE_VALIDATION_MESSAGE_ID } from './Components/LlamaComputeSection';
 import GenerationParamsSection from './Components/GenerationParamsSection';
 import RAGSettingsSection from './Components/RAGSettingsSection';
 import AgentPermissionsSection from './Components/AgentPermissionsSection';
+import PrivacySettingsSection from './Components/PrivacySettingsSection';
 import RoutinesSection from './Components/RoutinesSection';
 import UIPreferencesSection from './Components/UIPreferencesSection';
 import SettingsSelect from './Components/SettingsSelect';
@@ -18,7 +20,7 @@ import {
   useHostDevelopmentEnabled,
 } from './plugins/runtime';
 
-type Tab = 'general' | 'models' | 'generation' | 'rag' | 'permissions' | 'routines' | 'ui' | 'developer' | 'about';
+type Tab = 'general' | 'models' | 'generation' | 'rag' | 'permissions' | 'privacy' | 'routines' | 'ui' | 'developer' | 'about';
 
 const agentTypeOptions = [
   { value: 'local', label: 'Local' },
@@ -240,6 +242,9 @@ const Settings: React.FC = () => {
         ui_preferences: localSettings.ui_preferences,
         ...(dirtyKeys.has('agent_permissions')
           ? { agent_permissions: localSettings.agent_permissions }
+          : {}),
+        ...(dirtyKeys.has('privacy_mode')
+          ? { privacy_mode: localSettings.privacy_mode }
           : {})
       };
 
@@ -299,6 +304,7 @@ const Settings: React.FC = () => {
     { id: 'generation' as Tab, label: 'Generation' },
     { id: 'rag' as Tab, label: 'Files and RAG' },
     { id: 'permissions' as Tab, label: 'Permissions' },
+    { id: 'privacy' as Tab, label: 'Privacy & Data Protection' },
     { id: 'routines' as Tab, label: 'Routines' },
     { id: 'ui' as Tab, label: 'Appearance' },
     ...(hostDevelopmentEnabled
@@ -405,31 +411,34 @@ const Settings: React.FC = () => {
           )}
 
           {activeTab === 'models' && (
-            <AgentConfigSection
-              agentType={localSettings.default_agent_type}
-              localModel={localSettings.default_local_model}
-              onlineProvider={localSettings.default_online_provider}
-              onlineModel={localSettings.default_online_model}
-              llamaBackend={localSettings.llama_backend}
-              llamaGpuDeviceIds={localSettings.llama_gpu_device_ids}
-              llamaAllowSystemRam={Boolean(localSettings.llama_allow_system_ram)}
-              onOnlineProviderChange={(value) => {
-                updateLocalSetting('default_online_provider', value);
-                if (localSettings.default_agent_type !== 'online') {
-                  updateLocalSetting('default_agent_type', 'online');
-                }
-              }}
-              onOnlineModelChange={(value) => {
-                updateLocalSetting('default_online_model', value);
-                if (localSettings.default_agent_type !== 'online') {
-                  updateLocalSetting('default_agent_type', 'online');
-                }
-              }}
-              onLlamaBackendChange={(value) => updateLocalSetting('llama_backend', value)}
-              onLlamaGpuDeviceIdsChange={(value) => updateLocalSetting('llama_gpu_device_ids', value)}
-              onLlamaAllowSystemRamChange={(value) => updateLocalSetting('llama_allow_system_ram', value)}
-              onLlamaComputeValidityChange={handleLlamaComputeValidityChange}
-            />
+            <>
+              <AgentConfigSection
+                agentType={localSettings.default_agent_type}
+                localModel={localSettings.default_local_model}
+                onlineProvider={localSettings.default_online_provider}
+                onlineModel={localSettings.default_online_model}
+                llamaBackend={localSettings.llama_backend}
+                llamaGpuDeviceIds={localSettings.llama_gpu_device_ids}
+                llamaAllowSystemRam={Boolean(localSettings.llama_allow_system_ram)}
+                onOnlineProviderChange={(value) => {
+                  updateLocalSetting('default_online_provider', value);
+                  if (localSettings.default_agent_type !== 'online') {
+                    updateLocalSetting('default_agent_type', 'online');
+                  }
+                }}
+                onOnlineModelChange={(value) => {
+                  updateLocalSetting('default_online_model', value);
+                  if (localSettings.default_agent_type !== 'online') {
+                    updateLocalSetting('default_agent_type', 'online');
+                  }
+                }}
+                onLlamaBackendChange={(value) => updateLocalSetting('llama_backend', value)}
+                onLlamaGpuDeviceIdsChange={(value) => updateLocalSetting('llama_gpu_device_ids', value)}
+                onLlamaAllowSystemRamChange={(value) => updateLocalSetting('llama_allow_system_ram', value)}
+                onLlamaComputeValidityChange={handleLlamaComputeValidityChange}
+              />
+              <ProviderCredentialsSection />
+            </>
           )}
 
           {activeTab === 'generation' && (
@@ -460,6 +469,18 @@ const Settings: React.FC = () => {
             <AgentPermissionsSection
               agentPermissions={localSettings.agent_permissions}
               onChange={(value) => updateLocalSetting('agent_permissions', value)}
+            />
+          )}
+
+          {activeTab === 'privacy' && (
+            <PrivacySettingsSection
+              privacyMode={localSettings.privacy_mode || 'standard'}
+              onChange={(mode) => {
+                updateLocalSetting('privacy_mode', mode);
+                if (mode === 'local_only' && localSettings.default_agent_type !== 'local') {
+                  updateLocalSetting('default_agent_type', 'local');
+                }
+              }}
             />
           )}
 
