@@ -19,17 +19,22 @@ from app.services.workspace_root_service import workspace_root_registry
 
 def _init_git_repo(repo_dir: Path) -> None:
     subprocess.run(
-        ["git", "-C", str(repo_dir), "init", "-b", "main"], check=True, capture_output=True
+        ["git", "-C", str(repo_dir), "init", "-b", "main"],
+        check=True,
+        capture_output=True,
+        timeout=30,
     )
     subprocess.run(
         ["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"],
         check=True,
         capture_output=True,
+        timeout=30,
     )
     subprocess.run(
         ["git", "-C", str(repo_dir), "config", "user.name", "Test User"],
         check=True,
         capture_output=True,
+        timeout=30,
     )
 
 
@@ -202,52 +207,58 @@ def test_revert_api_endpoint_and_workspace_files_endpoint(monkeypatch, tmp_path:
     from app.models.database.database import Base, Engine
     from app.models.database.geist_user import ensure_default_workspace
 
-    Base.metadata.create_all(bind=Engine)
-    workspace = ensure_default_workspace()
+    try:
+        Base.metadata.create_all(bind=Engine)
+        workspace = ensure_default_workspace()
 
-    project = tmp_path / "proj"
-    project.mkdir()
-    (project / "src").mkdir()
-    (project / "src" / "main.py").write_text("print('v1')\n", encoding="utf-8")
-    (project / "README.md").write_text("# Docs\n", encoding="utf-8")
-    (project / ".env").write_text("SYNTHETIC_SECRET=1\n", encoding="utf-8")
+        project = tmp_path / "proj"
+        project.mkdir()
+        (project / "src").mkdir()
+        (project / "src" / "main.py").write_text("print('v1')\n", encoding="utf-8")
+        (project / "README.md").write_text("# Docs\n", encoding="utf-8")
+        (project / ".env").write_text("SYNTHETIC_SECRET=1\n", encoding="utf-8")
 
-    app = create_app()
-    client = TestClient(app, client=("127.0.0.1", 50000))
+        app = create_app()
+        client = TestClient(app, client=("127.0.0.1", 50000))
 
-    # Bind workspace root and test /api/v1/workspace/files
-    assert client.put("/api/v1/workspace", json={"workspace_root": str(project)}).status_code == 200
+        # Bind workspace root and test /api/v1/workspace/files
+        assert (
+            client.put("/api/v1/workspace", json={"workspace_root": str(project)}).status_code == 200
+        )
 
-    files_resp = client.get("/api/v1/workspace/files", params={"query": "main"})
-    assert files_resp.status_code == 200
-    assert files_resp.json()["files"] == ["src/main.py"]
+        files_resp = client.get("/api/v1/workspace/files", params={"query": "main"})
+        assert files_resp.status_code == 200
+        assert files_resp.json()["files"] == ["src/main.py"]
 
-    all_files = client.get("/api/v1/workspace/files").json()["files"]
-    assert "README.md" in all_files
-    assert ".env" not in all_files
+        all_files = client.get("/api/v1/workspace/files").json()["files"]
+        assert "README.md" in all_files
+        assert ".env" not in all_files
 
-    # Record a snapshot and revert via POST /agent/runs/{run_id}/revert
-    (project / "src" / "main.py").write_text("print('v2')\n", encoding="utf-8")
-    file_revert_registry.record(
-        workspace_id=workspace.workspace_id,
-        run_id="api-run-1",
-        call_id="call-1",
-        workspace_root=str(project),
-        relative_path="src/main.py",
-        existed_before=True,
-        before_bytes=b"print('v1')\n",
-        before_sha256=hashlib.sha256(b"print('v1')\n").hexdigest(),
-        after_sha256=hashlib.sha256(b"print('v2')\n").hexdigest(),
-    )
+        # Record a snapshot and revert via POST /agent/runs/{run_id}/revert
+        (project / "src" / "main.py").write_text("print('v2')\n", encoding="utf-8")
+        file_revert_registry.record(
+            workspace_id=workspace.workspace_id,
+            run_id="api-run-1",
+            call_id="call-1",
+            workspace_root=str(project),
+            relative_path="src/main.py",
+            existed_before=True,
+            before_bytes=b"print('v1')\n",
+            before_sha256=hashlib.sha256(b"print('v1')\n").hexdigest(),
+            after_sha256=hashlib.sha256(b"print('v2')\n").hexdigest(),
+        )
 
-    revert_resp = client.post("/agent/runs/api-run-1/revert", json={"call_id": "call-1"})
-    assert revert_resp.status_code == 200
-    assert revert_resp.json()["reverted"][0]["action"] == "restored"
-    assert (project / "src" / "main.py").read_text(encoding="utf-8") == "print('v1')\n"
+        revert_resp = client.post("/agent/runs/api-run-1/revert", json={"call_id": "call-1"})
+        assert revert_resp.status_code == 200
+        assert revert_resp.json()["reverted"][0]["action"] == "restored"
+        assert (project / "src" / "main.py").read_text(encoding="utf-8") == "print('v1')\n"
 
-    # Unknown run returns 404
-    missing_resp = client.post("/agent/runs/unknown-run/revert", json={})
-    assert missing_resp.status_code == 404
+        # Unknown run returns 404
+        missing_resp = client.post("/agent/runs/unknown-run/revert", json={})
+        assert missing_resp.status_code == 404
+    finally:
+        workspace_root_registry.clear_all_in_memory()
+        file_revert_registry.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -290,11 +301,16 @@ def test_git_status_and_git_diff_redact_sensitive_files(monkeypatch, tmp_path: P
     _init_git_repo(tmp_path)
     (tmp_path / "main.py").write_text("x = 1\n", encoding="utf-8")
     (tmp_path / ".env").write_text("SYNTHETIC_TOKEN=before\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(tmp_path), "add", "main.py", ".env"], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "add", "main.py", ".env"],
+        check=True,
+        timeout=30,
+    )
     subprocess.run(
         ["git", "-C", str(tmp_path), "commit", "-m", "initial"],
         check=True,
         capture_output=True,
+        timeout=30,
     )
 
     # Modify both main.py and .env
@@ -362,6 +378,10 @@ def test_write_file_overwrites_non_utf8_file(tmp_path: Path):
     legacy.write_bytes("caf\xe9\n".encode("latin-1"))
     adapter = WorkspaceFileAdapter(str(tmp_path))
 
+    preview = adapter.preview_write("legacy.txt", "cafe\n")
+    assert preview["existed_before"] is True
+    assert "+cafe" in preview["diff"]
+
     result = adapter.write_file("legacy.txt", "cafe\n")
 
     assert legacy.read_text(encoding="utf-8") == "cafe\n"
@@ -374,15 +394,18 @@ def test_git_tools_only_report_paths_inside_workspace_subdirectory(tmp_path: Pat
     sub.mkdir()
     (tmp_path / "outside.txt").write_text("outside\n", encoding="utf-8")
     (sub / "inside.txt").write_text("inside\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    (sub / "my secret.pem").write_text("PRIVATE-KEY-V1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True, timeout=30)
     subprocess.run(
         ["git", "-C", str(tmp_path), "commit", "-m", "initial"],
         check=True,
         capture_output=True,
+        timeout=30,
     )
     (tmp_path / "outside.txt").write_text("outside changed\n", encoding="utf-8")
     (sub / "inside.txt").write_text("inside changed\n", encoding="utf-8")
     (sub / "new file.txt").write_text("spaced\n", encoding="utf-8")
+    (sub / "my secret.pem").write_text("PRIVATE-KEY-V2\n", encoding="utf-8")
 
     adapter = WorkspaceFileAdapter(str(sub))
     status = adapter.git_status()
@@ -390,5 +413,51 @@ def test_git_tools_only_report_paths_inside_workspace_subdirectory(tmp_path: Pat
 
     paths = sorted(entry["path"] for entry in status["entries"])
     assert paths == ["inside.txt", "new file.txt"]
+    assert status["entries_truncated"] is False
     assert "inside changed" in diff["diff"]
     assert "outside" not in diff["diff"]
+    assert "PRIVATE-KEY" not in diff["diff"]
+
+    capped = adapter.git_status(max_entries=1)
+    assert len(capped["entries"]) == 1
+    assert capped["entries_truncated"] is True
+    assert capped["omitted_entries"] == 1
+
+    with pytest.raises(ValueError, match="begin with '-'"):
+        adapter.git_diff(path="--output=evil")
+    with pytest.raises(ValueError, match="escapes"):
+        adapter.git_diff(path="../outside.txt")
+
+
+def test_search_rejects_nested_quantifier_redos_and_finds_hidden_config(tmp_path: Path):
+    (tmp_path / ".eslintrc").write_text('{"root": true}\n', encoding="utf-8")
+    adapter = WorkspaceFileAdapter(str(tmp_path))
+
+    hits = adapter.search_text("root")
+    assert any(hit["path"] == ".eslintrc" for hit in hits)
+
+    with pytest.raises(ValueError, match="Nested regex quantifiers"):
+        adapter.search_text("(a+)+$", is_regex=True)
+    with pytest.raises(ValueError, match="backreferences"):
+        adapter.search_text(r"(foo)\1", is_regex=True)
+
+
+def test_expected_sha256_argument_rejects_non_hex_values(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+
+    registry = build_default_tool_registry()
+    call = ToolCall.create(
+        "workspace.write_file",
+        {"path": "a.txt", "content": "hi", "expected_sha256": "not-a-sha"},
+    )
+    ctx = ToolContext(
+        workspace_id=1,
+        chat_id=1,
+        run_id="bad-sha",
+        workspace_root=str(tmp_path),
+        invocation_approval=InvocationApproval(call),
+    )
+    result = registry.execute(call, ctx)
+    assert result.error == "invalid_arguments"
