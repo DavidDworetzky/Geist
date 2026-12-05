@@ -38,6 +38,7 @@ from app.api.v1.endpoints.mcp import router as mcp_router
 from app.api.v1.endpoints.memory import router as memory_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
+from app.api.v1.endpoints.prompt_schedules import router as prompt_schedules_router
 from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
 from app.api.v1.endpoints.routines import router as routines_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
@@ -78,6 +79,7 @@ from app.services.memory_context import build_memory_context
 from app.services.memory_scheduler import MEMORY_JOB_KIND  # noqa: F401
 from app.services.memory_service import get_chat_memory_settings
 from app.services.plugin_context import build_plugin_skills_context, install_plugin_support
+from app.services.prompt_scheduler import start_scheduler, stop_scheduler
 from app.services.routine_scheduler import RoutineScheduler
 from app.services.tool_approvals import approval_registry as tool_approval_registry
 from app.services.tool_intent_router import ToolIntentRouter
@@ -711,6 +713,7 @@ def create_app(
         try:
             chat_orchestrator.registry.startup()
             app.state.job_worker = start_worker()
+            app.state.prompt_scheduler = start_scheduler()
             routine_scheduler.start()
             app.state.ready = True
             yield
@@ -724,6 +727,7 @@ def create_app(
         install_loopback_security(app)
     app.state.ready = False
     app.state.job_worker = None
+    app.state.prompt_scheduler = None
     app.state.routine_scheduler = routine_scheduler
 
     # agent routes, for agentic flows.
@@ -951,6 +955,11 @@ def create_app(
 
     app.include_router(mcp_oauth_router, prefix="/api/v1/mcp", tags=["mcp"])
     app.include_router(plugins_router, prefix="/api/v1/plugins", tags=["plugins"])
+    app.include_router(
+        prompt_schedules_router,
+        prefix="/api/v1/prompt-schedules",
+        tags=["prompt-schedules"],
+    )
     app.include_router(
         provider_credentials_router,
         prefix="/api/v1/credentials",
@@ -1243,6 +1252,11 @@ def _database_is_ready() -> bool:
 
 def _stop_runtime_services() -> None:
     try:
+        stop_scheduler()
+    except Exception:
+        logger.exception("Failed to stop the prompt scheduler")
+
+    try:
         routine_scheduler.stop()
     except Exception:
         logger.exception("Failed to stop the routine scheduler")
@@ -1256,6 +1270,13 @@ def _stop_runtime_services() -> None:
         stop_worker()
     except Exception:
         logger.exception("Failed to stop the job worker")
+
+    try:
+        from app.services.inference import clear_inference_runtime_cache
+
+        clear_inference_runtime_cache()
+    except Exception:
+        logger.exception("Failed to clear the scheduled-inference runtime cache")
 
     try:
         from app.services.local_models import shutdown_local_model_manager
