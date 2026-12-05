@@ -10,8 +10,28 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from agents.architectures.base_runner import GenerationConfig
+from agents.architectures.chat_template_tools import provider_tool_name
 from agents.architectures.transformers_runner import TransformersRunner
 from agents.model_load_status import model_load_status_registry
+from agents.models.tool_calling import (
+    ChatMessage,
+    ModelRequestConfig,
+    ToolDefinition,
+    ToolExecutionOutput,
+)
+
+
+def _search_tool():
+    return ToolDefinition(
+        name="web.search",
+        description="Search the web",
+        arguments_schema={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+        handler=lambda _context, _arguments: ToolExecutionOutput(content="unused"),
+    )
 
 
 def _tokenizer():
@@ -70,6 +90,36 @@ def test_load_and_generate_uses_direct_suffix_decode(
     assert result[1]["content"] == "fast response"
 
 
+@patch("agents.architectures.transformers_runner.importlib.util.find_spec", return_value=None)
+@patch("agents.architectures.transformers_runner.AutoModelForCausalLM")
+@patch("agents.architectures.transformers_runner.AutoTokenizer")
+@patch("agents.architectures.transformers_runner.AutoConfig")
+def test_load_enables_tools_only_when_qwen_template_renders_catalog(
+    config_cls, tokenizer_cls, model_cls, _find_spec
+):
+    config_cls.from_pretrained.return_value = MagicMock(
+        architectures=["Qwen3ForCausalLM"], max_position_embeddings=64
+    )
+    tokenizer = _tokenizer()
+
+    def apply_template(_messages, **kwargs):
+        if kwargs.get("tokenize") is False:
+            return str(kwargs.get("tools") or [])
+        return {
+            "input_ids": torch.tensor([[1, 2, 3]]),
+            "attention_mask": torch.tensor([[1, 1, 1]]),
+        }
+
+    tokenizer.apply_chat_template.side_effect = apply_template
+    tokenizer_cls.from_pretrained.return_value = tokenizer
+    model_cls.from_pretrained.return_value = _model()
+
+    runner = TransformersRunner()
+    runner.load("Qwen/Qwen3-4B", {"device": "cpu"})
+
+    assert runner.supports_native_tool_calling is True
+
+
 def test_complete_messages_preserves_structured_conversation_roles():
     runner = TransformersRunner()
     runner.model_id = "test/model"
@@ -118,6 +168,35 @@ def test_complete_messages_reports_end_to_end_token_throughput():
     assert result.generation_stats.generation_tps is None
 
 
+def test_stream_model_turn_attaches_generation_stats():
+    runner = TransformersRunner()
+    runner.model_id = "test/model"
+    runner.model = _model()
+    runner.tokenizer = _tokenizer()
+    runner.config = MagicMock(max_position_embeddings=64)
+    runner.device = torch.device("cpu")
+
+    with patch(
+        "agents.architectures.transformers_runner.time.perf_counter",
+        side_effect=[10.0, 10.5],
+    ):
+        events = list(
+            runner.stream_model_turn(
+                [ChatMessage(role="user", content="hello")],
+                [],
+                ModelRequestConfig(max_tokens=8, temperature=0.0),
+            )
+        )
+
+    assert events[-1].turn is not None
+    stats = events[-1].turn.generation_stats
+    assert stats is not None
+    assert stats.backend == "transformers"
+    assert stats.prompt_tokens == 3
+    assert stats.completion_tokens == 2
+    assert stats.completion_tps == pytest.approx(4.0)
+
+
 def test_cuda_generation_timing_synchronizes_accelerator():
     runner = TransformersRunner()
     runner.device = torch.device("cuda")
@@ -126,6 +205,59 @@ def test_cuda_generation_timing_synchronizes_accelerator():
         runner._synchronize_device()
 
     sync.assert_called_once_with(torch.device("cuda"))
+
+
+@pytest.mark.parametrize("tool_format", ["json", "xml"])
+def test_native_tool_turn_injects_catalog_and_returns_structured_call(tool_format):
+    runner = TransformersRunner()
+    runner.model_id = "Qwen/Qwen3.8-27B" if tool_format == "xml" else "Qwen/Qwen3-4B"
+    runner.model = _model()
+    runner.tokenizer = _tokenizer()
+    runner.config = MagicMock(max_position_embeddings=64)
+    runner.model_spec = MagicMock(family="qwen", supports_function_calling=True)
+    runner.supports_native_tool_calling = True
+    safe_name = provider_tool_name("web.search")
+    runner.tokenizer.decode.return_value = (
+        f'<tool_call>{{"name":"{safe_name}","arguments":{{"query":"123"}}}}</tool_call>'
+        if tool_format == "json"
+        else f"<tool_call><function={safe_name}><parameter=query>123</parameter></function></tool_call>"
+    )
+
+    events = list(
+        runner.stream_model_turn(
+            [ChatMessage(role="user", content="Find celebrity news")],
+            [_search_tool()],
+            ModelRequestConfig(max_tokens=40, temperature=0.0),
+        )
+    )
+
+    template_call = runner.tokenizer.apply_chat_template.call_args
+    assert template_call.kwargs["tools"][0]["function"]["name"] == safe_name
+    assert template_call.kwargs["enable_thinking"] is False
+    turn = events[-1].turn
+    assert turn is not None
+    assert turn.tool_calls[0].name == "web.search"
+    assert turn.tool_calls[0].arguments == {"query": "123"}
+
+
+def test_stream_without_tools_preserves_existing_text_completion_path():
+    runner = TransformersRunner()
+    runner.model_id = "test/model"
+    runner.model = _model()
+    runner.tokenizer = _tokenizer()
+    runner.config = MagicMock(max_position_embeddings=64)
+
+    events = list(
+        runner.stream_model_turn(
+            [ChatMessage(role="user", content="hello")],
+            [],
+            ModelRequestConfig(max_tokens=8, temperature=0.0),
+        )
+    )
+
+    assert "tools" not in runner.tokenizer.apply_chat_template.call_args.kwargs
+    assert events[-1].turn is not None
+    assert events[-1].turn.text == "fast response"
 
 
 @patch("agents.architectures.transformers_runner.importlib.util.find_spec", return_value=None)

@@ -1,6 +1,7 @@
 import logging
 import uuid
 from dataclasses import dataclass, field
+from typing import Any
 
 from agents.models.chat_result import ToolCallResult, WorkArtifact
 from agents.models.generic_completion import GenericCompletion
@@ -20,6 +21,8 @@ class AgentCompletion:
     run_id: str | None = None
     tool_calls: list[ToolCallResult] = field(default_factory=list)
     artifacts: list[WorkArtifact] = field(default_factory=list)
+    orchestration: dict[str, Any] | None = None
+    instructions: list[dict[str, str]] = field(default_factory=list)
     generation_stats: list[GenerationStats] = field(default_factory=list)
 
     @classmethod
@@ -35,6 +38,7 @@ class AgentCompletion:
                 run_id=getattr(completion, "run_id", None),
                 tool_calls=getattr(completion, "tool_calls", []),
                 artifacts=getattr(completion, "artifacts", []),
+                orchestration=getattr(completion, "orchestration", None),
                 generation_stats=getattr(completion, "generation_stats", []),
             )
         elif isinstance(completion, LlamaCompletion):
@@ -48,6 +52,7 @@ class AgentCompletion:
                 run_id=getattr(completion, "run_id", None),
                 tool_calls=getattr(completion, "tool_calls", []),
                 artifacts=getattr(completion, "artifacts", []),
+                orchestration=getattr(completion, "orchestration", None),
                 generation_stats=getattr(completion, "generation_stats", []),
             )
         else:

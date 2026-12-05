@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 export interface VoiceOption {
   id: string;
@@ -8,6 +8,16 @@ export interface VoiceOption {
 export interface LanguageOption {
   code: string;
   display_name: string;
+}
+
+export interface VoiceArtifactStatus {
+  id: string;
+  status: string;
+  supported: boolean;
+  runtime_ready: boolean;
+  runtime_detail?: string | null;
+  license?: string | null;
+  license_url?: string | null;
 }
 
 export interface TTSModelInfo {
@@ -20,43 +30,67 @@ export interface TTSModelInfo {
   supports_voice_cloning: boolean;
   voices: VoiceOption[];
   languages: LanguageOption[];
+  artifact?: VoiceArtifactStatus;
 }
 
 export interface TTSProviderInfo {
   provider: string;
   display_name: string;
   type: string;
+  description?: string;
+  mode?: 'conversation';
   default_model: string;
   models: TTSModelInfo[];
+}
+
+export interface STTModelInfo {
+  id: string;
+  display_name: string;
+  sample_rate: number;
+  supports_auto_language?: boolean;
+  languages?: LanguageOption[];
+  runtime_ready?: boolean;
+  runtime_detail?: string | null;
+  artifact?: VoiceArtifactStatus;
+}
+
+export interface STTProviderInfo {
+  provider: string;
+  display_name: string;
+  type: string;
+  default_model: string;
+  runtime_ready?: boolean;
+  runtime_detail?: string | null;
+  models: STTModelInfo[];
 }
 
 export interface VoiceModelsResponse {
   default_provider: string;
   providers: TTSProviderInfo[];
+  default_stt_provider?: string;
+  stt_providers?: STTProviderInfo[];
 }
 
-interface UseVoiceModelsReturn {
+export interface UseVoiceModelsReturn {
   data: VoiceModelsResponse | null;
   loading: boolean;
   error: string | null;
 }
 
 /**
- * Fetches the supported voice/TTS provider catalog from the backend.
+ * Fetches the supported voice TTS and STT provider catalog from the backend.
  * The fetch is deferred until `enabled` is true so the chat input does not
- * hit the API unless the user actually opens the voice settings panel.
+ * hit the API unless voice controls are active.
  */
 const useVoiceModels = (enabled: boolean): UseVoiceModelsReturn => {
   const [data, setData] = useState<VoiceModelsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const requestedRef = useRef(false);
 
   useEffect(() => {
-    if (!enabled || requestedRef.current) {
+    if (!enabled) {
       return;
     }
-    requestedRef.current = true;
 
     let cancelled = false;
     setLoading(true);
@@ -87,6 +121,7 @@ const useVoiceModels = (enabled: boolean): UseVoiceModelsReturn => {
 
     return () => {
       cancelled = true;
+      setLoading(false);
     };
   }, [enabled]);
 

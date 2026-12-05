@@ -14,10 +14,13 @@ def make_settings_model(local_model: str) -> UserSettingsModel:
         default_agent_type="local",
         default_local_model=local_model,
         default_local_artifact_id=None,
+        llama_backend=None,
+        llama_gpu_device_ids=[],
         default_online_model="gpt-4",
         default_online_provider="openai",
         default_file_archives=[],
         enable_rag_by_default=True,
+        agentic_mode_enabled=True,
         default_max_tokens=4096,
         default_temperature=1.0,
         default_top_p=1.0,
@@ -25,6 +28,7 @@ def make_settings_model(local_model: str) -> UserSettingsModel:
         default_presence_penalty=0.0,
         backup_providers=[],
         ui_preferences={},
+        agent_permissions={},
         create_date=now,
         update_date=now,
     )
@@ -37,7 +41,7 @@ def test_returns_canonical_local_model_for_legacy_settings():
         "app.services.user_settings_service.get_user_settings",
         return_value=settings_model,
     ):
-        response = UserSettingsService.get_user_settings_by_id(1)
+        response = UserSettingsService.get_workspace_settings_by_id(1)
 
     assert response is not None
     assert response.default_local_model == "meta-llama/Meta-Llama-3.1-8B-Instruct"
@@ -56,7 +60,7 @@ def test_persists_canonical_local_model_for_legacy_update():
             return_value=settings_model,
         ) as update_settings,
     ):
-        response = UserSettingsService.update_user_settings_by_id(
+        response = UserSettingsService.update_workspace_settings_by_id(
             1,
             UserSettingsUpdate(default_local_model="Meta-Llama-3.1-8B-Instruct"),
         )

@@ -8,7 +8,10 @@ an immutable upstream revision and, when available, an expected SHA-256.
 from __future__ import annotations
 
 import atexit
+import errno
 import hashlib
+import importlib.metadata
+import importlib.util
 import json
 import logging
 import os
@@ -17,16 +20,18 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO
 
 import httpx
 from huggingface_hub import hf_hub_url
 
+from agents.architectures.llama_server_process import llama_server_runtime_available
 from app.runtime_config import default_data_dir
 
 
@@ -34,6 +39,23 @@ logger = logging.getLogger(__name__)
 
 GGUF_MAGIC = b"GGUF"
 COPY_CHUNK_SIZE = 4 * 1024 * 1024
+DOWNLOAD_DISK_RESERVE_BYTES = 256 * 1024 * 1024
+DIRECTORY_FORMATS = {"snapshot", "bundle"}
+
+
+@dataclass(frozen=True)
+class LocalModelComponent:
+    """One pinned Hugging Face source inside a composite artifact."""
+
+    id: str
+    repo_id: str
+    revision: str
+    destination: str
+    filename: str | None = None
+    allow_patterns: tuple[str, ...] | None = None
+    required_files: tuple[str, ...] = ()
+    sha256: str | None = None
+    size_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +78,16 @@ class LocalModelArtifact:
     supports_tool_calling: bool = False
     allow_patterns: tuple[str, ...] | None = None
     requires_auth: bool = False
+    modality: str = "llm"
+    runtime: str | None = None
+    validation_profile: str = "causal_lm"
+    components: tuple[LocalModelComponent, ...] = ()
+    sample_rate: int | None = None
+    default_voice: str | None = None
+    license_url: str | None = None
+    primary_weight: str | None = None
+    primary_weight_size_bytes: int | None = None
+    primary_weight_sha256: str | None = None
 
 
 # Official Qwen GGUF metadata verified for the pinned artifact.  Keeping this
@@ -117,6 +149,301 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
             "*.safetensors",
         ),
     ),
+    LocalModelArtifact(
+        id="qwen3.8-27b-q4-k-m-gguf",
+        model_id="Qwen/Qwen3.8-27B",
+        display_name="Qwen 3.8 27B Q4_K_M (GGUF)",
+        format="gguf",
+        backend="llama_server",
+        repo_id="ggml-org/Qwen3.8-27B-GGUF",
+        revision="0669b98607d47046c7c2b3f801011d54a08cfccf",
+        filename="Qwen3.8-27B-Q4_K_M.gguf",
+        size_bytes=18_973_870_432,
+        sha256="31629f53165ab6a7dad8c9847dcfd1fdf55829dac1e6e748f4a68581b0033d34",
+        quantization="Q4_K_M",
+        license="Apache-2.0",
+        supports_tool_calling=True,
+    ),
+    LocalModelArtifact(
+        id="kokoro-82m-bf16-mlx",
+        model_id="hexgrad/Kokoro-82M",
+        display_name="Vera · Kokoro 82M (MLX BF16)",
+        format="snapshot",
+        backend="mlx_audio",
+        runtime="mlx_audio",
+        modality="tts",
+        repo_id="mlx-community/Kokoro-82M-bf16",
+        revision="a71e4d38b236d968966a2002c4c895dbd12b1c3c",
+        filename="snapshot",
+        size_bytes=327_639_823,
+        primary_weight_sha256="4e9ecdf03b8b6cf906070390237feda473dc13327cb8d56a43deaa374c02acd8",
+        quantization="BF16",
+        license="Apache-2.0",
+        license_url="https://huggingface.co/hexgrad/Kokoro-82M",
+        validation_profile="kokoro_tts_mlx",
+        sample_rate=24_000,
+        default_voice="af_heart",
+        primary_weight="kokoro-v1_0.safetensors",
+        primary_weight_size_bytes=327_115_152,
+        allow_patterns=(
+            "config.json",
+            "kokoro-v1_0.safetensors",
+            "voices/af_heart.safetensors",
+        ),
+    ),
+    LocalModelArtifact(
+        id="qwen3-tts-0.6b-customvoice-mlx-6bit",
+        model_id="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+        display_name="Qwen3 TTS 0.6B CustomVoice (MLX 6-bit)",
+        format="snapshot",
+        backend="mlx_audio",
+        runtime="mlx_audio",
+        modality="tts",
+        repo_id="mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-6bit",
+        revision="7dc92af14613355896fcab13b268c19ede233139",
+        filename="snapshot",
+        size_bytes=1_830_000_000,  # Approximate snapshot capacity budget, not a checksum size.
+        primary_weight_sha256="77f20155cf00cc7cbafeb6f51863e27bda9051603557d815f0f24e95a5a79513",
+        quantization="6-bit",
+        license="Apache-2.0",
+        license_url="https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+        validation_profile="qwen_tts_mlx",
+        sample_rate=24_000,
+        default_voice="Aiden",
+        primary_weight="model.safetensors",
+        primary_weight_size_bytes=1_146_758_090,
+        allow_patterns=(
+            "*.json",
+            "*.txt",
+            "*.safetensors",
+            "speech_tokenizer/*.json",
+            "speech_tokenizer/*.safetensors",
+        ),
+    ),
+    LocalModelArtifact(
+        id="magpie-tts-multilingual-357m-nemo-speech",
+        model_id="nvidia/magpie_tts_multilingual_357m",
+        display_name="NVIDIA Magpie TTS Multilingual 357M (F16)",
+        format="bundle",
+        backend="nemo_speech",
+        runtime="nemo_speech",
+        modality="tts",
+        filename="bundle",
+        size_bytes=527_427_936,
+        quantization="F16",
+        license="NVIDIA Open Model License",
+        license_url=(
+            "https://www.nvidia.com/en-us/agreements/enterprise-software/"
+            "nvidia-open-model-license/"
+        ),
+        validation_profile="magpie_tts",
+        sample_rate=22_050,
+        default_voice="John",
+        components=(
+            LocalModelComponent(
+                id="magpie_model",
+                repo_id="nvidia/magpie_tts_multilingual_357m",
+                revision="61a0a4494a40e85adecebaa02b4aa6c70b5fef0d",
+                destination="magpie",
+                filename="magpie_tts_multilingual_357m.v2602.f16.gguf",
+                size_bytes=448_604_832,
+                sha256="901d299a8b1df016cf81cae0089a7a7c15627b9633d033357e15a47d9a219a75",
+            ),
+            LocalModelComponent(
+                id="tokenizer",
+                repo_id="nvidia/magpie_tts_multilingual_357m",
+                revision="61a0a4494a40e85adecebaa02b4aa6c70b5fef0d",
+                destination="magpie",
+                allow_patterns=("tokenizer/*",),
+                required_files=("tokenizer/ipa_cmudict-0.7b_nv23.01.txt",),
+            ),
+            LocalModelComponent(
+                id="codec",
+                repo_id="nvidia/nemo-nano-codec-22khz-1.89kbps-21.5fps",
+                revision="fc00890b604aa2de298d2641ffc6c5f6caf8c4d7",
+                destination="codec",
+                filename="nemo_nano_codec_22khz_1.89kbps_21.5fps.decoder.f16.gguf",
+                size_bytes=78_823_104,
+                sha256="cc86d36d821a27cdc1d4ef600a3e2b0dabe76e88fcc2a8652d9543134c07ef2d",
+            ),
+        ),
+    ),
+    LocalModelArtifact(
+        id="whisper-large-v3-turbo-transformers",
+        model_id="openai/whisper-large-v3-turbo",
+        display_name="Whisper Large v3 Turbo (Local STT)",
+        format="snapshot",
+        backend="transformers_whisper",
+        runtime="transformers_whisper",
+        modality="stt",
+        repo_id="openai/whisper-large-v3-turbo",
+        revision="41f01f3fe87f28c78e2fbf8b568835947dd65ed9",
+        filename="snapshot",
+        size_bytes=1_620_000_000,
+        quantization="BF16/FP16",
+        license="MIT",
+        license_url="https://huggingface.co/openai/whisper-large-v3-turbo",
+        validation_profile="whisper_stt_transformers",
+        sample_rate=16_000,
+        primary_weight="model.safetensors",
+        primary_weight_size_bytes=1_617_824_864,
+        primary_weight_sha256="542566a422ae4f3fd23f1ba11add198fca01bbf82e66e6a2857b3f608b1eb9d1",
+        allow_patterns=(
+            "config.json",
+            "generation_config.json",
+            "preprocessor_config.json",
+            "tokenizer_config.json",
+            "tokenizer.json",
+            "vocab.json",
+            "merges.txt",
+            "normalizer.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "model.safetensors",
+        ),
+    ),
+    LocalModelArtifact(
+        id="inkling-2-mini-mlx",
+        model_id="thinkingmachines/Inkling-2-Mini",
+        display_name="Inkling 2 Mini NVFP4/MXFP8 (MLX)",
+        format="snapshot",
+        backend="mlx_llama",
+        repo_id="thinkingmachines/Inkling-2-Mini",
+        revision="ed40e7da625f594fc9c4990f5f66be24873c22d7",
+        filename="snapshot",
+        size_bytes=20_191_385_756,
+        quantization="NVFP4/MXFP8",
+        license="Apache-2.0",
+        supports_tool_calling=True,
+        allow_patterns=(
+            "*.json",
+            "*.jinja",
+            "model*.safetensors",
+            "tiktoken/*",
+        ),
+    ),
+    LocalModelArtifact(
+        id="inkling-2-mini-4bit-mlx",
+        model_id="thinkingmachines/Inkling-2-Mini",
+        display_name="Inkling 2 Mini 4-bit (MLX)",
+        format="snapshot",
+        backend="mlx_llama",
+        repo_id="mlx-community/Inkling-2-Mini-4bit",
+        revision="9856dc53edead71405f8348930937c3638ff21a2",
+        filename="snapshot",
+        size_bytes=17_334_504_961,
+        quantization="4-bit",
+        license="Apache-2.0",
+        supports_tool_calling=True,
+        allow_patterns=(
+            "*.json",
+            "*.jinja",
+            "*.safetensors",
+        ),
+    ),
+    LocalModelArtifact(
+        id="inkling-2-mini-uncensored-mlx",
+        model_id="OpenUncensored/Inkling-2-Mini-Uncensored",
+        display_name="Inkling 2 Mini Uncensored NVFP4/MXFP8 (MLX)",
+        format="snapshot",
+        backend="mlx_llama",
+        repo_id="OpenUncensored/Inkling-2-Mini-Uncensored",
+        revision="4e5f06d72b5a70c9dcd5e8046aea576eb3ee8487",
+        filename="snapshot",
+        size_bytes=19_555_785_454,
+        quantization="NVFP4/MXFP8",
+        license="Apache-2.0",
+        supports_tool_calling=True,
+        allow_patterns=(
+            "*.json",
+            "*.jinja",
+            "model*.safetensors",
+            "tiktoken/*",
+        ),
+    ),
+    LocalModelArtifact(
+        id="qwen3-4b-abliterated-q4-k-m-gguf",
+        model_id="mlabonne/Qwen3-4B-abliterated",
+        display_name="Qwen 3 4B Abliterated Q4_K_M (GGUF)",
+        format="gguf",
+        backend="llama_server",
+        repo_id="bartowski/mlabonne_Qwen3-4B-abliterated-GGUF",
+        revision="22253b429533b604f50239136fc6b03300bd9ac6",
+        filename="mlabonne_Qwen3-4B-abliterated-Q4_K_M.gguf",
+        size_bytes=2_497_280_544,
+        sha256="004f7b8f59ccd5fa42258c52aa2087b89524cced84e955b9c8b115035ca073b2",
+        quantization="Q4_K_M",
+        license="Apache-2.0",
+        supports_tool_calling=True,
+    ),
+    LocalModelArtifact(
+        id="qwen3-8b-abliterated-mxfp4-mlx",
+        model_id="huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        display_name="Qwen 3 8B Abliterated v2 MXFP4 (MLX)",
+        format="snapshot",
+        backend="mlx_llama",
+        repo_id="mlx-community/Qwen3-8B-abliterated-v2-mxfp4",
+        revision="0310576b3aa0daf9d8ad6ec370ff2c545ef02194",
+        filename="snapshot",
+        size_bytes=4_363_330_261,
+        quantization="MXFP4",
+        license="Apache-2.0",
+        supports_tool_calling=True,
+        allow_patterns=(
+            "*.json",
+            "*.jinja",
+            "*.safetensors",
+        ),
+    ),
+    LocalModelArtifact(
+        id="qwen3-8b-abliterated-q4-k-m-gguf",
+        model_id="huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        display_name="Qwen 3 8B Abliterated v2 Q4_K_M (GGUF)",
+        format="gguf",
+        backend="llama_server",
+        repo_id="mradermacher/Huihui-Qwen3-8B-abliterated-v2-GGUF",
+        revision="64c8e52a68276ef181b7695813c5883070b783a0",
+        filename="Huihui-Qwen3-8B-abliterated-v2.Q4_K_M.gguf",
+        size_bytes=5_027_780_352,
+        sha256="0bdba3b32d450374b3c404d9ad531703db139b33798149efc84e2bce45eedbb5",
+        quantization="Q4_K_M",
+        license="Apache-2.0",
+        supports_tool_calling=True,
+    ),
+    LocalModelArtifact(
+        id="qwen3.8-27b-abliterated-4bit-mlx",
+        model_id="huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+        display_name="Qwen 3.8 27B Abliterated 4-bit (MLX)",
+        format="snapshot",
+        backend="mlx_llama",
+        repo_id="daguoagi/Huihui-Qwen3.8-27B-abliterated-MLX-4bit",
+        revision="04e51e1be8e1388f38fff8ec567a6e3277769e76",
+        filename="snapshot",
+        size_bytes=16_081_488_730,
+        quantization="4-bit",
+        license="Apache-2.0",
+        supports_tool_calling=True,
+        allow_patterns=(
+            "*.json",
+            "*.jinja",
+            "*.safetensors",
+        ),
+    ),
+    LocalModelArtifact(
+        id="qwen3.8-27b-abliterated-q4-k-m-gguf",
+        model_id="huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+        display_name="Qwen 3.8 27B Abliterated Q4_K_M (GGUF)",
+        format="gguf",
+        backend="llama_server",
+        repo_id="mradermacher/Huihui-Qwen3.8-27B-abliterated-GGUF",
+        revision="c5f7e0aadea2b1720b59b8a02e323d2bbc9257d3",
+        filename="Huihui-Qwen3.8-27B-abliterated.Q4_K_M.gguf",
+        size_bytes=16_810_715_296,
+        sha256="4225f7248586317aedf4f1cd3370ec25eca1c1dcd2ddf7c22145a36b4ec40eac",
+        quantization="Q4_K_M",
+        license="Apache-2.0",
+        supports_tool_calling=True,
+    ),
 )
 
 
@@ -126,6 +453,20 @@ ArtifactSupportFunction = Callable[[LocalModelArtifact], bool]
 
 class ModelDownloadCancelledError(RuntimeError):
     """Raised inside a download worker after a user cancellation request."""
+
+
+class InsufficientStorageError(RuntimeError):
+    """Raised before a model download when its storage target is too small."""
+
+
+def _format_size(size_bytes: int) -> str:
+    value = float(size_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            digits = 0 if unit == "B" else 1
+            return f"{value:.{digits}f} {unit}"
+        value /= 1024
+    return f"{size_bytes} B"
 
 
 def default_model_home(environment: dict[str, str] | None = None) -> Path:
@@ -150,6 +491,26 @@ def _safe_component(value: str) -> str:
     return normalized
 
 
+def _safe_relative_path(value: str) -> Path:
+    if not value or "\\" in value:
+        raise ValueError("Artifact path must be a non-empty POSIX relative path")
+    relative = Path(value)
+    if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
+        raise ValueError("Artifact path escapes its managed directory")
+    return relative
+
+
+def _safe_relative_directory(value: str) -> Path:
+    return _safe_relative_path(value)
+
+
+def _safe_relative_filename(value: str) -> Path:
+    relative = _safe_relative_path(value)
+    if len(relative.parts) != 1:
+        raise ValueError("Artifact filename must not include a directory")
+    return relative
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -171,21 +532,142 @@ def local_artifact_supported(
     *,
     system: str | None = None,
     machine: str | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> bool:
     """Return whether this distribution has a runnable backend for an artifact."""
 
     platform_name = (system or platform.system()).lower()
     architecture = (machine or platform.machine()).lower()
     if artifact.backend == "llama_server":
-        return (platform_name, architecture) in {
+        platform_supported = (platform_name, architecture) in {
             ("windows", "amd64"),
             ("windows", "x86_64"),
             ("linux", "amd64"),
             ("linux", "x86_64"),
         }
+        return platform_supported and llama_server_runtime_available(
+            environment,
+            system=platform_name,
+        )
     if artifact.backend == "mlx_llama":
         return platform_name == "darwin" and architecture in {"arm64", "aarch64"}
+    if artifact.backend == "mlx_audio":
+        return platform_name == "darwin" and architecture in {"arm64", "aarch64"}
+    if artifact.backend == "nemo_speech":
+        return platform_name == "linux" and architecture in {"amd64", "x86_64"}
     return True
+
+
+def resolve_nemo_speech_library(environment: dict[str, str] | None = None) -> str | None:
+    """Find the NeMo-Speech.cpp TTS shared library without mutating the host."""
+
+    env = environment if environment is not None else os.environ
+    return _resolve_nemo_speech_library(
+        env.get("GEIST_NEMO_SPEECH_LIBRARY"),
+        env.get("GEIST_NEMO_SPEECH_HOME"),
+        int(time.monotonic() // 30),
+    )
+
+
+@lru_cache(maxsize=16)
+def _resolve_nemo_speech_library(
+    configured: str | None,
+    runtime_home: str | None,
+    refresh_window: int,
+) -> str | None:
+    # Cache misses too, but discover a newly installed runtime within 30 seconds.
+    if configured and Path(configured).expanduser().is_file():
+        return str(Path(configured).expanduser().resolve())
+
+    if runtime_home:
+        root = Path(runtime_home).expanduser()
+        for relative in (
+            "lib/libnemo_speech_tts.so",
+            "bin/libnemo_speech_tts.so",
+            "lib/libnemo_speech_tts.dylib",
+            "bin/nemo_speech_tts.dll",
+        ):
+            candidate = root / relative
+            if candidate.is_file():
+                return str(candidate.resolve())
+
+    import ctypes.util
+
+    return ctypes.util.find_library("nemo_speech_tts")
+
+
+def local_artifact_runtime_status(artifact: LocalModelArtifact) -> tuple[bool, str | None]:
+    """Return runtime availability separately from platform compatibility."""
+
+    if artifact.runtime == "mlx_audio":
+        required_modules = ["mlx_audio"]
+        if artifact.validation_profile == "kokoro_tts_mlx":
+            required_modules.extend(("misaki", "en_core_web_sm"))
+        missing_modules = [
+            module for module in required_modules if importlib.util.find_spec(module) is None
+        ]
+        ready = not missing_modules
+        installed_version = None
+        if ready:
+            try:
+                installed_version = importlib.metadata.version("mlx-audio")
+            except importlib.metadata.PackageNotFoundError:
+                ready = False
+            else:
+                version_numbers = tuple(
+                    int(value) for value in re.findall(r"\d+", installed_version)[:3]
+                )
+                ready = version_numbers >= (0, 5, 1)
+        return (
+            ready,
+            None
+            if ready
+            else (
+                "The macOS voice extra must include MLX Audio 0.5.1 or newer"
+                + (
+                    " plus its locked English speech assets"
+                    if artifact.validation_profile == "kokoro_tts_mlx"
+                    else ""
+                )
+                + "; "
+                + (
+                    f"version {installed_version} is installed."
+                    if installed_version
+                    else (
+                        "missing: " + ", ".join(missing_modules)
+                        if missing_modules
+                        else "the runtime is not installed in this Geist environment."
+                    )
+                )
+            ),
+        )
+    if artifact.runtime == "nemo_speech":
+        ready = resolve_nemo_speech_library() is not None
+        return (
+            ready,
+            None
+            if ready
+            else (
+                "NeMo-Speech.cpp's TTS shared library was not found. Set "
+                "GEIST_NEMO_SPEECH_HOME or GEIST_NEMO_SPEECH_LIBRARY."
+            ),
+        )
+    if artifact.runtime == "transformers_whisper":
+        required_modules = ["transformers", "torch"]
+        missing_modules = [
+            module for module in required_modules if importlib.util.find_spec(module) is None
+        ]
+        ready = not missing_modules
+        return (
+            ready,
+            None
+            if ready
+            else (
+                "Local Whisper STT requires transformers and torch; missing: "
+                + ", ".join(missing_modules)
+            ),
+        )
+    return True, None
 
 
 class LocalModelManager:
@@ -236,7 +718,10 @@ class LocalModelManager:
             for state in self._states.values():
                 if state.get("status") in {"queued", "downloading", "importing"}:
                     state["status"] = "failed"
-                    state["error"] = "The previous model operation was interrupted."
+                    state["error"] = "Install was interrupted."
+                elif state.get("status") == "cancelling":
+                    state["status"] = "cancelled"
+                    state["error"] = None
 
     def _save_index_locked(self) -> None:
         self.model_home.mkdir(parents=True, exist_ok=True)
@@ -255,9 +740,9 @@ class LocalModelManager:
 
     def _artifact_path(self, artifact: LocalModelArtifact) -> Path:
         filename = Path(artifact.filename).name
-        if artifact.format == "snapshot":
-            if filename != "snapshot":
-                raise ValueError(f"Unsafe snapshot directory for artifact {artifact.id}")
+        if artifact.format in DIRECTORY_FORMATS:
+            if filename != artifact.format:
+                raise ValueError(f"Unsafe {artifact.format} directory for artifact {artifact.id}")
             return self.artifacts_dir / _safe_component(artifact.id) / filename
         if (
             filename != artifact.filename
@@ -269,12 +754,89 @@ class LocalModelManager:
         return self.artifacts_dir / _safe_component(artifact.id) / filename
 
     def _partial_path(self, artifact: LocalModelArtifact) -> Path:
-        suffix = "partial.snapshot" if artifact.format == "snapshot" else "partial.gguf"
+        suffix = (
+            f"partial.{artifact.format}" if artifact.format in DIRECTORY_FORMATS else "partial.gguf"
+        )
         return self.downloads_dir / f"{_safe_component(artifact.id)}.{suffix}"
 
     @staticmethod
+    def _existing_parent(path: Path) -> Path:
+        candidate = path
+        while not candidate.exists() and candidate != candidate.parent:
+            candidate = candidate.parent
+        return candidate
+
+    def _require_download_capacity(self, artifact: LocalModelArtifact) -> None:
+        if artifact.size_bytes is None:
+            return
+        partial = self._partial_path(artifact)
+        downloaded = self._payload_size(partial) if partial.exists() else 0
+        remaining = max(0, artifact.size_bytes - downloaded)
+        required = remaining + DOWNLOAD_DISK_RESERVE_BYTES
+        storage_root = self._existing_parent(self.model_home)
+        available = shutil.disk_usage(storage_root).free
+        if available < required:
+            raise InsufficientStorageError(
+                f"Not enough space to install {artifact.display_name}. "
+                f"{_format_size(required)} needed; {_format_size(available)} available."
+            )
+
+    @staticmethod
     def _artifact_exists(artifact: LocalModelArtifact, path: Path) -> bool:
-        return path.is_dir() if artifact.format == "snapshot" else path.is_file()
+        return path.is_dir() if artifact.format in DIRECTORY_FORMATS else path.is_file()
+
+    def _remove_artifact_target(self, artifact: LocalModelArtifact) -> None:
+        target = self._artifact_path(artifact)
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink(missing_ok=True)
+        self._verified_files.pop(artifact.id, None)
+        with suppress(OSError):
+            target.parent.rmdir()
+
+    def _installed_artifact_error(
+        self,
+        artifact: LocalModelArtifact,
+        target: Path,
+    ) -> str | None:
+        """Quickly detect persisted installation state that no longer matches disk."""
+
+        if not self._artifact_exists(artifact, target):
+            return f"Installed model files are missing from {target}."
+        try:
+            if artifact.format == "snapshot":
+                self._verify_snapshot(artifact, target, verify_weights=False)
+            elif artifact.format == "bundle":
+                self._verify_bundle(artifact, target, verify_weights=False)
+            else:
+                _validate_gguf(target)
+                if artifact.size_bytes is not None and target.stat().st_size != artifact.size_bytes:
+                    return (
+                        f"Local GGUF size {target.stat().st_size} does not match expected "
+                        f"{artifact.size_bytes}"
+                    )
+        except (OSError, ValueError) as error:
+            return str(error)
+        return None
+
+    @staticmethod
+    def _mark_not_installed(
+        state: dict[str, Any],
+        artifact: LocalModelArtifact,
+    ) -> None:
+        progress_uses_bytes = artifact.size_bytes is not None
+        state.update(
+            status="not_installed",
+            bytes_downloaded=0,
+            total_bytes=artifact.size_bytes,
+            progress_unit="bytes" if progress_uses_bytes else "files",
+            progress_completed=0,
+            progress_total=artifact.size_bytes if progress_uses_bytes else None,
+            sha256=None,
+            path=None,
+            error=None,
+        )
 
     def _state_for_locked(self, artifact: LocalModelArtifact) -> dict[str, Any]:
         state = self._states.setdefault(
@@ -288,24 +850,34 @@ class LocalModelManager:
                 "path": None,
             },
         )
-        state.setdefault("progress_unit", "files" if artifact.format == "snapshot" else "bytes")
+        progress_uses_bytes = artifact.format != "snapshot" or artifact.size_bytes is not None
+        state.setdefault("progress_unit", "bytes" if progress_uses_bytes else "files")
         state.setdefault("progress_completed", state.get("bytes_downloaded", 0))
         state.setdefault("progress_total", state.get("total_bytes"))
         target = self._artifact_path(artifact)
+        if state.get("status") == "installed":
+            mismatch = self._installed_artifact_error(artifact, target)
+            if mismatch:
+                self._mark_not_installed(state, artifact)
+            else:
+                state.update(path=str(target), error=None)
+            return state
         if self._artifact_exists(artifact, target) and state.get("status") != "installed":
             try:
                 checksum = self._verify_artifact_file(artifact, target)
-            except (OSError, ValueError) as error:
-                state.update(status="failed", path=None, error=str(error))
+            except (OSError, ValueError):
+                self._mark_not_installed(state, artifact)
             else:
                 installed_size = self._payload_size(target)
                 state.update(
                     status="installed",
                     bytes_downloaded=installed_size,
                     total_bytes=installed_size,
-                    progress_completed=(1 if artifact.format == "snapshot" else installed_size),
-                    progress_total=(1 if artifact.format == "snapshot" else installed_size),
-                    sha256=(None if artifact.format == "snapshot" else checksum),
+                    progress_completed=(
+                        1 if artifact.format in DIRECTORY_FORMATS else installed_size
+                    ),
+                    progress_total=(1 if artifact.format in DIRECTORY_FORMATS else installed_size),
+                    sha256=(None if artifact.format in DIRECTORY_FORMATS else checksum),
                     path=str(target),
                     error=None,
                 )
@@ -322,6 +894,8 @@ class LocalModelManager:
 
         if artifact.format == "snapshot":
             return self._verify_snapshot(artifact, path)
+        if artifact.format == "bundle":
+            return self._verify_bundle(artifact, path)
 
         _validate_gguf(path)
         stats = path.stat()
@@ -330,20 +904,16 @@ class LocalModelManager:
                 f"Local GGUF size {stats.st_size} does not match expected {artifact.size_bytes}"
             )
 
-        cached = self._verified_files.get(artifact.id)
-        fingerprint = (stats.st_mtime_ns, stats.st_size)
-        if cached is not None and cached[:2] == fingerprint:
-            checksum = cached[2]
-        else:
-            checksum = _sha256_file(path)
-            self._verified_files[artifact.id] = (*fingerprint, checksum)
+        checksum = self._file_sha256(artifact.id, path)
         if artifact.sha256 is not None and checksum.casefold() != artifact.sha256.casefold():
             self._verified_files.pop(artifact.id, None)
             raise ValueError("Local GGUF SHA-256 does not match the managed artifact")
         return checksum
 
     @staticmethod
-    def _verify_snapshot(artifact: LocalModelArtifact, path: Path) -> str:
+    def _verify_snapshot(
+        artifact: LocalModelArtifact, path: Path, *, verify_weights: bool = True
+    ) -> str:
         if not path.is_dir():
             raise ValueError("Managed MLX snapshot is not a directory")
         manifest_path = path / ".geist-artifact.json"
@@ -355,28 +925,203 @@ class LocalModelManager:
             raise ValueError("Managed MLX snapshot belongs to a different artifact")
         if artifact.revision and manifest.get("revision") != artifact.revision:
             raise ValueError("Managed MLX snapshot revision does not match the curated artifact")
-        if not (path / "config.json").is_file():
-            raise ValueError("Managed MLX snapshot is missing config.json")
-        if not ((path / "tokenizer.json").is_file() or (path / "tokenizer.model").is_file()):
-            raise ValueError("Managed MLX snapshot is missing tokenizer files")
-        if not any(path.glob("*.safetensors")):
-            raise ValueError("Managed MLX snapshot is missing safetensors weights")
+        if artifact.validation_profile == "kokoro_tts_mlx":
+            kokoro_required = (
+                "config.json",
+                "kokoro-v1_0.safetensors",
+                "voices/af_heart.safetensors",
+            )
+            missing = [relative for relative in kokoro_required if not (path / relative).is_file()]
+            if missing:
+                raise ValueError("Managed Kokoro TTS snapshot is incomplete: " + ", ".join(missing))
+            if artifact.primary_weight:
+                primary_weight = path / _safe_relative_path(artifact.primary_weight)
+                primary_size = primary_weight.stat().st_size
+                if (
+                    artifact.primary_weight_size_bytes is not None
+                    and primary_size != artifact.primary_weight_size_bytes
+                ):
+                    raise ValueError("Managed Kokoro TTS primary weight has an unexpected size")
+                if (
+                    verify_weights
+                    and artifact.primary_weight_sha256
+                    and (
+                        _sha256_file(primary_weight).casefold()
+                        != artifact.primary_weight_sha256.casefold()
+                    )
+                ):
+                    raise ValueError(
+                        "Managed Kokoro TTS primary weight failed SHA-256 verification"
+                    )
+        elif artifact.validation_profile == "qwen_tts_mlx":
+            qwen_required = (
+                "config.json",
+                "model.safetensors",
+                "vocab.json",
+                "merges.txt",
+                "speech_tokenizer/config.json",
+                "speech_tokenizer/model.safetensors",
+            )
+            missing = [relative for relative in qwen_required if not (path / relative).is_file()]
+            if missing:
+                raise ValueError("Managed Qwen TTS snapshot is incomplete: " + ", ".join(missing))
+            if artifact.primary_weight:
+                primary_weight = path / _safe_relative_path(artifact.primary_weight)
+                primary_size = primary_weight.stat().st_size
+                if (
+                    artifact.primary_weight_size_bytes is not None
+                    and primary_size != artifact.primary_weight_size_bytes
+                ):
+                    raise ValueError("Managed Qwen TTS primary weight has an unexpected size")
+                if (
+                    verify_weights
+                    and artifact.primary_weight_sha256
+                    and (
+                        _sha256_file(primary_weight).casefold()
+                        != artifact.primary_weight_sha256.casefold()
+                    )
+                ):
+                    raise ValueError("Managed Qwen TTS primary weight failed SHA-256 verification")
+        elif artifact.validation_profile == "whisper_stt_transformers":
+            whisper_required = (
+                "config.json",
+                "preprocessor_config.json",
+                "model.safetensors",
+            )
+            missing = [relative for relative in whisper_required if not (path / relative).is_file()]
+            if missing:
+                raise ValueError(
+                    "Managed local Whisper STT snapshot is incomplete: " + ", ".join(missing)
+                )
+            if not ((path / "tokenizer.json").is_file() or (path / "vocab.json").is_file()):
+                raise ValueError("Managed local Whisper STT snapshot is missing tokenizer files")
+            if artifact.primary_weight:
+                primary_weight = path / _safe_relative_path(artifact.primary_weight)
+                primary_size = primary_weight.stat().st_size
+                if (
+                    artifact.primary_weight_size_bytes is not None
+                    and primary_size != artifact.primary_weight_size_bytes
+                ):
+                    raise ValueError(
+                        "Managed local Whisper STT primary weight has an unexpected size"
+                    )
+                if (
+                    verify_weights
+                    and artifact.primary_weight_sha256
+                    and (
+                        _sha256_file(primary_weight).casefold()
+                        != artifact.primary_weight_sha256.casefold()
+                    )
+                ):
+                    raise ValueError(
+                        "Managed local Whisper STT primary weight failed SHA-256 verification"
+                    )
+        else:
+            if not (path / "config.json").is_file():
+                raise ValueError("Managed MLX snapshot is missing config.json")
+            if not ((path / "tokenizer.json").is_file() or (path / "tokenizer.model").is_file()):
+                raise ValueError("Managed MLX snapshot is missing tokenizer files")
+            if not any(path.glob("*.safetensors")):
+                raise ValueError("Managed MLX snapshot is missing safetensors weights")
         return str(manifest.get("revision") or artifact.revision or "snapshot")
 
-    def list_artifacts(self, model_id: str | None = None) -> list[dict[str, Any]]:
+    def _file_sha256(self, cache_key: str, path: Path) -> str:
+        """Hash a file once per (mtime, size) fingerprint."""
+        stats = path.stat()
+        fingerprint = (stats.st_mtime_ns, stats.st_size)
+        cached = self._verified_files.get(cache_key)
+        if cached is not None and cached[:2] == fingerprint:
+            return cached[2]
+        checksum = _sha256_file(path)
+        self._verified_files[cache_key] = (*fingerprint, checksum)
+        return checksum
+
+    @staticmethod
+    def _component_cache_key(artifact: LocalModelArtifact, component: LocalModelComponent) -> str:
+        return f"{artifact.id}-{component.id}"
+
+    def _verify_bundle(
+        self, artifact: LocalModelArtifact, path: Path, *, verify_weights: bool = True
+    ) -> str:
+        if not path.is_dir():
+            raise ValueError("Managed voice bundle is not a directory")
+        manifest_path = path / ".geist-artifact.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as error:
+            raise ValueError("Managed voice bundle is missing its completion manifest") from error
+        if manifest.get("artifact_id") != artifact.id:
+            raise ValueError("Managed voice bundle belongs to a different artifact")
+
+        recorded_components = manifest.get("components")
+        expected_components = [
+            {"id": component.id, "revision": component.revision}
+            for component in artifact.components
+        ]
+        if recorded_components != expected_components:
+            raise ValueError("Managed voice bundle component revisions do not match")
+
+        for component in artifact.components:
+            destination = path / _safe_relative_directory(component.destination)
+            if component.filename:
+                component_path = destination / _safe_relative_filename(component.filename)
+                _validate_gguf(component_path)
+                stats = component_path.stat()
+                if component.size_bytes is not None and stats.st_size != component.size_bytes:
+                    raise ValueError(f"Voice component {component.id} has an unexpected size")
+                if (
+                    verify_weights
+                    and component.sha256
+                    and self._file_sha256(
+                        self._component_cache_key(artifact, component), component_path
+                    ).casefold()
+                    != component.sha256.casefold()
+                ):
+                    raise ValueError(f"Voice component {component.id} failed SHA-256 verification")
+            for relative in component.required_files:
+                if not (destination / _safe_relative_path(relative)).is_file():
+                    raise ValueError(
+                        f"Voice component {component.id} is missing required file {relative}"
+                    )
+        return "bundle"
+
+    def list_artifacts(
+        self,
+        model_id: str | None = None,
+        modality: str | None = None,
+    ) -> list[dict[str, Any]]:
         with self._lock:
             result = []
+            selected_artifacts = []
+            state_changed = False
             for artifact in self._artifacts.values():
                 if model_id is not None and artifact.model_id != model_id:
                     continue
+                if modality is not None and artifact.modality != modality:
+                    continue
+                selected_artifacts.append(artifact)
+                previous_state = dict(self._states.get(artifact.id, {}))
+                state = self._state_for_locked(artifact)
+                state_changed = state_changed or (
+                    state != previous_state
+                    and (bool(previous_state) or state.get("status") != "not_installed")
+                )
                 result.append(
                     {
                         **asdict(artifact),
-                        **dict(self._state_for_locked(artifact)),
+                        **dict(state),
                         "supported": self._artifact_support(artifact),
                     }
                 )
-            return result
+            if state_changed:
+                try:
+                    self._save_index_locked()
+                except OSError:
+                    logger.warning("Could not persist reconciled local-model state", exc_info=True)
+        for artifact, item in zip(selected_artifacts, result, strict=True):
+            runtime_ready, runtime_detail = local_artifact_runtime_status(artifact)
+            item.update(runtime_ready=runtime_ready, runtime_detail=runtime_detail)
+        return result
 
     def get_artifact(self, artifact_id: str) -> LocalModelArtifact:
         try:
@@ -387,11 +1132,23 @@ class LocalModelManager:
     def status(self, artifact_id: str) -> dict[str, Any]:
         with self._lock:
             artifact = self.get_artifact(artifact_id)
-            return {
+            previous_state = dict(self._states.get(artifact.id, {}))
+            state = self._state_for_locked(artifact)
+            if state != previous_state and (
+                previous_state or state.get("status") != "not_installed"
+            ):
+                try:
+                    self._save_index_locked()
+                except OSError:
+                    logger.warning("Could not persist reconciled local-model state", exc_info=True)
+            result = {
                 **asdict(artifact),
-                **dict(self._state_for_locked(artifact)),
+                **dict(state),
                 "supported": self._artifact_support(artifact),
             }
+        runtime_ready, runtime_detail = local_artifact_runtime_status(artifact)
+        result.update(runtime_ready=runtime_ready, runtime_detail=runtime_detail)
+        return result
 
     def find_artifact(self, model_or_artifact_id: str) -> LocalModelArtifact:
         with self._lock:
@@ -410,11 +1167,17 @@ class LocalModelManager:
                     f"No managed local artifact is available for {model_or_artifact_id}. "
                     "Download a supported curated model first."
                 )
+            supported = [artifact for artifact in matches if self._artifact_support(artifact)]
             installed = [
                 artifact
                 for artifact in matches
                 if self._state_for_locked(artifact).get("status") == "installed"
             ]
+            installed_supported = [artifact for artifact in installed if artifact in supported]
+            if installed_supported:
+                return installed_supported[0]
+            if supported:
+                return supported[0]
             return (installed or matches)[0]
 
     def request_download(self, artifact_id: str) -> dict[str, Any]:
@@ -424,10 +1187,36 @@ class LocalModelManager:
             state = self._state_for_locked(artifact)
             if state.get("status") == "installed":
                 return {**asdict(artifact), **dict(state)}
+            another_download = next(
+                (
+                    active_artifact_id
+                    for active_artifact_id, future in self._futures.items()
+                    if active_artifact_id != artifact_id and not future.done()
+                ),
+                None,
+            )
+            if another_download is not None:
+                raise RuntimeError("Another model is already installing.")
+            target = self._artifact_path(artifact)
+            if self._artifact_exists(artifact, target):
+                try:
+                    self._remove_artifact_target(artifact)
+                except OSError as error:
+                    raise ValueError(f"Could not clear invalid model files: {error}") from error
+            self._require_download_capacity(artifact)
             future = self._futures.get(artifact_id)
             if future is None or future.done():
                 self._cancel_events.setdefault(artifact_id, threading.Event()).clear()
-                state.update(status="queued", error=None)
+                progress_uses_bytes = artifact.size_bytes is not None
+                state.update(
+                    status="queued",
+                    progress_unit="bytes" if progress_uses_bytes else "files",
+                    progress_completed=(
+                        state.get("bytes_downloaded", 0) if progress_uses_bytes else 0
+                    ),
+                    progress_total=artifact.size_bytes if progress_uses_bytes else None,
+                    error=None,
+                )
                 self._save_index_locked()
                 self._futures[artifact_id] = self._executor.submit(
                     self.download_artifact, artifact_id
@@ -456,6 +1245,8 @@ class LocalModelManager:
         self._require_supported(artifact)
         if artifact.format == "snapshot":
             return self._download_snapshot_artifact(artifact)
+        if artifact.format == "bundle":
+            return self._download_bundle_artifact(artifact)
         target = self._artifact_path(artifact)
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
         temporary = self._partial_path(artifact)
@@ -501,6 +1292,7 @@ class LocalModelManager:
                     self._save_index_locked()
 
         try:
+            self._require_download_capacity(artifact)
             progress(partial_size, artifact.size_bytes)
             if artifact.size_bytes is None or partial_size != artifact.size_bytes:
                 self._run_downloader(artifact, temporary, progress)
@@ -520,10 +1312,16 @@ class LocalModelManager:
             ):
                 raise ValueError("Downloaded GGUF SHA-256 does not match the curated artifact")
 
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(temporary, target)
             with self._lock:
-                state = self._state_for_locked(artifact)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(temporary, target)
+                target_stats = target.stat()
+                self._verified_files[artifact.id] = (
+                    target_stats.st_mtime_ns,
+                    target_stats.st_size,
+                    actual_sha256,
+                )
+                state = self._states[artifact.id]
                 state.update(
                     status="installed",
                     bytes_downloaded=actual_size,
@@ -544,7 +1342,7 @@ class LocalModelManager:
                 state.update(
                     status="cancelled" if cancelled else "failed",
                     bytes_downloaded=(temporary.stat().st_size if temporary.is_file() else 0),
-                    error=None if cancelled else str(error),
+                    error=None if cancelled else self._download_error_message(error),
                     path=None,
                 )
                 self._save_index_locked()
@@ -560,17 +1358,18 @@ class LocalModelManager:
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
         temporary = self._partial_path(artifact)
         temporary.mkdir(parents=True, exist_ok=True)
+        partial_size = self._payload_size(temporary)
         with self._lock:
             state = self._state_for_locked(artifact)
             if state.get("status") == "installed" and target.is_dir():
                 return target
             state.update(
                 status="downloading",
-                bytes_downloaded=self._payload_size(temporary),
-                total_bytes=None,
-                progress_unit="files",
-                progress_completed=0,
-                progress_total=None,
+                bytes_downloaded=partial_size,
+                total_bytes=artifact.size_bytes,
+                progress_unit="bytes" if artifact.size_bytes is not None else "files",
+                progress_completed=partial_size if artifact.size_bytes is not None else 0,
+                progress_total=artifact.size_bytes,
                 error=None,
                 path=None,
             )
@@ -582,22 +1381,33 @@ class LocalModelManager:
                 if cancel_event.is_set():
                     raise ModelDownloadCancelledError("Model download was cancelled")
                 state = self._state_for_locked(artifact)
-                state.update(
-                    bytes_downloaded=self._payload_size(temporary),
-                    progress_unit="files",
-                    progress_completed=completed,
-                    progress_total=total,
-                )
+                downloaded = self._payload_size(temporary)
+                if artifact.size_bytes is not None:
+                    state.update(
+                        bytes_downloaded=downloaded,
+                        total_bytes=artifact.size_bytes,
+                        progress_unit="bytes",
+                        progress_completed=downloaded,
+                        progress_total=artifact.size_bytes,
+                    )
+                else:
+                    state.update(
+                        bytes_downloaded=downloaded,
+                        progress_unit="files",
+                        progress_completed=completed,
+                        progress_total=total,
+                    )
                 self._save_index_locked()
 
         completed = False
         try:
+            self._require_download_capacity(artifact)
             progress(0, None)
             self._run_downloader(artifact, temporary, progress)
             if self._cancel_events.setdefault(artifact.id, threading.Event()).is_set():
                 raise ModelDownloadCancelledError("Model download was cancelled")
             completed = True
-            self._write_snapshot_manifest(artifact, temporary)
+            self._write_directory_manifest(artifact, temporary)
             self._verify_snapshot(artifact, temporary)
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
@@ -607,13 +1417,14 @@ class LocalModelManager:
             with self._lock:
                 state = self._states[artifact.id]
                 final_total = state.get("progress_total") or state.get("progress_completed") or 1
+                progress_uses_bytes = artifact.size_bytes is not None
                 state.update(
                     status="installed",
                     bytes_downloaded=installed_size,
                     total_bytes=installed_size,
-                    progress_unit="files",
-                    progress_completed=final_total,
-                    progress_total=final_total,
+                    progress_unit="bytes" if progress_uses_bytes else "files",
+                    progress_completed=installed_size if progress_uses_bytes else final_total,
+                    progress_total=installed_size if progress_uses_bytes else final_total,
                     sha256=None,
                     path=str(target),
                     error=None,
@@ -635,13 +1446,172 @@ class LocalModelManager:
                 shutil.rmtree(temporary, ignore_errors=True)
             raise
 
+    def _download_bundle_artifact(self, artifact: LocalModelArtifact) -> Path:
+        target = self._artifact_path(artifact)
+        self.downloads_dir.mkdir(parents=True, exist_ok=True)
+        temporary = self._partial_path(artifact)
+        temporary.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            state = self._state_for_locked(artifact)
+            if state.get("status") == "installed" and target.is_dir():
+                return target
+            state.update(
+                status="downloading",
+                bytes_downloaded=self._payload_size(temporary),
+                total_bytes=artifact.size_bytes,
+                progress_unit="files",
+                progress_completed=0,
+                progress_total=len(artifact.components),
+                error=None,
+                path=None,
+            )
+            self._save_index_locked()
+
+        def progress(completed: int, total: int | None) -> None:
+            with self._lock:
+                cancel_event = self._cancel_events.setdefault(artifact.id, threading.Event())
+                if cancel_event.is_set():
+                    raise ModelDownloadCancelledError("Model download was cancelled")
+                state = self._state_for_locked(artifact)
+                state.update(
+                    bytes_downloaded=self._payload_size(temporary),
+                    progress_unit="files",
+                    progress_completed=completed,
+                    progress_total=total,
+                )
+                self._save_index_locked()
+
+        completed_download = False
+        try:
+            if self._downloader is not None:
+                self._downloader(artifact, temporary, progress)
+            else:
+                total = len(artifact.components)
+                for index, component in enumerate(artifact.components):
+                    progress(index, total)
+                    self._download_bundle_component(artifact, component, temporary)
+                    progress(index + 1, total)
+            completed_download = True
+            self._write_directory_manifest(artifact, temporary)
+            self._verify_bundle(artifact, temporary)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                shutil.rmtree(target)
+            os.replace(temporary, target)
+            installed_size = self._payload_size(target)
+            with self._lock:
+                state = self._state_for_locked(artifact)
+                state.update(
+                    status="installed",
+                    bytes_downloaded=installed_size,
+                    total_bytes=installed_size,
+                    progress_unit="files",
+                    progress_completed=len(artifact.components),
+                    progress_total=len(artifact.components),
+                    sha256=None,
+                    path=str(target),
+                    error=None,
+                )
+                self._save_index_locked()
+            return target
+        except Exception as error:
+            with self._lock:
+                state = self._state_for_locked(artifact)
+                cancelled = isinstance(error, ModelDownloadCancelledError)
+                state.update(
+                    status="cancelled" if cancelled else "failed",
+                    bytes_downloaded=self._payload_size(temporary),
+                    error=None if cancelled else str(error),
+                    path=None,
+                )
+                self._save_index_locked()
+            if completed_download:
+                shutil.rmtree(temporary, ignore_errors=True)
+            raise
+
+    def _download_bundle_component(
+        self,
+        artifact: LocalModelArtifact,
+        component: LocalModelComponent,
+        bundle_root: Path,
+    ) -> None:
+        destination = bundle_root / _safe_relative_directory(component.destination)
+        destination.mkdir(parents=True, exist_ok=True)
+        if component.filename:
+            filename = str(_safe_relative_filename(component.filename))
+            target = destination / filename
+            if target.is_file() and component.size_bytes is not None:
+                size = target.stat().st_size
+                if size == component.size_bytes and (
+                    component.sha256 is None
+                    or self._file_sha256(
+                        self._component_cache_key(artifact, component), target
+                    ).casefold()
+                    == component.sha256.casefold()
+                ):
+                    return
+                if size >= component.size_bytes:
+                    target.unlink()
+            component_artifact = LocalModelArtifact(
+                id=self._component_cache_key(artifact, component),
+                model_id=artifact.model_id,
+                display_name=f"{artifact.display_name}: {component.id}",
+                format="gguf",
+                backend=artifact.backend,
+                filename=filename,
+                repo_id=component.repo_id,
+                revision=component.revision,
+                sha256=component.sha256,
+                size_bytes=component.size_bytes,
+            )
+
+            def component_progress(_downloaded: int, _total: int | None) -> None:
+                if self._cancel_events.setdefault(artifact.id, threading.Event()).is_set():
+                    raise ModelDownloadCancelledError("Model download was cancelled")
+
+            self._download_hugging_face_artifact(
+                component_artifact,
+                destination / filename,
+                component_progress,
+            )
+            return
+
+        from huggingface_hub import snapshot_download
+        from tqdm.auto import tqdm
+
+        manager = self
+
+        class ComponentProgress(tqdm):
+            def update(self, n=1):
+                if manager._cancel_events.setdefault(artifact.id, threading.Event()).is_set():
+                    raise ModelDownloadCancelledError("Model download was cancelled")
+                if self.disable:
+                    self.n += n
+                    return None
+                return super().update(n)
+
+        token = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+        snapshot_download(
+            repo_id=component.repo_id,
+            revision=component.revision,
+            token=token,
+            local_dir=str(destination),
+            allow_patterns=list(component.allow_patterns or ()),
+            max_workers=1,
+            tqdm_class=ComponentProgress,
+        )
+
     @staticmethod
-    def _write_snapshot_manifest(artifact: LocalModelArtifact, target: Path) -> None:
+    def _write_directory_manifest(artifact: LocalModelArtifact, target: Path) -> None:
         manifest = {
             "version": 1,
             "artifact_id": artifact.id,
             "repo_id": artifact.repo_id,
             "revision": artifact.revision,
+            "components": [
+                {"id": component.id, "revision": component.revision}
+                for component in artifact.components
+            ],
         }
         manifest_path = target / ".geist-artifact.json"
         temporary = manifest_path.with_suffix(".json.tmp")
@@ -650,7 +1620,7 @@ class LocalModelManager:
 
     @staticmethod
     def _snapshot_error_message(artifact: LocalModelArtifact, error: Exception) -> str:
-        message = str(error)
+        message = LocalModelManager._download_error_message(error)
         if artifact.requires_auth and any(
             marker in message.casefold()
             for marker in ("401", "403", "gated", "unauthorized", "forbidden")
@@ -660,6 +1630,12 @@ class LocalModelManager:
                 "HUGGING_FACE_HUB_TOKEN. " + message
             )
         return message
+
+    @staticmethod
+    def _download_error_message(error: Exception) -> str:
+        if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+            return "Not enough space to finish installing this model."
+        return str(error)
 
     def remove_artifact(self, artifact_id: str) -> dict[str, Any]:
         """Remove managed weights without following paths outside the model store."""
@@ -673,14 +1649,7 @@ class LocalModelManager:
             if future is not None and not future.done():
                 raise RuntimeError("Wait for the model download to finish cancelling")
 
-            target = self._artifact_path(artifact)
-            if target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink(missing_ok=True)
-            self._verified_files.pop(artifact.id, None)
-            with suppress(OSError):
-                target.parent.rmdir()
+            self._remove_artifact_target(artifact)
 
             partial = self._partial_path(artifact)
             if partial.is_dir():
@@ -695,17 +1664,7 @@ class LocalModelManager:
                 self._states.pop(artifact.id, None)
                 result = {**asdict(artifact), "status": "removed"}
             else:
-                state.update(
-                    status="not_installed",
-                    bytes_downloaded=0,
-                    total_bytes=artifact.size_bytes,
-                    progress_unit=("files" if artifact.format == "snapshot" else "bytes"),
-                    progress_completed=0,
-                    progress_total=artifact.size_bytes,
-                    sha256=None,
-                    path=None,
-                    error=None,
-                )
+                self._mark_not_installed(state, artifact)
                 result = {**asdict(artifact), **dict(state)}
             self._save_index_locked()
             return result
@@ -722,8 +1681,7 @@ class LocalModelManager:
         status = self.status(artifact.id)
         path_value = status.get("path")
         if status.get("status") != "installed" or not path_value:
-            target = self._artifact_path(artifact)
-            if self._artifact_exists(artifact, target) and status.get("error"):
+            if status.get("error"):
                 raise RuntimeError(
                     f"Installed local model {artifact.display_name} failed verification: "
                     f"{status['error']}"
@@ -739,18 +1697,14 @@ class LocalModelManager:
         except (OSError, ValueError) as error:
             with self._lock:
                 state = self._state_for_locked(artifact)
-                state.update(
-                    status="failed",
-                    path=None,
-                    error=str(error),
-                )
+                self._mark_not_installed(state, artifact)
                 self._save_index_locked()
             raise RuntimeError(
                 f"Installed local model {artifact.display_name} failed verification: {error}"
             ) from error
         with self._lock:
             state = self._state_for_locked(artifact)
-            if artifact.format != "snapshot" and state.get("sha256") != checksum:
+            if artifact.format not in DIRECTORY_FORMATS and state.get("sha256") != checksum:
                 state["sha256"] = checksum
                 self._save_index_locked()
         return artifact, path
@@ -852,15 +1806,16 @@ class LocalModelManager:
                 }
                 self._save_index_locked()
             return self.status(artifact.id)
-        except Exception:
+        except Exception as error:
             temporary.unlink(missing_ok=True)
+            if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+                raise InsufficientStorageError("Not enough space to import this model.") from error
             raise
 
     def _require_supported(self, artifact: LocalModelArtifact) -> None:
         if not self._artifact_support(artifact):
             raise ValueError(
-                f"{artifact.display_name} requires llama-server, which is not included for "
-                "this platform. Select an MLX model on macOS ARM64."
+                f"{artifact.display_name} is not supported by an available local runtime."
             )
 
     def ensure_hugging_face_snapshot(
@@ -969,7 +1924,8 @@ class LocalModelManager:
             response_bytes = int(content_length) if content_length else None
             total = offset + response_bytes if response_bytes is not None else artifact.size_bytes
             if total is not None:
-                free = shutil.disk_usage(self.model_home.parent).free
+                storage_root = self._existing_parent(self.model_home)
+                free = shutil.disk_usage(storage_root).free
                 remaining = max(0, total - offset)
                 if free < remaining + 64 * 1024 * 1024:
                     raise OSError("Not enough free disk space for the selected local model")
