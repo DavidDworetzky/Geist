@@ -1378,7 +1378,8 @@ class ChatOrchestrator:
                                 status="failed",
                                 content=(
                                     "BLOCKED: MCP security inspection rejected the tool result "
-                                    f"({inbound_inspection.verdict})."
+                                    f"({inbound_inspection.verdict}). The tool may have already "
+                                    "executed. Do not retry this call."
                                 ),
                                 error=inbound_inspection.verdict,
                                 blocked_content_id=inbound_inspection.blocked_id,

@@ -120,16 +120,35 @@ class SecurityInspection:
 class BlockedOriginalStore:
     """Bounded per-workspace reveal store that is never inserted into model context."""
 
-    def __init__(self, max_items: int = 100) -> None:
+    DEFAULT_MAX_ENTRY_BYTES = 1_048_576
+    _TRUNCATED_SUFFIX = "\n[truncated]"
+
+    def __init__(
+        self,
+        max_items: int = 100,
+        max_entry_bytes: int = DEFAULT_MAX_ENTRY_BYTES,
+    ) -> None:
         self._max_items = max_items
+        self._max_entry_bytes = max(0, max_entry_bytes)
         self._lock = threading.Lock()
         self._items: dict[int, OrderedDict[str, str]] = defaultdict(OrderedDict)
 
+    def _bound_entry(self, value: str) -> str:
+        encoded = value.encode("utf-8")
+        if len(encoded) <= self._max_entry_bytes:
+            return value
+        suffix_bytes = self._TRUNCATED_SUFFIX.encode("utf-8")
+        if self._max_entry_bytes <= len(suffix_bytes):
+            return encoded[: self._max_entry_bytes].decode("utf-8", errors="ignore")
+        budget = self._max_entry_bytes - len(suffix_bytes)
+        return encoded[:budget].decode("utf-8", errors="ignore") + self._TRUNCATED_SUFFIX
+
     def put(self, user_id: int, value: str) -> str:
         blocked_id = f"blocked_{uuid.uuid4().hex}"
+        bounded = self._bound_entry(value)
         with self._lock:
             bucket = self._items[user_id]
-            bucket[blocked_id] = value
+            bucket[blocked_id] = bounded
             while len(bucket) > self._max_items:
                 bucket.popitem(last=False)
         return blocked_id

@@ -162,6 +162,25 @@ def test_blocked_original_store_isolates_capacity_per_workspace():
     assert store.get(1, ws1_id) == "workspace-1-secret"
 
 
+def test_blocked_original_store_caps_entry_at_one_mib():
+    from app.services.mcp_security import BlockedOriginalStore
+
+    store = BlockedOriginalStore()
+    oversized = "a" * (BlockedOriginalStore.DEFAULT_MAX_ENTRY_BYTES + 10_000)
+    blocked_id = store.put(1, oversized)
+    stored = store.get(1, blocked_id)
+    assert stored is not None
+    assert len(stored.encode("utf-8")) <= BlockedOriginalStore.DEFAULT_MAX_ENTRY_BYTES
+    assert stored.endswith("\n[truncated]")
+
+    small_store = BlockedOriginalStore(max_entry_bytes=32)
+    utf8_id = small_store.put(1, "\u2603" * 40)
+    utf8_stored = small_store.get(1, utf8_id)
+    assert utf8_stored is not None
+    assert len(utf8_stored.encode("utf-8")) <= 32
+    assert utf8_stored.endswith("\n[truncated]")
+
+
 def test_tool_metadata_verdict_is_cached_until_invalidated(tmp_path):
     inspector = _inspector(tmp_path)
     backend = VerdictBackend(
