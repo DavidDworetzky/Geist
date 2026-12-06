@@ -23,7 +23,11 @@ SecuritySurface = Literal["tool_metadata", "outbound_arguments", "inbound_result
 SecurityVerdictName = Literal["allow", "block", "inspector_compromised"]
 
 _VERDICT_KEYS = {"verdict", "reason", "categories", "safe_text"}
-_VERDICTS = {"allow", "block", "inspector_compromised"}
+_VERDICTS: dict[str, SecurityVerdictName] = {
+    "allow": "allow",
+    "block": "block",
+    "inspector_compromised": "inspector_compromised",
+}
 _CATEGORIES = {
     "prompt_injection",
     "credential_request",
@@ -328,9 +332,9 @@ class McpSecurityInspector:
         reason = value.get("reason")
         categories = value.get("categories")
         normalized_safe_text = value.get("safe_text")
+        parsed_verdict = _VERDICTS.get(verdict) if isinstance(verdict, str) else None
         if (
-            not isinstance(verdict, str)
-            or verdict not in _VERDICTS
+            parsed_verdict is None
             or not isinstance(reason, str)
             or not isinstance(categories, list)
             or not all(
@@ -343,7 +347,7 @@ class McpSecurityInspector:
                 reason="Inspector returned invalid verdict values",
             )
         return SecurityInspection(
-            verdict=verdict,
+            verdict=parsed_verdict,
             reason=reason,
             categories=tuple(categories),
             safe_text=normalized_safe_text,
