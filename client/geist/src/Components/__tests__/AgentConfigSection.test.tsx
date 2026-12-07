@@ -619,6 +619,43 @@ describe('AgentConfigSection', () => {
       expect(screen.getByText(performanceNote)).toBeInTheDocument();
     });
 
+    it('shows Llama 4 Maverick guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'Meta Llama 4 MoE route; enforce OpenRouter ZDR.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'meta-llama/llama-4-maverick',
+              name: 'Llama 4 Maverick',
+              provider: 'openrouter',
+              context_window: 524288,
+              max_output_tokens: 32768,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: false,
+              supports_streaming: true,
+              recommended: true,
+              family: 'llama',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="meta-llama/llama-4-maverick"
+        />
+      );
+
+      expect(await screen.findByRole('option', { name: 'Llama 4 Maverick' })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
     it('shows Particle-1 guidance from live OpenRouter catalog data', async () => {
       const performanceNote = 'Low-cost analytics route; enforce OpenRouter ZDR.';
       global.fetch = jest.fn().mockResolvedValue({
