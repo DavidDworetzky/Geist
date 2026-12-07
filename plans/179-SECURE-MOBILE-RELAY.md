@@ -10,11 +10,15 @@ runs, read chats) while:
   **no inbound port** (distinct from PR #433's explicit opt-in dedicated
   inference-hosting mode, which exposes only an isolated memoryless LAN HTTPS
   inference listener with no DB, memory, or control routes);
-- the relay can route traffic but **cannot read, forge, reorder, or replay**
-  commands or results;
+- the relay can route traffic but **cannot read or forge** commands or results;
+  within each Noise session, transport nonces prevent replay and reordering,
+  and across reconnects endpoints enforce monotonic `seq` numbers, ±5 min
+  timestamp expiry windows, and 24 h ULID idempotency checks (rejecting stale
+  or out-of-window frames);
 - a tool call still runs only after **an explicit, cryptographically signed user
-  confirmation** of that exact call, and the highest-risk tools stay local-only
-  until a step-up path is proven;
+  confirmation** bound to that exact call, target node/audience, and pending
+  approval nonce, and the highest-risk tools stay local-only until a step-up
+  path is proven;
 - **progressive adaptation and convenience first**: the relay adapts to the
   capabilities of the user's workstation (macOS, Linux, Windows) and device
   (upgrading from cross-platform private files to OS Keychain, or from software
@@ -60,16 +64,19 @@ a product path that does not require a VPN client on the phone.
    StrongBox) with biometric-gated **P-256** keys (neither supports Ed25519 or
    X25519 in hardware). When hardware attestation or biometric keystore APIs
    are unavailable on an older or companion device, the client falls back
-   gracefully to OS-protected Keychain/Keystore software keys and marks the
-   device tier accordingly rather than blocking enrollment.
+   gracefully to OS-protected Keychain/Keystore software keys (`device_tier =
+   "software"`): those devices can still connect, chat, and `deny` approvals,
+   while **all non-read tool approvals (Write and High)** defer to desktop
+   confirmation so the hardware-backed approval guarantee is never weakened.
 5. Expected scale is personal first (David: a few nodes, one or two phones),
    then a modest Pitchblend customer base (hundreds to low thousands of nodes).
-6. Geist nodes span macOS, Linux, and Windows. Rather than deferring Windows,
-   node identity key storage starts with cross-platform atomic private files
-   (matching `app/inference_pairing.py` in PR #433, with POSIX `0600`/`0700`
-   enforcement) and progressively upgrades to the OS Keychain / Credential
-   Manager backend (`app/services/provider_credentials.py` /
-   `app/security/storage_key.py`) where available.
+6. Geist nodes span macOS, Linux, and Windows. Node identity key storage uses
+   cross-platform atomic private files (mode `0600`/`0700` on POSIX, and on
+   Windows protected by a **current-user-only ACL or DPAPI / Windows Credential
+   Manager**, since POSIX mode bits alone are not sufficient on Windows) and
+   progressively upgrades to the OS Keychain backend
+   (`app/services/provider_credentials.py` / `app/security/storage_key.py`)
+   where available.
 
 ## Current Architecture (what the relay must respect)
 
@@ -206,25 +213,28 @@ a product path that does not require a VPN client on the phone.
   postures (`app/services/privacy_policy.py`). MCP OAuth credentials use
   `app/services/mcp_oauth_store.py` (`0600` files, `0700` dir, atomic replace,
   `flock`) and PKCE S256 (`app/services/mcp_oauth.py`).
-- **Cryptography dependency (PR #433):** PR #433 already adds pinned
-  `cryptography==50.0.2` (and `zeroconf==0.154.0`) to `pyproject.toml` and
-  `uv.lock` for self-signed ECDSA P-256 host identity certificates in
-  `app/inference_pairing.py`, alongside cross-platform `atomic_write` (`0600`)
-  and `ensure_private_dir` (`0700`). The relay can reuse `cryptography` directly
-  for X25519, Ed25519, ChaCha20-Poly1305, BLAKE2s/HKDF, and P-256 ECDSA without
-  introducing any new crypto dependency.
+- **Cryptography dependency (open PR #433, not yet on `main`):** Open PR #433
+  adds pinned `cryptography==50.0.2` (and `zeroconf==0.154.0`) to
+  `pyproject.toml` and `uv.lock` for self-signed ECDSA P-256 host identity
+  certificates in `app/inference_pairing.py`, alongside cross-platform
+  `atomic_write` (`0600`) and `ensure_private_dir` (`0700`). If PR #433 lands
+  first, the relay reuses `cryptography` directly for X25519, Ed25519,
+  ChaCha20-Poly1305, BLAKE2s/HKDF, and P-256 ECDSA without adding another
+  package; if Phase 0 starts before PR #433 merges, Phase 0 adds pinned
+  `cryptography` via `uv add cryptography==<pinned>` with the AGENTS.md
+  dependency audit.
 
-### Reusable pieces from `main` and open PRs
+### Reusable pieces from `main` and open PR dependencies
 
-| Source | Reuse for the relay |
-| --- | --- |
-| PR #433 (dedicated LAN inference hosting) | Already pins `cryptography==50.0.2` in `pyproject.toml`/`uv.lock` and provides cross-platform `atomic_write` (`0600`) + `ensure_private_dir` (`0700`) in `app/inference_pairing.py`. When a workstation uses a paired LAN host (`geist-host-<fp>`), relay `chat.send` runs inherit it automatically through `ChatOrchestrator`. When the workstation enters desktop hosting mode (`DesktopModes.switch()`), the normal FastAPI `lifespan` stops and later restarts; the relay client must shut down cleanly on lifespan exit and reconnect on `open_normal()`. `/api/v1/inference-hosts/*` stays strictly loopback-only and off the relay allowlist. |
-| PR #434 & #435 (collab shared sessions & artifacts) | Establishes the chat-scoped collaborator auth model (`OperatorPrincipal.scoped_chat_id`, `actor_sub`, `actor_name`, `chat_role`, `CollaboratorShareTokenAuthenticator`, `chat_participant` host allowlist, `SHARED_CHAT_ALLOWED_TOOLS`, `memory_enabled=False`) **and** `ChatEventBroker` (`app/services/chat_events.py`) + detachable any-turn routing (`POST /api/v1/chats/{chat_id}/turns`). The relay should reuse `ChatEventBroker` as its detachable `seq`-numbered event stream substrate instead of building a second ring buffer, and map any relay-connected collaborator strictly onto PR #434's chat-scoped `OperatorPrincipal`. |
-| `main` (#316 MCP inspection) | `SecurityAuditLog` format (hashes, never bodies) for the relay audit log. Treat inspector verdicts as an input to mobile risk badges. `McpWritePolicy` recipient checks still apply to mobile-approved calls. `/api/v1/security/*` stays off the relay allowlist. |
-| `main` (#370 OAuth MCP & #426 at-rest encryption) | Combine `mcp_oauth_store.py` and PR #433's cross-platform `atomic_write` into a private-file secret store (`app/services/private_store.py`) that works on macOS, Linux, and Windows and progressively upgrades to OS Keychain (`app/security/storage_key.py`) when available. Reuse PKCE/state hygiene for standalone RFC 8628 node enrollment. |
-| `main` (#381 reasoning continuations) | Carries provider reasoning state through tool continuations, transcripts, and goal checkpoints. Approval waits happen **inside the live process** (no history reload), so a remote approval works only while the node process that owns the run is alive. A node restart loses pending approvals; only goal checkpoints are resumable. The relay accepts this for the MVP: approvals are in-memory, and the phone sees `run not found` and reloads history. |
-| `main` (#355/#376 live voice) | Precedent: delegation reuses the authenticated chat stream, the registry, and approvals, and "spoken consent does not replace" UI approval. The relay applies the same rule: a mobile prompt never implies approval. |
-| PR #439 (folding #350 cron scheduling into routines) | Unifies scheduled prompts with `routines` / `job_queue` (with dedupe/occurrence safety). Any routine/schedule creation chat tool stays write-tier (approval required) for relay-origin runs, so a phone session cannot plant recurring jobs through injected content. |
+| Source | Status | Reuse for the relay (and fallback if not yet merged) |
+| --- | --- | --- |
+| PR #433 (dedicated LAN inference hosting) | **Open PR** | Pins `cryptography==50.0.2` in `pyproject.toml`/`uv.lock` and adds `app/inference_pairing.py` (`atomic_write`/`ensure_private_dir`) + `DesktopModes` (`app/inference_desktop.py`). When a workstation uses a paired LAN host (`geist-host-<fp>`), relay `chat.send` runs inherit it automatically through `ChatOrchestrator`. When entering desktop hosting mode (`DesktopModes.switch()`), the normal FastAPI `lifespan` stops and later restarts; the relay client must shut down cleanly on lifespan exit and reconnect on `open_normal()`. `/api/v1/inference-hosts/*` stays strictly loopback-only and off the relay allowlist. *Fallback if unmerged:* pin `cryptography` in Phase 0 per `AGENTS.md`. |
+| PR #434 & #435 (collab shared sessions & artifacts) | **Open PRs** | Establishes the chat-scoped collaborator auth model (`OperatorPrincipal.scoped_chat_id`, `actor_sub`, `actor_name`, `chat_role`, `CollaboratorShareTokenAuthenticator`, `chat_participant`, `SHARED_CHAT_ALLOWED_TOOLS`, `memory_enabled=False`) **and** `ChatEventBroker` (`app/services/chat_events.py`) + detachable any-turn routing (`POST /api/v1/chats/{chat_id}/turns`). Reuse `ChatEventBroker` as the detachable `seq`-numbered event stream substrate instead of building a second ring buffer. *Fallback if unmerged:* land `app/services/relay/run_streams.py` as a standalone bounded `seq` ring buffer in Phase 0 and converge with `ChatEventBroker` later. |
+| #316 (MCP inspection) | **Merged on `main`** | `SecurityAuditLog` format (hashes, never bodies) for the relay audit log. Treat inspector verdicts as an input to mobile risk badges. `McpWritePolicy` recipient checks still apply to mobile-approved calls. `/api/v1/security/*` stays off the relay allowlist. |
+| #370 (OAuth MCP) & #426 (at-rest encryption) | **Merged on `main`** | Combine `mcp_oauth_store.py` (POSIX) with Windows current-user ACL / DPAPI / Credential Manager (`app/security/storage_key.py`) into `app/services/private_store.py`. Reuse PKCE/state hygiene for standalone RFC 8628 node enrollment. |
+| #381 (reasoning continuations) | **Merged on `main`** | Carries provider reasoning state through tool continuations, transcripts, and goal checkpoints. Approval waits happen **inside the live process** (no history reload), so a remote approval works only while the node process that owns the run is alive. A node restart loses pending approvals; only goal checkpoints are resumable. The relay accepts this for the MVP: approvals are in-memory, and the phone sees `run not found` and reloads history. |
+| #355/#376 (local & live voice) | **Merged on `main`** | Precedent: delegation reuses the authenticated chat stream, the registry, and approvals, and "spoken consent does not replace" UI approval. The relay applies the same rule: a mobile prompt never implies approval. |
+| PR #439 (folding #350 cron scheduling into routines) | **Open PR** | Unifies scheduled prompts with `routines` / `job_queue` (with dedupe/occurrence safety). Any routine/schedule creation chat tool stays write-tier (approval required) for relay-origin runs, so a phone session cannot plant recurring jobs through injected content. |
 
 ## Threat Model
 
@@ -235,7 +245,8 @@ the integrity of approvals.
 | Threat | Example | Primary mitigations |
 | --- | --- | --- |
 | **Compromised relay / Pitchblend Cloud** | An attacker with relay root injects `chat.send "rm -rf ~"` or approves a pending call, reads chats, or silently adds their own phone to David's account. | End-to-end Noise sessions between the device and node keys. The relay sees only routing metadata. The node authorizes only devices in its **local** allowlist, written by a local pairing ceremony that the cloud cannot perform. Cloud can only *reduce* privileges (revoke, block routing). Approvals carry a hardware-key signature the relay cannot produce. |
-| **Stolen or unlocked phone** | A thief with an unlocked phone opens the app. | App-level biometric/passcode unlock (short idle lock). Every approval requires a biometric-gated Secure Enclave signature. Process-class tools are local-only in the MVP. Remote revocation from any other enrolled device, the Pitchblend web account, or the desktop. Per-device rate limits. Device keys are non-exportable, so a stolen backup cannot clone a device. |
+| **Stolen or unlocked phone** | A thief with an unlocked phone opens the app. | App-level biometric/passcode unlock (short idle lock). On `hardware_attested` devices, write approvals require a biometric-gated Secure Enclave/StrongBox signature; `software`-tier devices cannot approve writes and defer all non-read approvals to the desktop. Process-class tools are local-only in the MVP. Remote revocation from any other enrolled device, the Pitchblend web account, or the desktop. Per-device rate limits. Hardware device keys are non-exportable, so a stolen backup cannot clone an attested device. |
+| **Compromised cloud impersonating an invited collaborator (Phase 2 relay-collab)** | A breached Pitchblend IdP/relay asserts an invited collaborator's `sub` without a node-pinned collaborator key. | In Phase 1, collaborators use host-signed `GeistShare` tokens directly (PR #434 — no cloud trust). If Phase 2 adds relay-routed collaborators, either pin a collaborator public key on invite (preserving zero cloud impersonation) or explicitly bound the accepted risk to the single shared chat: `scoped_chat_id` route ceiling, `memory_enabled=False`, `SHARED_CHAT_ALLOWED_TOOLS` only, and no `run.approve` or workspace access. |
 | **Stolen Pitchblend credentials** | A phished password or refresh token. | The account alone grants nothing on a node. Pairing needs physical access to the desktop UI (QR + local confirm). Refresh tokens are device-bound (DPoP-style proof with the device key). Account changes trigger a notification. |
 | **MITM / TLS interception** | Corporate proxy, malicious Wi-Fi, mis-issued certificate. | TLS is transport only. Noise IK authenticates both static keys learned at pairing, so a MITM ends up in the same position as a compromised relay. Pairing uses Noise XXpsk3 with a QR-delivered 128-bit secret, so the relay cannot MITM key exchange. |
 | **Replay / reordering** | Re-send a captured "approve" or `chat.send`, or reorder cancel and approve. | Noise transport nonces (strictly increasing; out-of-order or duplicate frames fail decryption). Request ULIDs are deduplicated on the node for 24 h with a ±5 min timestamp window. Approval signatures bind `run_id`, `call_id`, `arguments_fingerprint`, `definition_fingerprint`, `node_id`, and pending expiry, and they are single-use. |
@@ -318,10 +329,12 @@ Why this over the alternatives:
 | Device approval key | Phone | P-256 ECDSA | Secure Enclave / StrongBox, non-exportable, biometric (`.userPresence` / `setUserAuthenticationRequired`) | Signs approvals and sensitive commands; step-up |
 | Pitchblend tokens | Phone | OIDC access/refresh | Keychain | Authenticates the human to the relay for routing only |
 
-Two device keys exist because hardware keystores only offer P-256, while Noise
-and the libsodium ecosystem use 25519. The Noise key protects the channel. The
-hardware key proves "the enrolled phone's owner just confirmed this exact
-action", and a stolen software key alone cannot produce that.
+Two device keys exist on hardware-attested phones because hardware keystores
+only offer P-256, while Noise and the libsodium ecosystem use 25519. The Noise
+key protects the channel. The hardware key proves "the enrolled phone's owner
+just confirmed this exact action" — a software key alone cannot produce a
+hardware-attested approval, which is why `software`-tier devices defer all
+non-read approvals to the desktop.
 
 ### Node enrollment (node to Pitchblend account)
 
@@ -429,13 +442,14 @@ Google backup never restores device keys.
   P-256 ECDSA from the hardware key over a canonical, domain-separated payload.
   Noise proves "this enrolled device's software sent it". The signature proves
   "the human just confirmed it with biometrics".
-- **Python implementation**: reuse PyCA `cryptography` (already pinned as
-  `cryptography==50.0.2` by PR #433 for `app/inference_pairing.py`, providing
-  X25519, Ed25519, ChaCha20-Poly1305, BLAKE2s/HKDF, and P-256 ECDSA verify).
-  No additional crypto package is needed. Implement the Noise state machine in
-  a small `app/services/relay/noise.py` (~300 lines) validated against the
-  official cacophony/snow test vectors, avoiding the unmaintained
-  `noiseprotocol` package.
+- **Python implementation**: reuse PyCA `cryptography` (pinned as
+  `cryptography==50.0.2` in open PR #433; if Phase 0 precedes PR #433, add
+  pinned `cryptography` via `uv add` with the AGENTS.md dependency audit),
+  providing X25519, Ed25519, ChaCha20-Poly1305, BLAKE2s/HKDF, and P-256 ECDSA
+  verify. Implement the Noise state machine in a small
+  `app/services/relay/noise.py` (~300 lines) validated against the official
+  cacophony/snow test vectors, avoiding the unmaintained `noiseprotocol`
+  package.
 - **Mobile**: iOS CryptoKit provides Curve25519, ChaChaPoly, and HKDF natively
   (BLAKE2s through a vetted small library, or use the `SHA256` Noise variant on
   both sides if that is simpler; decide in phase 0). Android uses Tink or
@@ -464,20 +478,21 @@ Google backup never restores device keys.
 
 ### Operations (allowlist) and mapping to existing code
 
-| Op | Capability | Existing implementation reused | Notes |
-| --- | --- | --- | --- |
-| `node.status` | read | `/api/v1/system`, `_readiness_payload` | Version, model, busy state |
-| `chats.list` | read | `get_paginated_chat_sessions` (`/agent/chat_sessions/paginated`) | |
-| `chats.history` | read | `get_paginated_chat_history` (`/agent/chat_history/{id}/paginated`) | |
-| `tools.catalog` | read | `/agent/tools` builder | Read-only, for rendering approvals |
-| `chat.send` | execute | `stream_chat_events` / `async_stream_chat_completion` (`/agent/complete_text_stream[/{session_id}]`) | Model/agent settings stay node-side; `agentic_mode` allowed |
-| `run.subscribe` | read | New run event buffer (below) | `from_seq` resume |
-| `run.cancel` | execute | `run_controls.cancel` (`/agent/runs/{id}/cancel`) | |
-| `run.instruct` | execute | `run_controls.enqueue` (`/agent/runs/{id}/instructions`) | `instruction_id` = request ULID |
-| `run.approve` | execute + **signed** | `approval_registry.resolve` (`/agent/runs/{id}/tool_approval`) | `approve` or `deny` only; fingerprint-bound |
-| `routines.list` / `routine.run_now` | read / execute | `/api/v1/routines`, `schedule_routine_once` | Phase 2 |
-| `jobs.list` / `jobs.get` | read | `/api/v1/jobs` | Phase 2 |
-| `device.revoke_self` / `device.revoke_sibling` | **signed** | `relay_device` | Kill switch |
+| Op | Owner capability | Collaborator capability (PR #434/#435, `scoped_chat_id` only) | Existing implementation reused | Notes |
+| --- | --- | --- | --- | --- |
+| `node.status` | `workspace.read` | — (denied) | `/api/v1/system`, `_readiness_payload` | Version, model, busy state |
+| `chats.list` | `workspace.read` | — (denied) | `get_paginated_chat_sessions` (`/agent/chat_sessions/paginated`) | Owner only |
+| `chats.history` | `workspace.read` | `workspace.read` (`scoped_chat_id`) | `get_paginated_chat_history` (`/agent/chat_history/{id}/paginated`) | |
+| `tools.catalog` | `workspace.read` | — (denied) | `/agent/tools` builder | Read-only, for rendering owner approvals |
+| `chat.send` | `tools.execute` | `workspace.write` (`scoped_chat_id`, shared-chat tools only) | `POST /api/v1/chats/{chat_id}/turns` (PR #435) / `stream_chat_events` | Model/agent settings stay node-side; `agentic_mode` allowed for owner |
+| `run.subscribe` | `workspace.read` | `workspace.read` (`scoped_chat_id`) | `ChatEventBroker` (PR #435) / `run_streams.py` | `from_seq` resume |
+| `run.cancel` | `tools.execute` | — (denied) | `run_controls.cancel` (`/agent/runs/{id}/cancel`) | Owner only |
+| `run.instruct` | `tools.execute` | `workspace.write` (`scoped_chat_id` runs only) | `run_controls.enqueue` (`/agent/runs/{id}/instructions`) | `instruction_id` = request ULID; promotes target run to `origin="relay"` |
+| `run.approve` | `tools.execute` + **signed** (`hardware_attested` for `approve`; any tier for `deny`) | — (denied) | `approval_registry.resolve` (`/agent/runs/{id}/tool_approval`) | `approve` or `deny` only; fingerprint + audience + nonce bound |
+| `artifacts.*` | `workspace.read` / `workspace.write` | `workspace.read` / `workspace.write` (`scoped_chat_id`) | `ChatArtifactService` (PR #435) | Shared-chat artifacts CRUD/search |
+| `routines.list` / `routine.run_now` | `workspace.read` / `tools.execute` | — (denied) | `/api/v1/routines`, `schedule_routine_once` | Phase 2 |
+| `jobs.list` / `jobs.get` | `workspace.read` | — (denied) | `/api/v1/jobs` | Phase 2 |
+| `device.revoke_self` / `device.revoke_sibling` | **signed** | — (denied) | `relay_device` | Kill switch |
 
 **Never available through the relay**: MCP server CRUD/test/enable
 (`/api/v1/mcp/*`, including OAuth connect), security policy/inspector settings
@@ -523,17 +538,22 @@ MVP), and any future `tools.manage` route.
 - **Signed approval payload** (canonical JSON, sorted keys, domain separator):
 
 ```json
-{"domain": "geist-relay/approval/v1", "node_id": "...", "device_id": "...",
- "run_id": "r_123", "call_id": "c_4", "tool_name": "workspace.write_file",
+{"domain": "geist-relay/approval/v1", "node_id": "...",
+ "audience": "geist-node:<node_id>", "device_id": "...",
+ "run_id": "r_123", "call_id": "c_4", "approval_nonce": "<server-issued 128-bit nonce>",
+ "tool_name": "workspace.write_file",
  "arguments_fingerprint": "<sha256 from tool_arguments_fingerprint>",
  "definition_fingerprint": "<from approval_fingerprint()>",
  "decision": "approve", "pending_expires_at": 1760214300, "request_id": "01J9Z..."}
 ```
 
-  The node verifies the signature with the enrolled P-256 key, compares both
-  fingerprints with the live `PendingToolApproval`, and calls `resolve()`. A
-  mismatch is a stale approval: the user must review again, matching the
-  existing local contract.
+  `PendingToolApproval` generates a fresh random `approval_nonce` per pending
+  call and includes it in the `awaiting_approval` event. The node verifies the
+  P-256 signature with the enrolled key (requiring `device_tier ==
+  "hardware_attested"` for `decision == "approve"`), checks that `node_id`,
+  `audience`, `approval_nonce`, `arguments_fingerprint`, and
+  `definition_fingerprint` all match the live `PendingToolApproval`, and calls
+  `resolve()`. Any mismatch is rejected as a stale/invalid approval.
 
 ## Authorization Model
 
@@ -550,46 +570,66 @@ and PR #434's chat-scoped collaborator auth model:
   `relay_device` row (default `{workspace.read, tools.execute}`, never
   `tools.manage` or `workspace.write`). `is_local_operator` is `False`, so the
   existing stdio-MCP and local-route guards hold.
-- **Invited collaborators over the relay (aligned with PR #434 / #435):** when
-  an invited Pitchblend account accesses a shared chat remotely rather than via
-  a direct `GeistShare` HTTP token, the relay dispatcher validates an active,
-  non-revoked `chat_participant` row on the host database on every request and
-  constructs a **chat-scoped** `OperatorPrincipal` matching
-  `CollaboratorShareTokenAuthenticator`:
-  `authentication_method="relay-collaborator"`, `is_loopback=False`,
-  `capabilities={workspace.read, workspace.write}` (no `tools.execute` or
-  `tools.manage`), `scoped_chat_id=<chat_id>`, `actor_sub=<pitchblend_sub>`,
-  `actor_name=<display_name>`, `chat_role="collaborator"`, so
-  `is_chat_scoped=True`, `is_chat_owner=False`, and `is_local_operator=False`.
-  Collaborator relay sessions are restricted strictly to their `scoped_chat_id`
-  (`chats.history`, any-turn `chat.send`, `run.subscribe`, `run.instruct`, and
-  chat-scoped `artifacts.*` operations), never receive `run.approve` or
-  workspace-wide ops, and inherit PR #434/#435's shared-chat isolation
-  (`memory_enabled=False` and `SHARED_CHAT_ALLOWED_TOOLS` only).
+- **Invited collaborators (aligned with PR #434 / #435):**
+  - **Phase 1 (zero cloud impersonation):** collaborators authenticate directly
+    with host-minted `GeistShare` tokens (`CollaboratorShareTokenAuthenticator`
+    in PR #434), so Pitchblend Cloud cannot forge collaborator turns.
+  - **Phase 2 (optional relay-routed collaborators):** if invited collaborators
+    connect through the relay, either the owner pins a collaborator device
+    public key during invite (preserving zero cloud trust) or explicitly opts
+    into Pitchblend IdP `pitchblend_sub` assertion scoped strictly to that
+    shared chat (see Threat Model). On every request, the dispatcher verifies
+    an active, non-revoked `chat_participant` row on the host database and
+    constructs a **chat-scoped** `OperatorPrincipal`:
+    `authentication_method="relay-collaborator"`, `is_loopback=False`,
+    `capabilities={workspace.read, workspace.write}` (no `tools.execute` or
+    `tools.manage`), `scoped_chat_id=<chat_id>`, `actor_sub=<pitchblend_sub>`,
+    `actor_name=<display_name>`, `chat_role="collaborator"`, so
+    `is_chat_scoped=True`, `is_chat_owner=False`, and `is_local_operator=False`.
+    Per the Operations table above, collaborator ops (`chat.send`,
+    `run.instruct`, `artifacts.*`) are gated by `workspace.write` +
+    `can_access_chat(chat_id)` rather than `tools.execute`, while `run.approve`,
+    `run.cancel`, `chats.list`, `node.status`, and all non-artifact host tools
+    remain denied (`memory_enabled=False` and `SHARED_CHAT_ALLOWED_TOOLS` only).
 - **Progressive adaptation & usability (never lock out local Geist):**
   - If the relay is unconfigured, offline, or experiencing auth/handshake
     trouble, local Geist continues running uninterrupted.
   - On older or non-biometric devices where Secure Enclave/StrongBox hardware
-    attestation is unavailable, the client adapts gracefully to OS Keychain /
-    Keystore software keys and falls back to desktop confirmation for high-risk
-    approvals rather than refusing to connect.
+    attestation is unavailable, the device enrolls with
+    `device_tier="software"` (OS Keychain/Keystore software keys). It can still
+    connect, read chats, send prompts, and `deny` approvals, while **all
+    non-read tool approvals (Write and High)** defer to the desktop UI so the
+    hardware-backed approval guarantee for writes is never weakened.
   - Stale devices (>30 days unseen) or expired tokens trigger a clear
     one-tap re-confirm / re-pair prompt on the desktop rather than an opaque
     hard failure.
-- **Relay-origin permission floor (owner devices):** add `origin: Literal["local",
-  "relay", "routine"]` to `ToolContext` (`agents/models/tool_calling.py`) and
-  pass it from the dispatcher (alongside PR #435's `actor_sub`, `actor_name`,
-  and `shared_chat` fields). In `tool_requires_approval`, relay-origin runs
-  **ignore `auto_approve` and name-only `always_allow` grants for any tool
-  whose `side_effect != "read"`**. Every write needs a fresh mobile approval
-  even if the desktop is set to auto-approve.
+- **Relay-origin permission floor (owner devices & sticky taint):** add
+  `origin: Literal["local", "relay", "routine"]` to `ToolContext`
+  (`agents/models/tool_calling.py`) and pass it from the dispatcher (alongside
+  PR #435's `actor_sub`, `actor_name`, and `shared_chat` fields).
+  - **Check ordering in `tool_requires_approval`:** evaluate the relay-origin
+    floor (`origin == "relay"` and `side_effect != "read"`) **before** both
+    `approval_exempt` and `auto_approve` / `always_allow`, so neither
+    workspace auto-approve nor a future write-side-effect exempt tool can waive
+    explicit approval.
+  - **Sticky origin promotion on `run.instruct`:** if a relay principal (owner
+    or collaborator) injects a mid-run instruction into a locally started run
+    via `run.instruct`, that run's effective `origin` is immediately promoted
+    to `"relay"` for all subsequent tool calls (closing the bypass where a
+    remote instruction could steer a local `auto_approve` run into unapproved
+    writes).
+- **Desktop discovery path for local-only / deferred approvals:** expose a
+  local-operator-only `GET /api/v1/approvals/pending` endpoint and broadcast
+  `awaiting_approval` events onto the desktop UI via `ChatEventBroker` (PR #435)
+  so high-tier calls (and Write calls from `software`-tier devices) surface
+  immediately in a desktop approval banner/sheet within the 300 s window.
 - **Risk tiers for relay-origin calls:**
 
-| Tier | Tools (today) | Mobile behavior |
-| --- | --- | --- |
-| Read | `workspace.read_file`, `workspace.search`, `documents.search`, `web.search`, `skills.load`, agent plan/goal tools | Existing policy (usually no approval) |
-| Write | `workspace.write_file`, `workspace.edit_file`, `image.generate`, `mcp.*` from trusted servers | Per-call approval with biometric signature; full argument view; #316 inspector verdict shown |
-| High | `terminal.run` (`process`), `mcp.*` on servers marked untrusted, email/SMS-style external sends | **Local-only in MVP**: the call stays `awaiting_approval`, the phone shows "Approve on your computer", and the desktop UI can approve within the timeout. Phase 3: optional per-node opt-in with step-up (a second biometric signature after a forced 5 s review of the full arguments) |
+| Tier | Tools (today) | `hardware_attested` mobile | `software`-tier device |
+| --- | --- | --- | --- |
+| Read | `workspace.read_file`, `workspace.search`, `documents.search`, `web.search`, `skills.load`, agent plan/goal tools | Existing policy (usually no approval) | Existing policy (usually no approval) |
+| Write | `workspace.write_file`, `workspace.edit_file`, `image.generate`, `mcp.*` from trusted servers | Per-call approval with biometric hardware signature (`approve` or `deny`); full argument view; #316 inspector verdict shown | May `deny` remotely; `approve` defers to desktop via `/api/v1/approvals/pending` & `ChatEventBroker` |
+| High | `terminal.run` (`process`), `mcp.*` on servers marked untrusted, email/SMS-style external sends | **Local-only in MVP**: call stays `awaiting_approval`, phone shows "Approve on your computer", desktop UI discovers & approves via `/api/v1/approvals/pending` / `ChatEventBroker`. Phase 3: optional opt-in with step-up | Local-only on desktop |
 
 - **No standing grants from mobile**: `session` and `always` are rejected for
   relay principals (`ToolApprovalRegistry.resolve` receives the principal origin
@@ -688,18 +728,21 @@ new in-memory bearer path through the global middleware.
    (`app/services/tool_approvals.py`). The web UI can adopt the fingerprint
    check too.
 3. `awaiting_approval` `tool_call` payloads include `arguments_fingerprint`,
-   `definition_fingerprint`, `expires_at` (wall clock), and `side_effect` so a
-   remote approver can sign exactly what the node will check
-   (`ChatOrchestrator._tool_state`).
-4. Run event buffer / detachable runs for relay-origin runs (`app/main.py`
-   streaming wrapper refactored as above).
-5. `OperatorPrincipal` construction helper for `relay-device`
-   (`app/security/operator.py`). The reserved fields are used as-is.
+   `definition_fingerprint`, `approval_nonce`, `expires_at` (wall clock), and
+   `side_effect` so a remote approver can sign exactly what the node will check
+   (`ChatOrchestrator._tool_state`), plus a local-only
+   `GET /api/v1/approvals/pending` endpoint for desktop discovery.
+4. Relay stream adapter (`app/services/relay/run_streams.py`) wired onto
+   PR #435's `ChatEventBroker` (or standalone bounded `seq` ring buffer if
+   Phase 0 lands before PR #435).
+5. `OperatorPrincipal` construction helpers for `relay-device` and
+   `relay-collaborator` (`app/security/operator.py`).
 
 ### Data model (Alembic migration, SQLAlchemy `Base` with integer PKs)
 
 - `relay_device`: `relay_device_id` PK, `workspace_id` FK `geist_user.user_id`,
-  `device_id` (unique, public), `display_name`, `noise_public_key`,
+  `device_id` (unique, public), `display_name`, `device_tier`
+  (`"hardware_attested"` | `"software"`), `noise_public_key`,
   `approval_public_key` (P-256 SPKI), `pitchblend_subject`, `capabilities` JSON,
   `create_date`, `last_seen_date`, `revoked_date`, `revoked_reason`.
 - `relay_request`: `relay_request_id` PK, `device_id`, `request_id` (unique
@@ -804,10 +847,16 @@ protocol spec, Noise test vectors, and the node client. Push credentials
 - Dispatcher: every op not on the allowlist is rejected. Capability checks for
   routes that lack route-level dependencies (`/agent/chat_*`). Revoked device
   is rejected mid-session.
-- Approvals: wrong arguments/definition fingerprint → stale; expired pending →
-  deny; `session`/`always` from relay → rejected; desktop/phone race → single
-  settlement; `auto_approve` workspace still requires mobile approval for
-  writes; `terminal.run` cannot be approved from relay.
+- Approvals: wrong arguments/definition fingerprint, audience, or
+  `approval_nonce` → stale/rejected; expired pending → deny; `session`/`always`
+  from relay → rejected; `software`-tier device `approve` on a write → rejected
+  (`deny` allowed); desktop/phone race → single settlement; `auto_approve`
+  workspace and write-side-effect `approval_exempt` tools still require mobile
+  approval under relay origin; `run.instruct` from a relay principal into a
+  local `auto_approve` run promotes that run to `origin="relay"` for subsequent
+  tool calls; `terminal.run` cannot be approved from relay and is discoverable
+  and approvable on the desktop via `GET /api/v1/approvals/pending` /
+  `ChatEventBroker`.
 - Idempotency: duplicate `chat.send` attaches to the existing run; out-of-window
   timestamps rejected.
 - Streams: disconnect does not cancel relay-origin runs; resume from `seq`; gap
@@ -825,8 +874,9 @@ protocol spec, Noise test vectors, and the node client. Push credentials
    lifespan cycle stops/restarts the relay automatically). The wrapper would
    leave standalone users out.
 2. **Noise hash choice** (BLAKE2s vs SHA256), which depends on mobile library
-   availability (`cryptography==50.0.2` from PR #433 supports both on Python).
-   Decide in phase 0 with both sides' test vectors.
+   availability (`cryptography==50.0.2` in open PR #433 supports both on Python;
+   if Phase 0 precedes PR #433, pin `cryptography` per `AGENTS.md`). Decide in
+   phase 0 with both sides' test vectors.
 3. **High-tier tools from mobile ever?** Should `terminal.run` stay
    desktop-only permanently, or become a per-node opt-in with step-up in
    phase 3?
@@ -862,6 +912,10 @@ protocol spec, Noise test vectors, and the node client. Push credentials
       cannot approve high-tier calls or change settings.
 - [ ] A stolen Pitchblend refresh token without the device key cannot reach a
       node.
+- [ ] A `software`-tier device cannot approve any non-read tool call (`deny`
+      only; Write and High calls defer to desktop).
+- [ ] A `run.instruct` sent from a relay principal into a local `auto_approve`
+      run promotes it to `origin="relay"` so subsequent writes require approval.
 - [ ] A chat-scoped collaborator (`relay-collaborator` / `GeistShare`) cannot
       access workspace routes, other chats, workspace memory, host tools, or
       `run.approve`.
