@@ -619,6 +619,43 @@ describe('AgentConfigSection', () => {
       expect(screen.getByText(performanceNote)).toBeInTheDocument();
     });
 
+    it('shows GPT-6.2 Sol guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'Everyday OpenAI route; enforce OpenRouter ZDR.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'openai/gpt-6.2-sol',
+              name: 'GPT-6.2 Sol',
+              provider: 'openrouter',
+              context_window: 1050000,
+              max_output_tokens: 128000,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supports_streaming: true,
+              recommended: true,
+              family: 'gpt',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="openai/gpt-6.2-sol"
+        />
+      );
+
+      expect(await screen.findByRole('option', { name: 'GPT-6.2 Sol' })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
     it('shows Particle-1 guidance from live OpenRouter catalog data', async () => {
       const performanceNote = 'Low-cost analytics route; enforce OpenRouter ZDR.';
       global.fetch = jest.fn().mockResolvedValue({

@@ -107,6 +107,27 @@ inventory and Azure is listed as zero retention/no training. Default routing
 can still select a retaining OpenAI endpoint, so confidential or regulated
 workloads must explicitly enforce OpenRouter ZDR and re-check endpoint policy.
 
+## OpenRouter-hosted GPT-6.2 Sol
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`openai/gpt-6.2-sol` (canonical alias `openai/gpt-6.2-sol-20261117`).
+Released on November 17, 2026, GPT-6.2 Sol is OpenAI's lower-cost everyday
+coding and agent model with a 1,050,000-token context window, a
+128,000-token output limit, text/image/file inputs, streaming, native
+tools, and JSON-schema structured outputs.
+
+OpenAI's GPT-6.2 API rejects `reasoning_effort="none"` and recommends
+`medium` for new integrations. Geist defaults omitted reasoning to
+`medium`, preserves caller-supplied reasoning, and strips unsupported `n`,
+`temperature`, `top_p`, `frequency_penalty`, `presence_penalty`, and `stop`
+parameters. OpenAI's direct API requires the Responses API for tool
+calling, whereas OpenRouter adapts native tools over Chat Completions.
+OpenAI and Azure endpoints appear in OpenRouter's ZDR inventory; enforce
+OpenRouter ZDR and re-check endpoint policy before confidential workloads.
+
+See the [OpenRouter model page](https://openrouter.ai/openai/gpt-6.2-sol)
+and [OpenAI GPT-6.2 Sol docs](https://developers.openai.com/api/docs/models/gpt-6.2-sol).
+
 ## OpenRouter-hosted Particle-1
 
 Set `OPENROUTER_API_KEY` and select `particle-ai/particle-1`. The stable route
