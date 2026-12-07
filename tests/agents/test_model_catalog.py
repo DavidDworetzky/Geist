@@ -318,6 +318,109 @@ def test_openrouter_qwen38_flash_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(flash.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_inkling_2_mini_metadata_is_explicit_and_server_backed():
+    inkling = get_model_spec("thinkingmachines/inkling-2-mini", provider="openrouter")
+
+    assert inkling is not None
+    assert get_model_spec("thinkingmachines/inkling-2-mini", local=False) is inkling
+    assert inkling.name == "Inkling 2 Mini"
+    assert inkling.family == "inkling"
+    assert inkling.provider == "openrouter"
+    assert inkling.backend == "openai_compatible"
+    assert inkling.local is False
+    assert inkling.context_window == 1048576
+    assert inkling.max_output_tokens == 65536
+    assert inkling.parameter_count == "26.4B"
+    assert inkling.activated_parameters == "5.4B"
+    assert inkling.supports_vision is True
+    assert inkling.supports_function_calling is True
+    assert inkling.supports_reasoning is True
+    assert inkling.supports_streaming is True
+    assert inkling.recommended is True
+    assert inkling.mandatory_reasoning_effort is None
+    assert inkling.unsupported_parameters == ("n",)
+    assert inkling.performance_note is not None
+    assert "ZDR-eligible" in inkling.performance_note
+    assert "one route caps context at 262K" in inkling.performance_note
+    assert get_provider_endpoint(inkling.provider) == "https://openrouter.ai/api/v1"
+
+
+def test_inkling_2_mini_local_and_openrouter_specs_coexist_with_scoped_lookups():
+    local_spec = get_model_spec("thinkingmachines/Inkling-2-Mini", local=True)
+    hosted_spec = get_model_spec("thinkingmachines/inkling-2-mini", local=False)
+
+    assert local_spec is not None
+    assert hosted_spec is not None
+    assert local_spec is not hosted_spec
+    assert local_spec.local is True
+    assert local_spec.provider == "offline"
+    assert local_spec.backend == "mlx_llama"
+    assert hosted_spec.local is False
+    assert hosted_spec.provider == "openrouter"
+    assert hosted_spec.backend == "openai_compatible"
+
+    # Unscoped lookups deterministically prefer the local catalog entry.
+    for query in ("thinkingmachines/Inkling-2-Mini", "thinkingmachines/inkling-2-mini"):
+        assert get_model_spec(query) is local_spec
+        assert resolve_request_spec(query) is local_spec
+        assert infer_model_spec(query) is local_spec
+
+    # Provider and locality scopes resolve the requested entry cleanly.
+    assert get_model_spec("thinkingmachines/Inkling-2-Mini", provider="openrouter") is hosted_spec
+    assert (
+        resolve_request_spec("thinkingmachines/inkling-2-mini", provider="openrouter")
+        is hosted_spec
+    )
+    assert infer_model_spec("thinkingmachines/inkling-2-mini", local=False) is hosted_spec
+    assert get_model_spec("thinkingmachines/inkling-2-mini", provider="offline") is local_spec
+    assert resolve_request_spec("thinkingmachines/inkling-2-mini", local=True) is local_spec
+    assert infer_model_spec("mlx-community/Inkling-2-Mini-4bit") is local_spec
+    assert infer_model_spec("mlx-community/Inkling-2-Mini-4bit", local=True) is local_spec
+    assert infer_model_spec("mlx-community/Inkling-2-Mini-4bit", local=False) is None
+
+    # Contradictory provider + locality filters return None.
+    assert (
+        get_model_spec("thinkingmachines/inkling-2-mini", provider="openrouter", local=True)
+        is None
+    )
+    assert (
+        get_model_spec("thinkingmachines/Inkling-2-Mini", provider="offline", local=False)
+        is None
+    )
+
+
+def test_inkling_2_mini_routes_online_and_local_agents_independently():
+    context = MagicMock()
+
+    with patch("agents.online_agent.OnlineAgent") as online_agent:
+        AgentFactory.create_agent("online", context, model="thinkingmachines/inkling-2-mini")
+    assert online_agent.call_args.kwargs["base_url"] == "https://openrouter.ai/api/v1"
+
+    with (
+        patch("agents.factory.sys.platform", "darwin"),
+        patch("agents.factory.platform.machine", return_value="arm64"),
+    ):
+        assert AgentFactory._infer_runner_type("thinkingmachines/Inkling-2-Mini") == "mlx_llama"
+        assert AgentFactory._infer_runner_type("thinkingmachines/inkling-2-mini") == "mlx_llama"
+
+    with patch("agents.factory.sys.platform", "linux"):
+        assert AgentFactory._infer_runner_type("thinkingmachines/Inkling-2-Mini") == "llama_server"
+        assert AgentFactory._infer_runner_type("thinkingmachines/inkling-2-mini") == "llama_server"
+
+    with pytest.raises(ValueError, match="server-backed"):
+        AgentFactory._infer_runner_type("kimi-k2.5")
+
+
+def test_catalog_ids_are_unique_within_local_hosted_and_provider_scopes():
+    local_ids = [spec.id.lower() for spec in MODEL_SPECS if spec.local]
+    hosted_ids = [spec.id.lower() for spec in MODEL_SPECS if not spec.local]
+    provider_ids = [(spec.provider.lower(), spec.id.lower()) for spec in MODEL_SPECS]
+
+    assert len(local_ids) == len(set(local_ids))
+    assert len(hosted_ids) == len(set(hosted_ids))
+    assert len(provider_ids) == len(set(provider_ids))
+
+
 def test_openrouter_ember1_metadata_is_explicit_and_server_backed():
     ember = get_model_spec("fireworks/ember-1")
 
@@ -888,6 +991,7 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
         "fireworks/ember-1",
+        "thinkingmachines/inkling-2-mini",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
         "qwen3.8-max",
@@ -1060,6 +1164,9 @@ def test_model_routes_serialize_string_backed_providers():
     )
     assert any(model.id == "particle-ai/particle-1" for model in response.providers["openrouter"])
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])
+    assert any(
+        model.id == "thinkingmachines/inkling-2-mini" for model in response.providers["openrouter"]
+    )
     assert any(
         model.id == "inclusionai/ling-3.1-flash" for model in response.providers["openrouter"]
     )

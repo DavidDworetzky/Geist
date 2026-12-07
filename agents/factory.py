@@ -179,7 +179,7 @@ class AgentFactory:
             if not runner_was_explicit and runner_type == "mlx_llama":
                 from agents.model_catalog import infer_model_spec
 
-                spec = infer_model_spec(model)
+                spec = infer_model_spec(model, local=True)
                 if spec is not None and spec.family != "llama":
                     device_config.setdefault("implementation", "mlx_lm")
 
@@ -231,7 +231,7 @@ class AgentFactory:
             if not endpoint:
                 from agents.model_catalog import get_provider_endpoint, infer_model_spec
 
-                spec = infer_model_spec(model)
+                spec = infer_model_spec(model, local=False)
                 if spec and spec.backend == "openai_compatible":
                     endpoint = get_provider_endpoint(spec.provider)
                     if not endpoint:

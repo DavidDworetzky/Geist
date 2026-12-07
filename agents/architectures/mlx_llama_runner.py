@@ -76,7 +76,7 @@ class MLXLlamaRunner(BaseRunner):
         if isinstance(model_type, str):
             return model_type.casefold() == "llama"
 
-        spec = infer_model_spec(model_id)
+        spec = infer_model_spec(model_id, local=True)
         if spec is not None and spec.family == "llama":
             return True
         return (

@@ -284,7 +284,7 @@ class MLXLMBackend:
         self._small_m_wrappers = []
         self.small_m_tuning = []
         self._unsupported_penalties_warned = False
-        model_spec = infer_model_spec(model_id)
+        model_spec = infer_model_spec(model_id, local=True)
         self.supports_native_tool_calling = bool(
             model_spec
             and model_spec.supports_function_calling
