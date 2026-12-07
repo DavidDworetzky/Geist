@@ -40,6 +40,20 @@ into in-process loading.
 Catalog providers use string IDs, so adding one does not require extending the
 legacy `OnlineModelProviders` enum or changing the model API routes.
 
+## Local Gemma 4 26B A4B IT
+
+`google/gemma-4-26B-A4B-it` is an Apache-2.0 ungated Gemma 4 MoE model
+(26B total parameters, 4B active) with a 262,144-token context window,
+function calling, and reasoning support. Geist curates two pinned local
+artifacts for text-only inference:
+
+- Apple Silicon (`mlx_llama`): `mlx-community/gemma-4-26b-a4b-it-4bit` (~15.4 GB)
+- Cross-platform (`llama_server`): `ggml-org/gemma-4-26B-A4B-it-GGUF`
+  (`gemma-4-26B-A4B-it-Q4_0.gguf`, ~14.6 GB)
+
+See the [Hugging Face model card](https://huggingface.co/google/gemma-4-26B-A4B-it)
+and [Gemma 4 documentation](https://ai.google.dev/gemma/docs/core).
+
 ## Google Gemini 3.8 Flash
 
 Set `GEMINI_API_KEY` and select provider `google` with model
