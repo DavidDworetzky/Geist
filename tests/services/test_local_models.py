@@ -106,6 +106,47 @@ def test_qwen3_8_uses_pinned_platform_artifacts(tmp_path: Path):
     assert local_artifact_supported(gguf, system="Darwin", machine="arm64") is False
 
 
+def test_gemma4_e4b_uses_pinned_platform_artifacts(tmp_path: Path):
+    artifacts = {
+        item.backend: item
+        for item in CURATED_LOCAL_ARTIFACTS
+        if item.model_id == "google/gemma-4-E4B-it"
+    }
+
+    mlx = artifacts["mlx_llama"]
+    assert mlx.id == "gemma-4-e4b-it-4bit-mlx"
+    assert mlx.repo_id == "mlx-community/gemma-4-e4b-it-4bit"
+    assert mlx.revision == "475b9088d29754a3379866cf5aeb6b41acd313c2"
+    assert mlx.quantization == "4-bit"
+    assert local_artifact_supported(mlx, system="Darwin", machine="arm64") is True
+    assert local_artifact_supported(mlx, system="Linux", machine="x86_64") is False
+
+    gguf = artifacts["llama_server"]
+    assert gguf.id == "gemma-4-e4b-it-q4-0-gguf"
+    assert gguf.repo_id == "ggml-org/gemma-4-E4B-it-GGUF"
+    assert gguf.revision == "8903cb408c7df39cde2ed15fac397e6d7be92951"
+    assert gguf.filename == "gemma-4-E4B-it-Q4_0.gguf"
+    assert gguf.size_bytes == 4_590_807_392
+    assert gguf.sha256 == "a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2"
+    runtime = tmp_path / "runtime"
+    server = runtime / "cpu" / "llama-server"
+    server.parent.mkdir(parents=True)
+    server.write_bytes(b"binary")
+    server.chmod(0o755)
+    assert (
+        local_artifact_supported(
+            gguf,
+            system="Linux",
+            machine="x86_64",
+            environment={
+                "GEIST_LLAMA_RUNTIME_ROOT": str(runtime),
+                "GEIST_LLAMA_ACCELERATION": "cpu",
+            },
+        )
+        is True
+    )
+    assert local_artifact_supported(gguf, system="Darwin", machine="arm64") is False
+
 def test_linux_gguf_is_unsupported_without_a_llama_runtime(tmp_path: Path):
     gguf = next(
         artifact for artifact in CURATED_LOCAL_ARTIFACTS if artifact.backend == "llama_server"

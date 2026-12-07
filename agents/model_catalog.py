@@ -313,6 +313,25 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note="Very small footprint; Hugging Face license acceptance is required.",
     ),
     ModelSpec(
+        "google/gemma-4-E4B-it",
+        "Gemma 4 E4B IT (Local, MLX/GGUF)",
+        "gemma",
+        backend="mlx_llama",
+        context_window=131072,
+        max_output_tokens=32768,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        recommended=True,
+        min_transformers_version="5.5.0",
+        parameter_count="8B",
+        activated_parameters="4.5B",
+        performance_note=(
+            "Apache-2.0 ungated Gemma 4 edge model (4.5B effective parameters). "
+            "Runs text-only locally via curated 4-bit MLX (~5.2 GB) on Apple Silicon "
+            "or Q4_0 GGUF (~4.6 GB) via llama.cpp."
+        ),
+    ),
+    ModelSpec(
         "ibm-granite/granite-3.3-8b-instruct",
         "Granite 3.3 8B Instruct (Local)",
         "granite",
@@ -1094,6 +1113,8 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
         "mradermacher/huihui-qwen3.8-27b-abliterated-gguf": (
             "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
         ),
+        "mlx-community/gemma-4-e4b-it-4bit": "google/gemma-4-E4B-it",
+        "ggml-org/gemma-4-e4b-it-gguf": "google/gemma-4-E4B-it",
     }
     if value in curated_artifact_repos:
         return get_model_spec(curated_artifact_repos[value])
