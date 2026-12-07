@@ -542,6 +542,31 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "policy before confidential workloads."
         ),
     ),
+    ModelSpec(
+        "meta-llama/llama-4-maverick",
+        "Llama 4 Maverick",
+        "llama",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=524288,
+        max_output_tokens=32768,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=False,
+        supports_streaming=True,
+        recommended=True,
+        parameter_count="400B",
+        activated_parameters="17B",
+        unsupported_parameters=("n",),
+        aliases=("meta-llama/llama-4-maverick-17b-128e-instruct",),
+        local=False,
+        performance_note=(
+            "Meta Llama 4 128-expert multimodal MoE (400B total, 17B active) on "
+            "OpenRouter with native tools and structured outputs. Enforce "
+            "OpenRouter ZDR and re-check endpoint policy before confidential "
+            "workloads."
+        ),
+    ),
     # Heavyweight models are deliberately server-backed.
     ModelSpec(
         "zai-org/GLM-4.7-Flash",
@@ -1059,6 +1084,8 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
     # trillion-parameter load.
     if "qwen3.8-max" in value:
         return get_model_spec("qwen/qwen3.8-max")
+    if "llama-4-maverick" in value:
+        return get_model_spec("meta-llama/llama-4-maverick")
     if "moonshotai/kimi-k2" in value:
         return get_model_spec("kimi-k2.5")
     if "zai-org/glm-5" in value:

@@ -374,6 +374,32 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_llama4_maverick_metadata_is_explicit_and_server_backed():
+    maverick = get_model_spec("meta-llama/llama-4-maverick")
+
+    assert maverick is not None
+    assert maverick.provider == "openrouter"
+    assert maverick.backend == "openai_compatible"
+    assert maverick.local is False
+    assert maverick.family == "llama"
+    assert maverick.context_window == 524288
+    assert maverick.max_output_tokens == 32768
+    assert maverick.parameter_count == "400B"
+    assert maverick.activated_parameters == "17B"
+    assert maverick.supports_vision is True
+    assert maverick.supports_function_calling is True
+    assert maverick.supports_reasoning is False
+    assert maverick.supports_streaming is True
+    assert maverick.recommended is True
+    assert maverick.mandatory_reasoning_effort is None
+    assert maverick.unsupported_parameters == ("n",)
+    assert maverick.aliases == ("meta-llama/llama-4-maverick-17b-128e-instruct",)
+    assert resolve_request_spec(maverick.aliases[0]) is maverick
+    assert infer_model_spec("meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8") is maverick
+    assert maverick.performance_note is not None
+    assert "OpenRouter ZDR" in maverick.performance_note
+    assert get_provider_endpoint(maverick.provider) == "https://openrouter.ai/api/v1"
+
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
 
@@ -806,6 +832,8 @@ def test_existing_llama_id_preserves_optimized_runner():
         "openai/gpt-6.1-terra-20261026",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "meta-llama/llama-4-maverick",
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
         "fireworks/ember-1",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
@@ -887,6 +915,8 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "anthropic/claude-haiku-5.5",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "meta-llama/llama-4-maverick",
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
         "fireworks/ember-1",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
@@ -1059,6 +1089,10 @@ def test_model_routes_serialize_string_backed_providers():
         model.id == "anthropic/claude-haiku-5.5" for model in response.providers["openrouter"]
     )
     assert any(model.id == "particle-ai/particle-1" for model in response.providers["openrouter"])
+    assert any(
+        model.id == "meta-llama/llama-4-maverick"
+        for model in response.providers["openrouter"]
+    )
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])
     assert any(
         model.id == "inclusionai/ling-3.1-flash" for model in response.providers["openrouter"]

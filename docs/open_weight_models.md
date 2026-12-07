@@ -107,6 +107,23 @@ inventory and Azure is listed as zero retention/no training. Default routing
 can still select a retaining OpenAI endpoint, so confidential or regulated
 workloads must explicitly enforce OpenRouter ZDR and re-check endpoint policy.
 
+## OpenRouter-hosted Llama 4 Maverick
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`meta-llama/llama-4-maverick` (canonical alias
+`meta-llama/llama-4-maverick-17b-128e-instruct`). Llama 4 Maverick is
+Meta's 128-expert multimodal MoE (400B total parameters, 17B active)
+with a 524,288-token context window, a 32,768-token max output limit on
+OpenRouter, streaming, native tools, and JSON-schema structured outputs.
+Geist omits only the unsupported generic `n` parameter.
+
+The active Parasail FP8 endpoint appears in OpenRouter's ZDR inventory;
+enforce OpenRouter ZDR and re-check endpoint policy before confidential
+workloads.
+
+See the [OpenRouter model page](https://openrouter.ai/meta-llama/llama-4-maverick)
+and [Hugging Face model card](https://huggingface.co/meta-llama/Llama-4-Maverick-17B-128E-Instruct).
+
 ## OpenRouter-hosted Particle-1
 
 Set `OPENROUTER_API_KEY` and select `particle-ai/particle-1`. The stable route
