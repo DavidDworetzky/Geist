@@ -619,6 +619,43 @@ describe('AgentConfigSection', () => {
       expect(screen.getByText(performanceNote)).toBeInTheDocument();
     });
 
+    it('shows Gemini 4 Neon guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'Frontier Gemini 4 route; enforce OpenRouter ZDR.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'google/gemini-4-neon',
+              name: 'Gemini 4 Neon',
+              provider: 'openrouter',
+              context_window: 1048576,
+              max_output_tokens: 943718,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supports_streaming: true,
+              recommended: true,
+              family: 'gemini',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="google/gemini-4-neon"
+        />
+      );
+
+      expect(await screen.findByRole('option', { name: 'Gemini 4 Neon' })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
     it('shows Particle-1 guidance from live OpenRouter catalog data', async () => {
       const performanceNote = 'Low-cost analytics route; enforce OpenRouter ZDR.';
       global.fetch = jest.fn().mockResolvedValue({

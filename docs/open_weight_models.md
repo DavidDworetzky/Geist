@@ -107,6 +107,25 @@ inventory and Azure is listed as zero retention/no training. Default routing
 can still select a retaining OpenAI endpoint, so confidential or regulated
 workloads must explicitly enforce OpenRouter ZDR and re-check endpoint policy.
 
+## OpenRouter-hosted Gemini 4 Neon
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`google/gemini-4-neon` (canonical alias `google/gemini-4-neon-20261118`).
+Google released Gemini 4 Neon on November 18, 2026 with a unified
+1,048,576-token context window, up to 943,718 output tokens on OpenRouter
+(65,536 synchronous default on Google AI Studio), multimodal input,
+streaming, native function calling, and JSON-schema structured outputs.
+
+Gemini 4 Neon uses always-on reasoning (`low`, `medium`, `high`, `xhigh`);
+Geist defaults omitted reasoning to `medium`, preserves caller-supplied
+reasoning, and strips unsupported `n`, `frequency_penalty`, and
+`presence_penalty` parameters. Google Vertex endpoints are listed in
+OpenRouter's ZDR inventory, while default routing can select Google AI
+Studio; enforce OpenRouter ZDR before confidential workloads.
+
+See the [OpenRouter model page](https://openrouter.ai/google/gemini-4-neon)
+and [Google AI Studio Gemini 4 Neon docs](https://aistudio.google.com/docs/models/gemini-4-neon).
+
 ## OpenRouter-hosted Particle-1
 
 Set `OPENROUTER_API_KEY` and select `particle-ai/particle-1`. The stable route
