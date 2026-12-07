@@ -374,6 +374,25 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_local_gemma4_26b_a4b_metadata_and_curated_repo_routing():
+    gemma = get_model_spec("google/gemma-4-26B-A4B-it")
+
+    assert gemma is not None
+    assert gemma.provider == "offline"
+    assert gemma.backend == "mlx_llama"
+    assert gemma.local is True
+    assert gemma.family == "gemma"
+    assert gemma.gated is False
+    assert gemma.context_window == 262144
+    assert gemma.max_output_tokens == 32768
+    assert gemma.parameter_count == "26B"
+    assert gemma.activated_parameters == "4B"
+    assert gemma.supports_function_calling is True
+    assert gemma.supports_reasoning is True
+    assert gemma.min_transformers_version == "5.5.0"
+    assert infer_model_spec("mlx-community/gemma-4-26b-a4b-it-4bit") is gemma
+    assert infer_model_spec("ggml-org/gemma-4-26B-A4B-it-GGUF") is gemma
+
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
 
