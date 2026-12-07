@@ -374,6 +374,36 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_gpt62_astra_metadata_is_explicit_and_server_backed():
+    astra = get_model_spec("openai/gpt-6.2-astra")
+
+    assert astra is not None
+    assert astra.provider == "openrouter"
+    assert astra.backend == "openai_compatible"
+    assert astra.local is False
+    assert astra.family == "gpt"
+    assert astra.context_window == 1050000
+    assert astra.max_output_tokens == 128000
+    assert astra.supports_vision is True
+    assert astra.supports_function_calling is True
+    assert astra.supports_reasoning is True
+    assert astra.supports_streaming is True
+    assert astra.recommended is True
+    assert astra.mandatory_reasoning_effort == "medium"
+    assert astra.unsupported_parameters == (
+        "n",
+        "temperature",
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "stop",
+    )
+    assert astra.aliases == ("openai/gpt-6.2-astra-20261117",)
+    assert resolve_request_spec(astra.aliases[0]) is astra
+    assert astra.performance_note is not None
+    assert "Enforce OpenRouter ZDR" in astra.performance_note
+    assert get_provider_endpoint(astra.provider) == "https://openrouter.ai/api/v1"
+
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
 
@@ -806,6 +836,8 @@ def test_existing_llama_id_preserves_optimized_runner():
         "openai/gpt-6.1-terra-20261026",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-astra-20261117",
         "fireworks/ember-1",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
@@ -887,6 +919,8 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "anthropic/claude-haiku-5.5",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-astra-20261117",
         "fireworks/ember-1",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
@@ -1059,6 +1093,10 @@ def test_model_routes_serialize_string_backed_providers():
         model.id == "anthropic/claude-haiku-5.5" for model in response.providers["openrouter"]
     )
     assert any(model.id == "particle-ai/particle-1" for model in response.providers["openrouter"])
+    assert any(
+        model.id == "openai/gpt-6.2-astra"
+        for model in response.providers["openrouter"]
+    )
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])
     assert any(
         model.id == "inclusionai/ling-3.1-flash" for model in response.providers["openrouter"]
