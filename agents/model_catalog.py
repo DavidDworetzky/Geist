@@ -725,6 +725,26 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "inception/mercury-3",
+        "Inception Mercury 3",
+        "mercury",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1000000,
+        max_output_tokens=131072,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=False,
+        unsupported_parameters=("n", "top_p", "frequency_penalty", "presence_penalty"),
+        local=False,
+        performance_note=(
+            "Low-latency diffusion model for short, tool-using agent steps with optional "
+            "reasoning and structured output. The current Inception route is zero "
+            "retention; enforce OpenRouter ZDR and retain retry/fallback handling."
+        ),
+    ),
+    ModelSpec(
         "inclusionai/ling-3.1-flash",
         "Ling 3.1 Flash",
         "ling",
@@ -786,6 +806,18 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "ibm-granite/granite-4.2-8b", "IBM Granite 4.2 8B", "granite",
+        provider="openrouter", backend="openai_compatible", context_window=131072,
+        max_output_tokens=117964, supports_function_calling=True,
+        supports_reasoning=True, supports_streaming=True, recommended=True,
+        parameter_count="8B", unsupported_parameters=("n",), local=False,
+        performance_note=(
+            "Low-cost IBM reasoning model with native tools and structured outputs. "
+            "The current OpenRouter service has one CoreWeave BF16 endpoint; enforce "
+            "ZDR routing and monitor route availability."
+        ),
+    ),
+    ModelSpec(
         "deepseek/deepseek-v4.1-flash-1017",
         "DeepSeek V4.1 Flash 1017",
         "deepseek",
@@ -807,6 +839,28 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "workloads."
         ),
         aliases=("deepseek/deepseek-v4.1-flash",),
+    ),
+    ModelSpec(
+        "tencent/hy4",
+        "Tencent Hy4",
+        "hy",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=65536,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n", "top_p", "frequency_penalty", "presence_penalty"),
+        aliases=("tencent/hy4-20261104",),
+        local=False,
+        performance_note=(
+            "Stable single-provider Tencent route on OpenRouter with vision, optional "
+            "reasoning, native tools, and structured outputs. Enforce OpenRouter ZDR "
+            "routing before confidential workloads; EU in-region routing is unavailable."
+        ),
     ),
     ModelSpec(
         "tencent/hy4-preview",
