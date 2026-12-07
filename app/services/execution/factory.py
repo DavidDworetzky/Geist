@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING
 from app.services.execution.base import ExecutionEnvironment
 from app.services.execution.docker import DEFAULT_IMAGE, DockerExecutionEnvironment
 from app.services.execution.local import LocalExecutionEnvironment
+from app.services.execution.sandbox import NativeSandboxExecutionEnvironment
 
 
 if TYPE_CHECKING:
@@ -84,10 +85,22 @@ def create_execution_environment() -> ExecutionEnvironment | None:
         )
     if backend == "local":
         return LocalExecutionEnvironment(workdir=workspace)
+    if backend in ("sandbox", "native_sandbox", "native"):
+        if not workspace:
+            logger.warning(
+                "GEIST_EXEC_BACKEND=%s requires a configured workspace root; "
+                "native sandbox disabled until a workspace is selected",
+                backend,
+            )
+            return None
+        return NativeSandboxExecutionEnvironment(
+            workdir=workspace,
+            network=_env_flag("GEIST_EXEC_SANDBOX_NETWORK"),
+        )
     if backend:
         logger.warning(
             "Unknown GEIST_EXEC_BACKEND %r; tool execution disabled "
-            "(valid: docker, podman, local)",
+            "(valid: docker, podman, local, sandbox)",
             backend,
         )
     return None
