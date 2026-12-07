@@ -107,6 +107,23 @@ inventory and Azure is listed as zero retention/no training. Default routing
 can still select a retaining OpenAI endpoint, so confidential or regulated
 workloads must explicitly enforce OpenRouter ZDR and re-check endpoint policy.
 
+## OpenRouter-hosted MiniMax M4
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`minimax/minimax-m4` (canonical alias `minimax/minimax-m4-20261203`).
+Released on December 3, 2026, MiniMax M4 is a 2.74T-total / 66B-active
+open-weight multimodal MoE with a 1,000,000-token context window, a
+524,288-token max output limit, streaming, optional reasoning, native
+tools, and `response_format` support.
+
+Geist strips unsupported `n`, `frequency_penalty`, `presence_penalty`,
+and `stop` parameters while preserving sampling controls, reasoning, and
+tools. The current OpenRouter listing uses a single MiniMax endpoint
+that is not in OpenRouter's ZDR inventory; do not send confidential
+workloads without verifying retention policy.
+
+See the [OpenRouter model page](https://openrouter.ai/minimax/minimax-m4).
+
 ## OpenRouter-hosted Particle-1
 
 Set `OPENROUTER_API_KEY` and select `particle-ai/particle-1`. The stable route

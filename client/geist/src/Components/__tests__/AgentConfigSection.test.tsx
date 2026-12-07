@@ -619,6 +619,43 @@ describe('AgentConfigSection', () => {
       expect(screen.getByText(performanceNote)).toBeInTheDocument();
     });
 
+    it('shows MiniMax M4 guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'Open-weight MiniMax flagship MoE; single non-ZDR route.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'minimax/minimax-m4',
+              name: 'MiniMax M4',
+              provider: 'openrouter',
+              context_window: 1000000,
+              max_output_tokens: 524288,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supports_streaming: true,
+              recommended: true,
+              family: 'minimax',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="minimax/minimax-m4"
+        />
+      );
+
+      expect(await screen.findByRole('option', { name: 'MiniMax M4' })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
     it('shows Particle-1 guidance from live OpenRouter catalog data', async () => {
       const performanceNote = 'Low-cost analytics route; enforce OpenRouter ZDR.';
       global.fetch = jest.fn().mockResolvedValue({

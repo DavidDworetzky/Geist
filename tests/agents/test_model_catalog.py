@@ -374,6 +374,36 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_minimax_m4_metadata_is_explicit_and_server_backed():
+    minimax = get_model_spec("minimax/minimax-m4")
+
+    assert minimax is not None
+    assert minimax.provider == "openrouter"
+    assert minimax.backend == "openai_compatible"
+    assert minimax.local is False
+    assert minimax.family == "minimax"
+    assert minimax.context_window == 1000000
+    assert minimax.max_output_tokens == 524288
+    assert minimax.parameter_count == "2.74T"
+    assert minimax.activated_parameters == "66B"
+    assert minimax.supports_vision is True
+    assert minimax.supports_function_calling is True
+    assert minimax.supports_reasoning is True
+    assert minimax.supports_streaming is True
+    assert minimax.recommended is True
+    assert minimax.mandatory_reasoning_effort is None
+    assert minimax.unsupported_parameters == (
+        "n",
+        "frequency_penalty",
+        "presence_penalty",
+        "stop",
+    )
+    assert minimax.aliases == ("minimax/minimax-m4-20261203",)
+    assert resolve_request_spec(minimax.aliases[0]) is minimax
+    assert minimax.performance_note is not None
+    assert "non-ZDR" in minimax.performance_note
+    assert get_provider_endpoint(minimax.provider) == "https://openrouter.ai/api/v1"
+
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
 
@@ -806,6 +836,8 @@ def test_existing_llama_id_preserves_optimized_runner():
         "openai/gpt-6.1-terra-20261026",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "minimax/minimax-m4",
+        "minimax/minimax-m4-20261203",
         "fireworks/ember-1",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
@@ -887,6 +919,8 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "anthropic/claude-haiku-5.5",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "minimax/minimax-m4",
+        "minimax/minimax-m4-20261203",
         "fireworks/ember-1",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
@@ -1059,6 +1093,10 @@ def test_model_routes_serialize_string_backed_providers():
         model.id == "anthropic/claude-haiku-5.5" for model in response.providers["openrouter"]
     )
     assert any(model.id == "particle-ai/particle-1" for model in response.providers["openrouter"])
+    assert any(
+        model.id == "minimax/minimax-m4"
+        for model in response.providers["openrouter"]
+    )
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])
     assert any(
         model.id == "inclusionai/ling-3.1-flash" for model in response.providers["openrouter"]

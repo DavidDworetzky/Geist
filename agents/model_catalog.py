@@ -542,6 +542,30 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "policy before confidential workloads."
         ),
     ),
+    ModelSpec(
+        "minimax/minimax-m4",
+        "MiniMax M4",
+        "minimax",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1000000,
+        max_output_tokens=524288,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        parameter_count="2.74T",
+        activated_parameters="66B",
+        unsupported_parameters=("n", "frequency_penalty", "presence_penalty", "stop"),
+        aliases=("minimax/minimax-m4-20261203",),
+        local=False,
+        performance_note=(
+            "Open-weight MiniMax flagship MoE (2.74T total, 66B active) on OpenRouter "
+            "with optional reasoning and native tools. Currently served by a single "
+            "non-ZDR MiniMax endpoint; do not use for confidential workloads."
+        ),
+    ),
     # Heavyweight models are deliberately server-backed.
     ModelSpec(
         "zai-org/GLM-4.7-Flash",
