@@ -865,6 +865,29 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         aliases=("deepseek/deepseek-v4.1-flash",),
     ),
     ModelSpec(
+        "deepseek/deepseek-v4-pro-0813",
+        "DeepSeek V4 Pro 0813",
+        "deepseek",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=393216,
+        supports_vision=False,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n",),
+        aliases=("deepseek/deepseek-v4-pro-20260813",),
+        local=False,
+        performance_note=(
+            "GA DeepSeek V4 Pro MoE route on OpenRouter with optional reasoning, "
+            "native tools, and structured outputs. Default routing can hit "
+            "DeepSeek's retaining endpoint; enforce OpenRouter ZDR before "
+            "confidential workloads."
+        ),
+    ),
+    ModelSpec(
         "tencent/hy4",
         "Tencent Hy4",
         "hy",

@@ -221,6 +221,8 @@ class TestOnlineAgentInitialization:
             "z-ai/glm-5.4-20261202",
             "minimax/minimax-m4",
             "minimax/minimax-m4-20261203",
+            "deepseek/deepseek-v4-pro-0813",
+            "deepseek/deepseek-v4-pro-20260813",
             "fireworks/ember-1",
             "inception/mercury-3",
             "inclusionai/ling-3.1-flash",
@@ -796,6 +798,59 @@ class TestOnlineAgentAPIRequests:
                 assert payload["tools"][0]["function"]["name"] == "lookup"
                 assert payload["tool_choice"] == "auto"
                 assert payload["response_format"] == {"type": "json_object"}
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["deepseek/deepseek-v4-pro-0813", "deepseek/deepseek-v4-pro-20260813"],
+    )
+    def test_deepseek_v4_pro_0813_omits_n_and_preserves_sampling_and_tools(
+        self, model_id
+    ):
+        context = create_mock_agent_context()
+
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-openrouter-key"}):
+            agent = OnlineAgent(
+                agent_context=context,
+                base_url="https://openrouter.ai/api/v1",
+                model=model_id,
+            )
+
+            with patch.object(agent.client, "post") as mock_post:
+                mock_response = Mock(status_code=200)
+                mock_response.json.return_value = OPENAI_RESPONSE
+                mock_post.return_value = mock_response
+
+                agent._make_request(
+                    {
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": "Test prompt"}],
+                        "n": 1,
+                        "temperature": 0.7,
+                        "top_p": 0.9,
+                        "frequency_penalty": 0.2,
+                        "presence_penalty": 0.1,
+                        "stop": "END",
+                        "reasoning": {"effort": "high"},
+                        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                        "tool_choice": "auto",
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {"name": "answer", "schema": {"type": "object"}},
+                        },
+                    }
+                )
+
+                payload = mock_post.call_args.kwargs["json"]
+                assert "n" not in payload
+                assert payload["temperature"] == 0.7
+                assert payload["top_p"] == 0.9
+                assert payload["frequency_penalty"] == 0.2
+                assert payload["presence_penalty"] == 0.1
+                assert payload["stop"] == "END"
+                assert payload["reasoning"] == {"effort": "high"}
+                assert payload["tools"][0]["function"]["name"] == "lookup"
+                assert payload["tool_choice"] == "auto"
+                assert payload["response_format"]["type"] == "json_schema"
 
     def test_ling31_flash_omits_n_and_preserves_tools_and_optional_reasoning(self):
         context = create_mock_agent_context()

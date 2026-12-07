@@ -429,6 +429,30 @@ def test_openrouter_minimax_m4_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(minimax.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_deepseek_v4_pro_0813_metadata_is_explicit_and_server_backed():
+    pro = get_model_spec("deepseek/deepseek-v4-pro-0813")
+
+    assert pro is not None
+    assert pro.provider == "openrouter"
+    assert pro.backend == "openai_compatible"
+    assert pro.local is False
+    assert pro.family == "deepseek"
+    assert pro.context_window == 1048576
+    assert pro.max_output_tokens == 393216
+    assert pro.supports_vision is False
+    assert pro.supports_function_calling is True
+    assert pro.supports_reasoning is True
+    assert pro.supports_streaming is True
+    assert pro.recommended is True
+    assert pro.mandatory_reasoning_effort is None
+    assert pro.unsupported_parameters == ("n",)
+    assert pro.aliases == ("deepseek/deepseek-v4-pro-20260813",)
+    assert resolve_request_spec(pro.aliases[0]) is pro
+    assert pro.performance_note is not None
+    assert "OpenRouter ZDR" in pro.performance_note
+    assert get_provider_endpoint(pro.provider) == "https://openrouter.ai/api/v1"
+
+
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
 
@@ -938,6 +962,8 @@ def test_existing_llama_id_preserves_optimized_runner():
         "z-ai/glm-5.4-20261202",
         "minimax/minimax-m4",
         "minimax/minimax-m4-20261203",
+        "deepseek/deepseek-v4-pro-0813",
+        "deepseek/deepseek-v4-pro-20260813",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -1026,6 +1052,8 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "z-ai/glm-5.4-20261202",
         "minimax/minimax-m4",
         "minimax/minimax-m4-20261203",
+        "deepseek/deepseek-v4-pro-0813",
+        "deepseek/deepseek-v4-pro-20260813",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -1211,6 +1239,10 @@ def test_model_routes_serialize_string_backed_providers():
     )
     assert any(
         model.id == "minimax/minimax-m4"
+        for model in response.providers["openrouter"]
+    )
+    assert any(
+        model.id == "deepseek/deepseek-v4-pro-0813"
         for model in response.providers["openrouter"]
     )
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])

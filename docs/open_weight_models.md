@@ -141,6 +141,23 @@ workloads without verifying retention policy.
 
 See the [OpenRouter model page](https://openrouter.ai/minimax/minimax-m4).
 
+## OpenRouter-hosted DeepSeek V4 Pro 0813
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`deepseek/deepseek-v4-pro-0813` (canonical alias
+`deepseek/deepseek-v4-pro-20260813`). This GA DeepSeek V4 Pro release
+provides a 1,048,576-token context window, a 393,216-token max output
+limit on OpenRouter, streaming, optional reasoning, native tools, and
+JSON-schema structured outputs for text workflows. Geist strips only
+the unsupported generic `n` parameter.
+
+Multiple third-party endpoints (including DeepInfra, Together, Nebius,
+CoreWeave, Parasail, and BaseTen) appear in OpenRouter's ZDR inventory,
+while default routing can select DeepSeek's retaining endpoint; enforce
+OpenRouter ZDR before confidential workloads.
+
+See the [OpenRouter model page](https://openrouter.ai/deepseek/deepseek-v4-pro-0813).
+
 ## OpenRouter-hosted Particle-1
 
 Set `OPENROUTER_API_KEY` and select `particle-ai/particle-1`. The stable route
