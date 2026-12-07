@@ -90,7 +90,7 @@ def test_toggle_chat_tool_persists_in_sqlite_and_survives_user_settings_save(mon
             "user_disabled": True,
         }
 
-        # Saving Settings without disabled_tools (or with stale empty state) must NOT re-enable it
+        # Saving Settings without disabled_tools must NOT re-enable it
         settings_update = client.put(
             "/api/v1/user-settings/",
             json={
@@ -105,6 +105,37 @@ def test_toggle_chat_tool_persists_in_sqlite_and_survives_user_settings_save(mon
         assert saved_permissions["mode"] == "require_approval"
         assert saved_permissions["always_allow"] == ["web.search"]
         assert saved_permissions["disabled_tools"] == ["terminal.run"]
+
+        # Saving Settings with stale empty or unauthorized disabled_tools must also preserve it
+        stale_settings_update = client.put(
+            "/api/v1/user-settings/",
+            json={
+                "agent_permissions": {
+                    "mode": "default",
+                    "always_allow": ["web.search"],
+                    "disabled_tools": [],
+                }
+            },
+        )
+        assert stale_settings_update.status_code == 200
+        assert stale_settings_update.json()["agent_permissions"]["disabled_tools"] == [
+            "terminal.run"
+        ]
+
+        inject_settings_update = client.put(
+            "/api/v1/user-settings/",
+            json={
+                "agent_permissions": {
+                    "mode": "require_approval",
+                    "always_allow": ["web.search"],
+                    "disabled_tools": ["agent.plan.update"],
+                }
+            },
+        )
+        assert inject_settings_update.status_code == 200
+        assert inject_settings_update.json()["agent_permissions"]["disabled_tools"] == [
+            "terminal.run"
+        ]
 
         # Catalogue still reflects user_disabled=True
         catalog_after = client.get("/agent/tools").json()["tools"]

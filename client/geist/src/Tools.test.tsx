@@ -1,6 +1,7 @@
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import Tools from './Tools';
+import { UserSettingsProvider } from './Hooks/useUserSettings';
 
 const jsonResponse = (body: unknown, status = 200) =>
   Promise.resolve({
@@ -199,6 +200,64 @@ describe('Tools', () => {
       '/agent/tools/terminal.run',
       expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
     );
+  });
+
+  it('refetches user settings context after toggling a tool', async () => {
+    let settingsFetchCount = 0;
+    const fetchMock = jest.fn((url: string, init?: RequestInit) => {
+      if (url === '/api/v1/user-settings/') {
+        settingsFetchCount += 1;
+        return jsonResponse({
+          user_settings_id: 1,
+          user_id: 1,
+          agent_permissions: {
+            mode: 'default',
+            always_allow: [],
+            disabled_tools: settingsFetchCount > 1 ? ['terminal.run'] : [],
+          },
+        });
+      }
+      if (url === '/agent/tools') {
+        return jsonResponse({
+          tools: [
+            {
+              name: 'terminal.run',
+              description: 'Run commands in an isolated sandbox.',
+              input_schema: { type: 'object', properties: {} },
+              enabled: true,
+              available: true,
+              user_disabled: false,
+              enabled_by_default: true,
+              requires_approval: false,
+              side_effect: 'process',
+            },
+          ],
+        });
+      }
+      if (url === '/agent/tools/terminal.run' && init?.method === 'PUT') {
+        return jsonResponse({
+          name: 'terminal.run',
+          enabled: false,
+          available: true,
+          user_disabled: true,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+    global.fetch = fetchMock as any;
+
+    render(
+      <UserSettingsProvider>
+        <Tools />
+      </UserSettingsProvider>,
+    );
+
+    const disableSwitch = await screen.findByRole('switch', { name: 'Disable terminal.run' });
+    await waitFor(() => expect(settingsFetchCount).toBe(1));
+    fireEvent.click(disableSwitch);
+
+    await screen.findByRole('switch', { name: 'Enable terminal.run' });
+    await waitFor(() => expect(settingsFetchCount).toBe(2));
   });
 
   it('returns from OAuth directly to the MCP servers tab', async () => {
