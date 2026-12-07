@@ -652,6 +652,30 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "google/gemini-4-neon",
+        "Gemini 4 Neon",
+        "gemini",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=943718,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n", "frequency_penalty", "presence_penalty"),
+        mandatory_reasoning_effort="medium",
+        aliases=("google/gemini-4-neon-20261118",),
+        local=False,
+        performance_note=(
+            "Frontier Gemini 4 route on OpenRouter with always-on reasoning, native "
+            "tools, structured outputs, and ZDR-eligible Google Vertex endpoints. "
+            "Default routing can select Google AI Studio; enforce OpenRouter ZDR "
+            "before confidential workloads."
+        ),
+    ),
+    ModelSpec(
         "kimi-k2.5",
         "Kimi K2.5",
         "kimi",

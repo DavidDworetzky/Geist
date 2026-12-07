@@ -374,6 +374,30 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_gemini4_neon_metadata_is_explicit_and_server_backed():
+    neon = get_model_spec("google/gemini-4-neon")
+
+    assert neon is not None
+    assert neon.provider == "openrouter"
+    assert neon.backend == "openai_compatible"
+    assert neon.local is False
+    assert neon.family == "gemini"
+    assert neon.context_window == 1048576
+    assert neon.max_output_tokens == 943718
+    assert neon.supports_vision is True
+    assert neon.supports_function_calling is True
+    assert neon.supports_reasoning is True
+    assert neon.supports_streaming is True
+    assert neon.recommended is True
+    assert neon.mandatory_reasoning_effort == "medium"
+    assert neon.unsupported_parameters == ("n", "frequency_penalty", "presence_penalty")
+    assert neon.aliases == ("google/gemini-4-neon-20261118",)
+    assert resolve_request_spec(neon.aliases[0]) is neon
+    assert neon.performance_note is not None
+    assert "enforce OpenRouter ZDR" in neon.performance_note
+    assert get_provider_endpoint(neon.provider) == "https://openrouter.ai/api/v1"
+
+
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
 
@@ -879,6 +903,8 @@ def test_existing_llama_id_preserves_optimized_runner():
         "openai/gpt-6.1-terra-20261026",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "google/gemini-4-neon",
+        "google/gemini-4-neon-20261118",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -963,6 +989,8 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "anthropic/claude-haiku-5.5",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "google/gemini-4-neon",
+        "google/gemini-4-neon-20261118",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -1142,6 +1170,10 @@ def test_model_routes_serialize_string_backed_providers():
         model.id == "anthropic/claude-haiku-5.5" for model in response.providers["openrouter"]
     )
     assert any(model.id == "particle-ai/particle-1" for model in response.providers["openrouter"])
+    assert any(
+        model.id == "google/gemini-4-neon"
+        for model in response.providers["openrouter"]
+    )
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])
     assert any(model.id == "inception/mercury-3" for model in response.providers["openrouter"])
     assert any(
