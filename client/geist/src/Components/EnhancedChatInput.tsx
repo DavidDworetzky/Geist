@@ -1,5 +1,5 @@
-import React, { useState, useRef, useId, KeyboardEvent } from 'react';
-import { fileReferenceParser, FileItem } from '../Utils/fileReferenceParser';
+import React, { useEffect, useState, useRef, useId, KeyboardEvent } from 'react';
+import { fileReferenceParser } from '../Utils/fileReferenceParser';
 import VoiceButton from './VoiceButton';
 import VoiceSettings, { usesVoicePipeline } from './VoiceSettings';
 import useVoiceSelection from '../Hooks/useVoiceSelection';
@@ -26,13 +26,48 @@ interface EnhancedChatInputProps {
   secondaryAction?: React.ReactNode;
   modelLoading?: boolean;
   onShowModelError?: () => void;
+  workspaceRoot?: string | null;
+  onWorkspaceRootChange?: (nextRoot: string | null) => void | Promise<void>;
+  workspaceFiles?: string[];
+  onWorkspaceFileQuery?: (query: string) => void;
   voiceAgentSettings?: UserSettings | null;
   memorySettings?: Pick<ChatMemorySettings, 'memory_enabled' | 'memory_mode' | 'folder_id'>;
 }
 
-interface FileSuggestion extends FileItem {
-  suggestionText: string;
+interface DesktopBridgeWindow extends Window {
+  geistDesktop?: {
+    selectDirectory?: () => Promise<string | null>;
+  };
 }
+
+interface FileSuggestion {
+  key: string;
+  suggestionText: string;
+  metaText: string;
+}
+
+const buildFileSuggestions = (partial: string, files: string[]): FileSuggestion[] => {
+  const uploadedSuggestions = fileReferenceParser.getFileSuggestions(`@${partial}`);
+  const enhancedUploaded: FileSuggestion[] = uploadedSuggestions.map(file => ({
+    key: `upload:${file.file_id}`,
+    suggestionText: fileReferenceParser.generateFileReference(file),
+    metaText: `${file.original_filename} - ${Math.round(file.file_size / 1024)}KB`,
+  }));
+
+  const loweredPartial = partial.toLowerCase();
+  // @references end at whitespace or another '@', so such paths cannot round-trip.
+  const enhancedWorkspace: FileSuggestion[] = files
+    .filter((filePath) => !/[\s@]/.test(filePath))
+    .filter((filePath) => !loweredPartial || filePath.toLowerCase().includes(loweredPartial))
+    .slice(0, 15)
+    .map((filePath) => ({
+      key: `workspace:${filePath}`,
+      suggestionText: `@${filePath}`,
+      metaText: 'workspace file',
+    }));
+
+  return [...enhancedWorkspace, ...enhancedUploaded];
+};
 
 const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   value,
@@ -50,6 +85,10 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   secondaryAction,
   modelLoading = false,
   onShowModelError,
+  workspaceRoot = null,
+  onWorkspaceRootChange,
+  workspaceFiles = [],
+  onWorkspaceFileQuery,
   voiceAgentSettings = null,
   memorySettings,
 }) => {
@@ -59,6 +98,10 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   const [fileSuggestions, setFileSuggestions] = useState<FileSuggestion[]>([]);
   const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(-1);
   const [currentAtPosition, setCurrentAtPosition] = useState(-1);
+  const [activeAtPartial, setActiveAtPartial] = useState<string | null>(null);
+  const [showWorkspacePathInput, setShowWorkspacePathInput] = useState(false);
+  const [workspacePathDraft, setWorkspacePathDraft] = useState('');
+  const [workspaceError, setWorkspaceError] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const { selection: voiceSelection, setSelection: setVoiceSelection, catalog, ready: voiceReady }
@@ -113,6 +156,23 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
     voiceUnavailable = 'This voice needs an available chat model.';
   }
 
+  useEffect(() => {
+    if (activeAtPartial === null) return;
+    const combined = buildFileSuggestions(activeAtPartial, workspaceFiles);
+    setFileSuggestions(combined);
+    setShowFileSuggestions(combined.length > 0);
+  }, [activeAtPartial, workspaceFiles]);
+
+  useEffect(() => {
+    if (activeAtPartial === null || !onWorkspaceFileQuery) return;
+    const timer = window.setTimeout(() => {
+      onWorkspaceFileQuery(activeAtPartial);
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [activeAtPartial, onWorkspaceFileQuery]);
+
   const handleInputChange = (newValue: string) => {
     onChange(newValue);
 
@@ -124,19 +184,57 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
       const partial = atMatch[1];
       const atPosition = caretPosition - partial.length - 1;
       setCurrentAtPosition(atPosition);
+      setActiveAtPartial(partial);
 
-      const suggestions = fileReferenceParser.getFileSuggestions(`@${partial}`);
-      const enhancedSuggestions: FileSuggestion[] = suggestions.map(file => ({
-        ...file,
-        suggestionText: fileReferenceParser.generateFileReference(file)
-      }));
-
-      setFileSuggestions(enhancedSuggestions);
-      setShowFileSuggestions(enhancedSuggestions.length > 0);
+      const combined = buildFileSuggestions(partial, workspaceFiles);
+      setFileSuggestions(combined);
+      setShowFileSuggestions(combined.length > 0);
       setSelectedSuggestionIndex(-1);
     } else {
       setShowFileSuggestions(false);
       setCurrentAtPosition(-1);
+      setActiveAtPartial(null);
+    }
+  };
+
+  const handleChooseWorkspace = async () => {
+    if (!onWorkspaceRootChange) return;
+    setWorkspaceError('');
+    const desktopBridge = (window as DesktopBridgeWindow).geistDesktop;
+    if (desktopBridge?.selectDirectory) {
+      try {
+        const picked = await desktopBridge.selectDirectory();
+        if (picked) {
+          await onWorkspaceRootChange(picked);
+        }
+      } catch (error) {
+        setWorkspaceError(error instanceof Error ? error.message : 'Could not select folder.');
+      }
+      return;
+    }
+    setWorkspacePathDraft(workspaceRoot ?? '');
+    setShowWorkspacePathInput((prev) => !prev);
+  };
+
+  const handleApplyWorkspacePath = async () => {
+    if (!onWorkspaceRootChange) return;
+    setWorkspaceError('');
+    try {
+      await onWorkspaceRootChange(workspacePathDraft.trim() || null);
+      setShowWorkspacePathInput(false);
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Invalid workspace directory.');
+    }
+  };
+
+  const handleClearWorkspace = async () => {
+    if (!onWorkspaceRootChange) return;
+    setWorkspaceError('');
+    try {
+      await onWorkspaceRootChange(null);
+      setShowWorkspacePathInput(false);
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : 'Could not clear workspace folder.');
     }
   };
 
@@ -147,6 +245,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
     const newValue = textBeforeCaret + suggestion.suggestionText + ' ' + textAfterCaret;
     onChange(newValue);
     setShowFileSuggestions(false);
+    setActiveAtPartial(null);
     setSelectedSuggestionIndex(-1);
 
     setTimeout(() => {
@@ -200,6 +299,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
         case 'Escape':
           e.preventDefault();
           setShowFileSuggestions(false);
+          setActiveAtPartial(null);
           setSelectedSuggestionIndex(-1);
           break;
       }
@@ -269,6 +369,67 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
           ))}
         </div>
       )}
+
+      {onWorkspaceRootChange && (
+        <div className="workspace-picker-bar" aria-label="Workspace directory">
+          <span className="workspace-picker-label" title={workspaceRoot ?? undefined}>
+            Workspace: {workspaceRoot ? (workspaceRoot.split(/[\\/]+/).filter(Boolean).slice(-2).join('/') || workspaceRoot) : 'None'}
+          </span>
+          <button
+            type="button"
+            className="button button-small button-secondary"
+            onClick={() => { void handleChooseWorkspace(); }}
+            disabled={disabled}
+          >
+            {workspaceRoot ? 'Change folder' : 'Choose folder'}
+          </button>
+          {workspaceRoot && (
+            <button
+              type="button"
+              className="button button-small button-secondary"
+              onClick={() => { void handleClearWorkspace(); }}
+              disabled={disabled}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+      )}
+      {showWorkspacePathInput && onWorkspaceRootChange && (
+        <div className="workspace-picker-form">
+          <input
+            type="text"
+            className="workspace-path-input"
+            aria-label="Workspace directory path"
+            placeholder="/path/to/project"
+            value={workspacePathDraft}
+            onChange={(e) => setWorkspacePathDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void handleApplyWorkspacePath();
+              } else if (e.key === 'Escape') {
+                setShowWorkspacePathInput(false);
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="button button-small"
+            onClick={() => { void handleApplyWorkspacePath(); }}
+          >
+            Apply
+          </button>
+          <button
+            type="button"
+            className="button button-small button-secondary"
+            onClick={() => setShowWorkspacePathInput(false)}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+      {workspaceError && <div className="input-banner input-banner-warning" role="alert">{workspaceError}</div>}
 
       <div className="input-row">
         {!live && (
@@ -340,14 +501,14 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
           {fileSuggestions.map((suggestion, index) => (
             <button
               type="button"
-              key={suggestion.file_id}
+              key={suggestion.key}
               onClick={() => insertFileSuggestion(suggestion)}
               className={`suggestion-item${index === selectedSuggestionIndex ? ' active' : ''}`}
               onMouseEnter={() => setSelectedSuggestionIndex(index)}
             >
               <strong>{suggestion.suggestionText}</strong>
               <span className="suggestion-meta">
-                {suggestion.original_filename} - {Math.round(suggestion.file_size / 1024)}KB
+                {suggestion.metaText}
               </span>
             </button>
           ))}

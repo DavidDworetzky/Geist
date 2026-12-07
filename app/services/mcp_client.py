@@ -24,7 +24,8 @@ import subprocess
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
@@ -61,6 +62,10 @@ _INHERITED_STDIO_ENVIRONMENT_KEYS = frozenset(
 
 class McpError(RuntimeError):
     """A transport, protocol, or server-reported MCP failure."""
+
+
+class McpPolicyError(McpError):
+    """A local policy rejection (quota/recipient) that should not close the server connection."""
 
 
 def _remaining_seconds(deadline: float, operation: str) -> float:
@@ -112,10 +117,15 @@ class McpServerConfig:
     url: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
     timeout_seconds: float = 30.0
+    connector_kind: str = "custom"
+    trusted: bool = False
+    recipient_allowlist: tuple[str, ...] = ()
+    max_writes_per_hour: int = 20
     cwd: str | None = None
     plugin_root: str | None = None
     plugin_data_dir: str | None = None
     oauth_workspace_id: int | None = None
+    managed_email: dict | None = field(default=None, repr=False)
 
     @property
     def fingerprint(self) -> str:
@@ -132,6 +142,7 @@ class McpServerConfig:
                 "plugin_root": self.plugin_root,
                 "plugin_data_dir": self.plugin_data_dir,
                 "oauth_workspace_id": self.oauth_workspace_id,
+                "managed_email": self.managed_email,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -505,6 +516,7 @@ class McpConnection:
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {},
                     "clientInfo": CLIENT_INFO,
+                    **self._email_initialization(),
                 },
                 timeout=_remaining_seconds(deadline, "initialize"),
             )
@@ -520,6 +532,16 @@ class McpConnection:
         except Exception:
             self._transport.close()
             raise
+
+    def _email_initialization(self) -> dict:
+        if self.config.managed_email is None:
+            return {}
+        from app.services.email_credentials import credentials
+
+        settings = dict(self.config.managed_email)
+        reference = settings.pop("credential_id")
+        settings["password"] = credentials(reference)
+        return {"geistEmail": settings}
 
     def list_tools(self, *, deadline: float | None = None) -> list[dict[str, Any]]:
         deadline = deadline or (time.monotonic() + self.config.timeout_seconds)
@@ -592,9 +614,18 @@ class McpConnection:
 class McpClientManager:
     """Caches one live connection per configured server, reconnecting on change."""
 
-    def __init__(self) -> None:
+    _IDEMPOTENCY_CACHE_TTL_SECONDS = 600.0
+
+    def __init__(self, *, idempotency_ttl_seconds: float | None = None) -> None:
         self._lock = threading.Lock()
         self._connections: dict[int, McpConnection] = {}
+        self._idempotency_lock = threading.Lock()
+        self._idempotency_ttl_seconds = (
+            self._IDEMPOTENCY_CACHE_TTL_SECONDS
+            if idempotency_ttl_seconds is None
+            else idempotency_ttl_seconds
+        )
+        self._idempotency_results: OrderedDict[str, tuple[int, float, str]] = OrderedDict()
         self._generations: dict[int, int] = {}
         self._connecting: dict[tuple[int, int, str], threading.Event] = {}
         self._closed = False
@@ -704,20 +735,50 @@ class McpClientManager:
         *,
         cancellation: threading.Event | None = None,
         idempotency_key: str | None = None,
+        before_dispatch: Callable[[], Callable[[], None] | None] | None = None,
     ) -> str:
         deadline = time.monotonic() + config.timeout_seconds
+        if idempotency_key:
+            now = time.monotonic()
+            with self._idempotency_lock:
+                cached = self._idempotency_results.get(idempotency_key)
+                if cached is not None:
+                    if cached[1] > now:
+                        self._idempotency_results.move_to_end(idempotency_key)
+                        return cached[2]
+                    self._idempotency_results.pop(idempotency_key, None)
+        rollback: Callable[[], None] | None = None
         try:
-            return self._connection(config, deadline=deadline).call_tool(
+            connection = self._connection(config, deadline=deadline)
+            if before_dispatch is not None:
+                rollback = before_dispatch()
+            content = connection.call_tool(
                 name,
                 arguments,
                 deadline=deadline,
                 cancellation=cancellation,
                 idempotency_key=idempotency_key,
             )
+            if idempotency_key:
+                with self._idempotency_lock:
+                    self._idempotency_results[idempotency_key] = (
+                        config.server_id,
+                        time.monotonic() + self._idempotency_ttl_seconds,
+                        content,
+                    )
+                    while len(self._idempotency_results) > 1000:
+                        self._idempotency_results.popitem(last=False)
+            return content
+        except McpPolicyError:
+            raise
         except McpError:
+            if rollback is not None:
+                rollback()
             self.invalidate(config.server_id)
             raise
         except Exception as error:
+            if rollback is not None:
+                rollback()
             self.invalidate(config.server_id)
             raise McpError(f"MCP server '{config.name}' failed: {error}") from error
 
@@ -725,6 +786,13 @@ class McpClientManager:
         with self._lock:
             self._generations[server_id] = self._generations.get(server_id, 0) + 1
             connection = self._connections.pop(server_id, None)
+        with self._idempotency_lock:
+            for key in [
+                key
+                for key, entry in self._idempotency_results.items()
+                if entry[0] == server_id
+            ]:
+                self._idempotency_results.pop(key, None)
         if connection is not None:
             connection.close()
 
@@ -737,5 +805,7 @@ class McpClientManager:
             server_ids.update(key[0] for key in self._connecting)
             for server_id in server_ids:
                 self._generations[server_id] = self._generations.get(server_id, 0) + 1
+        with self._idempotency_lock:
+            self._idempotency_results.clear()
         for connection in connections:
             connection.close()
