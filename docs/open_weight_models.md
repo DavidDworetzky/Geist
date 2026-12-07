@@ -11,12 +11,14 @@ Local reference checkpoints cover Llama, Qwen 2.5/3, Mistral, Phi, SmolLM,
 Gemma text, Granite, OLMo, GLM 4 9B Chat HF, gpt-oss, and DeepSeek distillations.
 Gemini 3.8 Flash is available only as a hosted API model. Kimi K2.5, GLM 4.7
 Flash/5.2, full DeepSeek R1, Llama 70B, Qwen 72B, Mixtral 8x7B, gpt-oss 120B,
-and OpenRouter's GPT-6.1 Terra, Ling 3.1 Flash, Fireworks Ember-1, Claude Opus
-5.5, Claude Sonnet 5.5, Claude Haiku 5.5, GLM 5.3 Flash, Grok 4.6/4.7, Qwen 3.8
-Flash, and DeepSeek V4.1 Flash routes are also intentionally server-backed. For
-models with published weights, their total resident weights make an in-process
-laptop load impractical even when their mixture-of-experts active-parameter
-count is much smaller.
+and OpenRouter's GPT-6.1 Terra, Ling 3.1 Flash, Inception Mercury 3, Fireworks
+Ember-1, Claude Opus 5.5, Claude Sonnet 5.5, Claude Haiku 5.5, GLM 5.4, GLM 5.3 Flash,
+Grok 4.6/4.7, Qwen 3.8 Flash, and DeepSeek V4.1 Flash routes are also
+intentionally server-backed. OpenRouter's IBM Granite 4.2 8B route is also
+hosted-only even though IBM publishes separate open weights. For models with
+published weights, their total resident weights make an in-process laptop load
+impractical even when their mixture-of-experts active-parameter count is much
+smaller.
 The retired anonymous `stealth/ox-alpha` preview has been replaced by its
 stable `z-ai/glm-5.3-flash` release.
 Muse Spark Contributor routes are likewise hosted-only. Meta does not disclose
@@ -106,6 +108,21 @@ prompt-retaining. The exact Azure Terra endpoint appears in OpenRouter's ZDR
 inventory and Azure is listed as zero retention/no training. Default routing
 can still select a retaining OpenAI endpoint, so confidential or regulated
 workloads must explicitly enforce OpenRouter ZDR and re-check endpoint policy.
+
+## OpenRouter-hosted GLM 5.4
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`z-ai/glm-5.4` (canonical alias `z-ai/glm-5.4-20261202`). Released on
+December 2, 2026, GLM 5.4 has a 1,048,576-token context window, up to
+943,718 output tokens on OpenRouter, native multimodal input, streaming,
+optional reasoning, native tools, and JSON-schema structured outputs.
+Geist strips only the unsupported generic `n` parameter.
+
+Several endpoints (including Nebius, Modal, Friendli ZDR, Crusoe, and
+BaseTen) appear in OpenRouter's ZDR inventory while non-ZDR routes also
+serve the model; enforce OpenRouter ZDR before confidential workloads.
+
+See the [OpenRouter model page](https://openrouter.ai/z-ai/glm-5.4).
 
 ## OpenRouter-hosted MiniMax M4
 
@@ -316,6 +333,44 @@ fallback diversity. OpenRouter lists Fireworks as zero retention and not using
 prompts for training as of September 24, 2026. Re-check the live endpoint and
 provider policy before sending confidential or regulated workloads.
 
+## OpenRouter-hosted Inception Mercury 3
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`inception/mercury-3`. OpenRouter's API timestamps the route to October 16,
+2026, and Inception announced it on October 19. It accepts text input, has a
+1,000,000-token context window and 131,072-token maximum output, and supports
+optional reasoning, streaming, native function calling, and JSON-schema
+structured output. Reasoning is enabled by default at medium effort but is not
+forced by Geist. Geist omits the unsupported generic `n`, `top_p`,
+frequency-penalty, and presence-penalty parameters while preserving
+temperature, stop, tools, tool choice, response format, and caller-supplied
+reasoning controls.
+
+OpenRouter listed one active Inception endpoint at review time, with 100%
+30-minute uptime and approximately 99.92% one-day uptime. Launch pricing was
+$0.10 per million input tokens, $0.35 per million output tokens, and $0.01 per
+million cached input tokens; Inception lists the undiscounted rates as
+$0.20/$0.70/$0.02. There is no provider fallback diversity, so retain normal
+retry and fallback handling.
+
+Inception reports 1,068 output tokens per second and stronger results than
+other speed-optimized models on most of its launch table. Those are provider
+claims. Independent October 20 tests found strong speed and useful short-task
+coding performance, but weaker long multi-turn coding and business analysis;
+qualify Mercury 3 on the target workflow before changing defaults.
+
+OpenRouter's provider directory lists Inception as no-training and
+zero-retention, and the exact endpoint appears in its ZDR inventory. Inception's
+general direct-service terms separately permit model training unless a direct
+account opts out. Enforce OpenRouter ZDR routing and re-check the endpoint
+policy before sending confidential or regulated workloads.
+
+Sources: [OpenRouter model page](https://openrouter.ai/inception/mercury-3),
+[endpoint API](https://openrouter.ai/api/v1/models/inception/mercury-3-20261019/endpoints),
+[Inception launch](https://www.inceptionlabs.ai/blog/introducing-mercury-3),
+[Bito coding evaluation](https://bito.ai/blog/inception-mercury-3-diffusion-model-coding-benchmark/),
+and [Spring Prompt hands-on evaluation](https://springprompt.com/blog/mercury-3-review).
+
 ## OpenRouter-hosted Ling 3.1 Flash
 
 Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
@@ -374,6 +429,53 @@ workloads to this model. The hosted production model is based on the open-weight
 Qwen3.8-Flash-Next release, but Geist does not assume that their parameter
 metadata is identical.
 
+## OpenRouter-hosted IBM Granite 4.2 8B
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`ibm-granite/granite-4.2-8b`. OpenRouter added this stable model ID on August
+31, 2026. It accepts text input, has a 131,072-token context window and
+117,964-token output limit, and supports optional reasoning, streaming, native
+function calling, and JSON-schema structured outputs. Geist omits the
+unsupported `n` parameter. OpenRouter listed the September 1, 2026 price as
+$0.10 per million input tokens, $0.15 per million output tokens, and $0.05 per
+million cached input tokens.
+
+IBM identifies Granite 4.2 8B as an Apache-2.0 dense reasoning model with full,
+low-effort, and non-thinking modes. IBM's published benchmark table reports
+47.67 SWE-bench Verified, 20.56 TerminalBench 2.1, 68.05 tau3-bench, and 50.29
+BFCL v4. Independently, Artificial Analysis scored the model 20 on its
+Intelligence Index, versus a median of 9 for comparable open-weight models, but
+also measured above-median output verbosity. These results describe the model;
+OpenRouter currently exposes one CoreWeave BF16 route, so hosted reliability may
+differ. That endpoint was on OpenRouter's ZDR list on September 1, 2026. Enforce
+ZDR routing and re-check the endpoint policy before confidential workloads.
+
+Sources: https://openrouter.ai/ibm-granite/granite-4.2-8b,
+https://huggingface.co/ibm-granite/granite-4.2-8b,
+https://www.ibm.com/granite, and
+https://artificialanalysis.ai/models/granite-4-2-8b.
+
+## OpenRouter-hosted Tencent Hy4
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`tencent/hy4`. Tencent released this stable route on November 4, 2026. It
+accepts text and image input, has a 1,048,576-token combined context window and
+65,536-token maximum output, and supports optional reasoning, streaming, native
+automatic function calling, and JSON-schema structured outputs. Geist omits the
+unsupported `n`, `top_p`, frequency-penalty, and presence-penalty parameters.
+OpenRouter currently lists a 50% promotional price of $0.417 per million input
+tokens, $1.2505 per million output tokens, and $0.021 per million cached input
+tokens; Tencent's standard prices are twice those amounts.
+
+The stable model's weights and system card were not public at release, so Geist
+does not copy the preview's parameter counts or assume an undisclosed
+architecture. The route currently has one Tencent endpoint, with no provider
+fallback or EU in-region option. OpenRouter identifies Tencent as no-training
+and zero retention, and the exact endpoint appears in OpenRouter's ZDR
+inventory. OpenRouter's ZDR policy still permits in-flight CSAM screening and
+legally required retention of flagged content. Enforce ZDR routing and re-check
+the endpoint policy before sending confidential workloads.
+
 ## OpenRouter-hosted Tencent Hy4 Preview
 
 Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
@@ -382,16 +484,15 @@ August 28, 2026. It accepts text input, has a 1,048,576-token context window
 and 64,000-token output limit, and supports optional reasoning, streaming,
 native function calling, and structured outputs. Geist omits the unsupported
 `n`, `top_p`, frequency-penalty, and presence-penalty parameters. OpenRouter
-lists the current price as $0.834 per million input tokens, $2.501 per million
+lists the standard price as $0.834 per million input tokens, $2.501 per million
 output tokens, and $0.042 per million cached input tokens.
 
-Tencent discloses 770B total and 49B activated parameters and publishes the
-weights under Apache-2.0. The OpenRouter route currently has one Tencent FP8
-endpoint, so there is no provider fallback diversity and preview behavior may
-change. As of August 28, 2026, OpenRouter identifies the Tencent endpoint as
-zero retention and not used for training. OpenRouter itself does not retain
-prompt or response content unless logging is explicitly enabled. Enforce ZDR
-routing and re-check the endpoint policy before sending confidential workloads.
+Tencent discloses 770B total and 49B activated parameters for the preview and
+publishes its weights under Apache-2.0. The OpenRouter route currently has one
+Tencent FP8 endpoint, so there is no provider fallback diversity and preview
+behavior may change. OpenRouter identifies the Tencent endpoint as zero
+retention and not used for training. Enforce ZDR routing and re-check the
+endpoint policy before sending confidential workloads.
 
 ## OpenRouter-hosted DeepSeek V4.1 Flash 1017
 
