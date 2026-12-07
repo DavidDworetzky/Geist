@@ -67,6 +67,8 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
         "workspace.search",
         "workspace.write_file",
         "workspace.edit_file",
+        "workspace.git_status",
+        "workspace.git_diff",
         "adapter.JobStatusAdapter.check_async_tool",
     }
     assert catalog["web.search"].enabled_by_default is True
@@ -94,6 +96,8 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
         "workspace.search",
         "workspace.write_file",
         "workspace.edit_file",
+        "workspace.git_status",
+        "workspace.git_diff",
     }
 
 
@@ -173,6 +177,8 @@ def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
         "workspace.search",
         "workspace.write_file",
         "workspace.edit_file",
+        "workspace.git_status",
+        "workspace.git_diff",
     }
 
 

@@ -28,6 +28,7 @@ class CompleteTextParams(BaseModel):
     memory_enabled: bool = True
     memory_mode: str = "public"
     folder_id: int | None = None
+    workspace_root: str | None = None
 
 
 class InitializeAgentParams(BaseModel):
@@ -38,6 +39,11 @@ class InitializeAgentParams(BaseModel):
 class ToolApprovalParams(BaseModel):
     call_id: str
     decision: Literal["approve", "session", "always", "deny"]
+
+
+class FileRevertParams(BaseModel):
+    call_id: str | None = None
+    force: bool = False
 
 
 class RunInstructionParams(BaseModel):
