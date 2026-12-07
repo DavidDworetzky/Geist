@@ -6,19 +6,30 @@ Let a lightweight mobile app, signed in with a Pitchblend account, start and
 steer Geist agent runs on David's own workstations (approve tool calls, stop
 runs, read chats) while:
 
-- every Geist node stays bound to loopback and opens **no inbound port**;
+- every Geist node's normal control/agent API stays bound to loopback and opens
+  **no inbound port** (distinct from PR #433's explicit opt-in dedicated
+  inference-hosting mode, which exposes only an isolated memoryless LAN HTTPS
+  inference listener with no DB, memory, or control routes);
 - the relay can route traffic but **cannot read, forge, reorder, or replay**
   commands or results;
 - a tool call still runs only after **an explicit, cryptographically signed user
   confirmation** of that exact call, and the highest-risk tools stay local-only
-  until a step-up path is proven.
+  until a step-up path is proven;
+- **progressive adaptation and convenience first**: the relay adapts to the
+  capabilities of the user's workstation (macOS, Linux, Windows) and device
+  (upgrading from cross-platform private files to OS Keychain, or from software
+  approval keys to Secure Enclave/StrongBox when available), keeps local Geist
+  running normally if the relay is unconfigured or unreachable, and guides the
+  user through recovery/confirmation rather than silently locking them out.
 
 This is a design document only. It does not change feature code. It extends
 the "future multi-node control" section of
-`plans/164-WORKSPACE-PRINCIPAL-MULTI-NODE.md` and the trust-boundary notes in
-`docs/CHAT_TOOL_REGISTRY.md` ("Security and identity model"), and replaces
-their Tailscale-only assumption with a product path that does not require a VPN
-client on the phone.
+`plans/164-WORKSPACE-PRINCIPAL-MULTI-NODE.md`, aligns with dedicated LAN
+inference hosting (PR #433, `plans/inference-server.md`) and the collaborative
+shared-session auth model (PR #434 / #435,
+`plans/185-COLLABORATIVE-SHARED-SESSIONS.md`), and replaces the Tailscale-only
+assumption in `docs/CHAT_TOOL_REGISTRY.md` ("Security and identity model") with
+a product path that does not require a VPN client on the phone.
 
 ## Assumptions
 
@@ -37,16 +48,28 @@ client on the phone.
    **honest-but-breachable**. They are trusted for availability, routing, and
    coarse account decisions. They are not trusted for command confidentiality,
    integrity, or authorization on a node.
-3. One human controls each Geist node. Geist keeps its singleton workspace
+3. One human owner controls each Geist node. Geist keeps its singleton workspace
    (`get_default_workspace()`), and a Pitchblend identity is never mapped into
-   the Geist database (invariant from plan 164).
-4. Phones are modern iOS/Android devices with a hardware keystore (Secure
-   Enclave / StrongBox) that supports non-exportable **P-256** keys gated by
-   biometrics. Neither supports Ed25519 or X25519 in hardware.
+   workspace ownership (invariant from plan 164). Per PR #434
+   (`plans/185-COLLABORATIVE-SHARED-SESSIONS.md`), the owner may additionally
+   invite Pitchblend OIDC collaborators to **specific shared chats** via a
+   host-local `chat_participant` allowlist; those collaborators are strictly
+   chat-scoped (`scoped_chat_id`), isolated from workspace memory and host
+   tools, and never gain workspace-owner privileges.
+4. Modern iOS/Android phones offer a hardware keystore (Secure Enclave /
+   StrongBox) with biometric-gated **P-256** keys (neither supports Ed25519 or
+   X25519 in hardware). When hardware attestation or biometric keystore APIs
+   are unavailable on an older or companion device, the client falls back
+   gracefully to OS-protected Keychain/Keystore software keys and marks the
+   device tier accordingly rather than blocking enrollment.
 5. Expected scale is personal first (David: a few nodes, one or two phones),
    then a modest Pitchblend customer base (hundreds to low thousands of nodes).
-6. Geist nodes are macOS or Linux for the MVP. Windows key storage is deferred,
-   matching the current limitation of the credential store in PR #370.
+6. Geist nodes span macOS, Linux, and Windows. Rather than deferring Windows,
+   node identity key storage starts with cross-platform atomic private files
+   (matching `app/inference_pairing.py` in PR #433, with POSIX `0600`/`0700`
+   enforcement) and progressively upgrades to the OS Keychain / Credential
+   Manager backend (`app/services/provider_credentials.py` /
+   `app/security/storage_key.py`) where available.
 
 ## Current Architecture (what the relay must respect)
 
@@ -63,18 +86,42 @@ client on the phone.
   `0.0.0.0`. They rely on operator-token authentication rather than binding.
   The relay must not depend on this. It connects outbound and never needs an
   inbound listener.
+- Dedicated LAN inference hosting (PR #433, `app/inference_console.py`,
+  `app/inference_desktop.py`, `app/inference_host.py`): when explicitly started
+  by the local operator (`geist inference-server` or desktop "Start hosting"),
+  a separate memoryless process listens on a chosen LAN/VPN HTTPS interface
+  (default port `8443`, self-signed ECDSA P-256 TLS pinned by SHA-256
+  fingerprint, bearer-token digest auth) serving only `/pair`, `/v1/models`,
+  and `/v1/chat/completions` with no Geist database, memory, or tools. In
+  desktop mode (`DesktopModes.switch()`), the loopback launcher drains/cancels
+  normal connections, exits the normal FastAPI `lifespan` (stopping background
+  services including any future relay client), serves a loopback-only host
+  console, and re-enters normal `lifespan` when hosting stops. Normal Geist
+  also mounts `/api/v1/inference-hosts/*` only when `loopback_only=True`.
 
 ### Authentication and authorization
 
 - `OperatorAuthenticationMiddleware` (`app/security/middleware.py`) requires a
-  principal on every HTTP/WebSocket request except health and docs.
+  principal on every HTTP/WebSocket request except health, docs, and the
+  single-use MCP OAuth callback. Under PR #434 it also enforces a chat-scoped
+  route ceiling whenever `principal.is_chat_scoped` is `True`, returning `403`
+  outside `/api/v1/chats/{scoped_chat_id}*`, `/agent/chat_history/{scoped_chat_id}*`,
+  `/agent/complete_text_stream/{scoped_chat_id}`, and
+  `/agent/runs/{run_id}/instructions`.
 - `app/security/operator.py` defines pluggable `OperatorAuthenticator`s
-  (`ConfiguredTokenAuthenticator` for the token file or wrapper token, and
-  `LoopbackAuthenticator`). It builds an immutable `OperatorPrincipal` with
-  `capabilities` (`workspace.read|write`, `tools.manage|execute`) and **already
-  reserved fields** `controller_node_id`, `target_node_id`, `audience`,
-  `expires_at`, `credential_id` for exactly this kind of remote principal.
-- `is_local_operator` already gates process-spawning configuration: stdio MCP
+  (`ConfiguredTokenAuthenticator` for the token file or wrapper token,
+  `LoopbackAuthenticator`, and in PR #434 `CollaboratorShareTokenAuthenticator`
+  for `Authorization: GeistShare <token>` / `X-Geist-Share-Token` backed by
+  HMAC-SHA256 verification and live host-DB `chat_participant` revocation
+  checks). It builds an immutable `OperatorPrincipal` with `capabilities`
+  (`workspace.read|write`, `tools.manage|execute`), **reserved remote fields**
+  (`controller_node_id`, `target_node_id`, `audience`, `expires_at`,
+  `credential_id`), and PR #434's **chat-scoping / actor fields**
+  (`scoped_chat_id`, `actor_sub`, `actor_name`, `chat_role`, plus
+  `is_chat_scoped`, `is_chat_owner`, `can_access_chat()`, `author_metadata()`,
+  `require_workspace_operator`, and `require_chat_access`).
+- `is_local_operator` already excludes chat-scoped collaborators (`not
+  self.is_chat_scoped`) and gates process-spawning configuration: stdio MCP
   servers can only be configured by a local principal
   (`app/api/v1/endpoints/mcp.py`, `allow_stdio=operator.is_local_operator`).
 - The token is injected server-side by the dev proxy
@@ -82,8 +129,8 @@ client on the phone.
   page JavaScript.
 - Several legacy routes (`/agent/chat_history/*`, `/agent/chat_sessions*`) only
   get the global authentication check, with no per-route capability. A remote
-  dispatcher must enforce its own per-operation capability check instead of
-  relying on route dependencies.
+  dispatcher must enforce its own per-operation capability and chat-scope check
+  instead of relying on route dependencies.
 
 ### Chat/agent streaming
 
@@ -136,34 +183,48 @@ client on the phone.
   tool is enabled without approval, which review flagged as a
   prompt-injection persistence risk.
 
-### MCP trust boundaries and credentials
+### MCP trust boundaries, sandboxing, and credentials
 
 - MCP tool output is untrusted third-party content (`docs/CHAT_TOOL_REGISTRY.md`).
   The client blocks redirects and credential URLs, caps sizes, and declines
   server-initiated requests.
-- PR #316 adds `app/services/mcp_security.py`: a fail-closed LLM inspector for
-  untrusted MCP payloads, `McpWritePolicy` (recipient tracking for write tools),
-  a `BlockedOriginalStore`, and an append-only hash-only JSONL
-  `SecurityAuditLog` at `default_data_dir()/security-audit.log`.
-- Credentials today: provider API keys come from the environment / `.env`
-  (`load_environment_dictionary`). MCP `env` and `headers` are plaintext JSON
-  columns in `mcp_server`. PR #370 adds `app/services/mcp_oauth_store.py`:
-  private `0600` files under `default_data_dir()/mcp-credentials/` (directory
-  `0700`, owner-checked, `O_NOFOLLOW`, atomic `os.replace`, `flock` locks,
-  macOS/Linux only), plus PKCE S256 and single-use hashed `state` with an
-  HttpOnly browser cookie in `app/services/mcp_oauth.py`. Nothing is encrypted
-  at rest, and there is no OS keychain integration.
-- No cryptography library is in `uv.lock` today (only `cffi`, transitively).
+- **Merged on `main` (#316):** `app/services/mcp_security.py`,
+  `app/models/database/mcp_security_policy.py`, and
+  `app/api/v1/endpoints/security.py` provide an LLM inspector for untrusted MCP
+  payloads, `McpWritePolicy` (recipient tracking for write tools), a
+  `BlockedOriginalStore`, and an append-only hash-only JSONL `SecurityAuditLog`
+  at `default_data_dir()/security-audit.log`.
+- **Merged on `main` (#422–#424):** Per-chat workspace roots
+  (`app/services/workspace_root_service.py`), Docker-free native OS sandboxing
+  (`app/services/execution/sandbox.py`), SHA-256 preimage diffs, and per-turn
+  file revert (`app/services/file_revert_service.py`).
+- **Merged on `main` (#370 & #426):** Provider API keys are resolved via OS
+  Keychain / encrypted vault first (`app/services/provider_credentials.py`,
+  `app/security/storage_key.py`, stdlib AEAD in `app/security/crypto.py`), with
+  SQLite column encryption (`EncryptedText`) and server log redaction
+  (`app/logging_redaction.py`), plus `strict_zdr` / `local_only` privacy
+  postures (`app/services/privacy_policy.py`). MCP OAuth credentials use
+  `app/services/mcp_oauth_store.py` (`0600` files, `0700` dir, atomic replace,
+  `flock`) and PKCE S256 (`app/services/mcp_oauth.py`).
+- **Cryptography dependency (PR #433):** PR #433 already adds pinned
+  `cryptography==50.0.2` (and `zeroconf==0.154.0`) to `pyproject.toml` and
+  `uv.lock` for self-signed ECDSA P-256 host identity certificates in
+  `app/inference_pairing.py`, alongside cross-platform `atomic_write` (`0600`)
+  and `ensure_private_dir` (`0700`). The relay can reuse `cryptography` directly
+  for X25519, Ed25519, ChaCha20-Poly1305, BLAKE2s/HKDF, and P-256 ECDSA without
+  introducing any new crypto dependency.
 
-### Reusable pieces from open PRs
+### Reusable pieces from `main` and open PRs
 
-| PR | Reuse for the relay |
+| Source | Reuse for the relay |
 | --- | --- |
-| #350 scheduled prompts | Its unique-occurrence constraint plus savepoint enqueue (`add_job` within the caller's transaction) is the pattern for exactly-once "deferred prompt" jobs in phase 3. Its separate inference lane prevents a mobile-triggered run from starving tool/workflow jobs. **Caveat:** `create_prompt_schedule` must be write-tier (approval required) for relay-origin runs, so that a phone session cannot plant recurring jobs through injected content. |
-| #370 OAuth MCP | Generalize `mcp_oauth_store.py` into a private-file secret store for the node identity key. Reuse its PKCE/state hygiene for the standalone node-enrollment flow, and copy its callback middleware exemption pattern (narrow, single-use, state-validated). |
-| #316 MCP inspection | `SecurityAuditLog` format (hashes, never bodies) for the relay audit log. Treat inspector verdicts as an input to mobile risk badges. `McpWritePolicy` recipient checks still apply to mobile-approved calls. It is a draft stacked on #315/#303, which supply the `trusted`/`connector_kind` fields. Its `/api/v1/security/*` routes have no operator capability dependency, so they must stay off the relay allowlist. |
-| #381 reasoning continuations | Carries provider reasoning state through tool continuations, transcripts, and goal checkpoints. Approval waits happen **inside the live process** (no history reload), so a remote approval works only while the node process that owns the run is alive. A node restart loses pending approvals; only goal checkpoints are resumable. The relay accepts this for the MVP: approvals are in-memory, and the phone sees `run not found` and reloads history. |
-| #376 live voice tools | Precedent: delegation reuses the authenticated chat stream, the registry, and approvals, and "spoken consent does not replace" UI approval. The relay applies the same rule: a mobile prompt never implies approval. |
+| PR #433 (dedicated LAN inference hosting) | Already pins `cryptography==50.0.2` in `pyproject.toml`/`uv.lock` and provides cross-platform `atomic_write` (`0600`) + `ensure_private_dir` (`0700`) in `app/inference_pairing.py`. When a workstation uses a paired LAN host (`geist-host-<fp>`), relay `chat.send` runs inherit it automatically through `ChatOrchestrator`. When the workstation enters desktop hosting mode (`DesktopModes.switch()`), the normal FastAPI `lifespan` stops and later restarts; the relay client must shut down cleanly on lifespan exit and reconnect on `open_normal()`. `/api/v1/inference-hosts/*` stays strictly loopback-only and off the relay allowlist. |
+| PR #434 & #435 (collab shared sessions & artifacts) | Establishes the chat-scoped collaborator auth model (`OperatorPrincipal.scoped_chat_id`, `actor_sub`, `actor_name`, `chat_role`, `CollaboratorShareTokenAuthenticator`, `chat_participant` host allowlist, `SHARED_CHAT_ALLOWED_TOOLS`, `memory_enabled=False`) **and** `ChatEventBroker` (`app/services/chat_events.py`) + detachable any-turn routing (`POST /api/v1/chats/{chat_id}/turns`). The relay should reuse `ChatEventBroker` as its detachable `seq`-numbered event stream substrate instead of building a second ring buffer, and map any relay-connected collaborator strictly onto PR #434's chat-scoped `OperatorPrincipal`. |
+| `main` (#316 MCP inspection) | `SecurityAuditLog` format (hashes, never bodies) for the relay audit log. Treat inspector verdicts as an input to mobile risk badges. `McpWritePolicy` recipient checks still apply to mobile-approved calls. `/api/v1/security/*` stays off the relay allowlist. |
+| `main` (#370 OAuth MCP & #426 at-rest encryption) | Combine `mcp_oauth_store.py` and PR #433's cross-platform `atomic_write` into a private-file secret store (`app/services/private_store.py`) that works on macOS, Linux, and Windows and progressively upgrades to OS Keychain (`app/security/storage_key.py`) when available. Reuse PKCE/state hygiene for standalone RFC 8628 node enrollment. |
+| `main` (#381 reasoning continuations) | Carries provider reasoning state through tool continuations, transcripts, and goal checkpoints. Approval waits happen **inside the live process** (no history reload), so a remote approval works only while the node process that owns the run is alive. A node restart loses pending approvals; only goal checkpoints are resumable. The relay accepts this for the MVP: approvals are in-memory, and the phone sees `run not found` and reloads history. |
+| `main` (#355/#376 live voice) | Precedent: delegation reuses the authenticated chat stream, the registry, and approvals, and "spoken consent does not replace" UI approval. The relay applies the same rule: a mobile prompt never implies approval. |
+| PR #439 (folding #350 cron scheduling into routines) | Unifies scheduled prompts with `routines` / `job_queue` (with dedupe/occurrence safety). Any routine/schedule creation chat tool stays write-tier (approval required) for relay-origin runs, so a phone session cannot plant recurring jobs through injected content. |
 
 ## Threat Model
 
@@ -252,7 +313,7 @@ Why this over the alternatives:
 
 | Key | Holder | Algorithm | Storage | Purpose |
 | --- | --- | --- | --- | --- |
-| Node identity | Geist node | X25519 (Noise static) + Ed25519 (relay auth) | `default_data_dir()/relay/` private `0600` files via a store generalized from `mcp_oauth_store.py`; keychain later | Noise responder identity; signs relay connect challenges |
+| Node identity | Geist node | X25519 (Noise static) + Ed25519 (relay auth) | `default_data_dir()/relay/` cross-platform atomic private files (`0600` on POSIX, matching `mcp_oauth_store.py` & PR #433's `atomic_write`), progressively upgrading to OS Keychain (`app/security/storage_key.py`) where available | Noise responder identity; signs relay connect challenges |
 | Device Noise static | Phone | X25519 | Keychain / Android Keystore-wrapped, non-syncing (`ThisDeviceOnly`) | Noise initiator identity |
 | Device approval key | Phone | P-256 ECDSA | Secure Enclave / StrongBox, non-exportable, biometric (`.userPresence` / `setUserAuthenticationRequired`) | Signs approvals and sensitive commands; step-up |
 | Pitchblend tokens | Phone | OIDC access/refresh | Keychain | Authenticates the human to the relay for routing only |
@@ -368,13 +429,13 @@ Google backup never restores device keys.
   P-256 ECDSA from the hardware key over a canonical, domain-separated payload.
   Noise proves "this enrolled device's software sent it". The signature proves
   "the human just confirmed it with biometrics".
-- **Python implementation**: add **one** dependency, PyCA `cryptography`
-  (X25519, Ed25519, ChaCha20-Poly1305, BLAKE2s/HKDF, and P-256 ECDSA verify).
-  The standard library cannot do X25519 or AEAD, so a minimal inline
-  implementation is not an option. Implement the Noise state machine in a small
-  `app/services/relay/noise.py` (~300 lines) validated against the official
-  cacophony/snow test vectors. Avoid the unmaintained `noiseprotocol` package.
-  Follow AGENTS.md: `uv add cryptography==<pinned>` and run a dependency audit.
+- **Python implementation**: reuse PyCA `cryptography` (already pinned as
+  `cryptography==50.0.2` by PR #433 for `app/inference_pairing.py`, providing
+  X25519, Ed25519, ChaCha20-Poly1305, BLAKE2s/HKDF, and P-256 ECDSA verify).
+  No additional crypto package is needed. Implement the Noise state machine in
+  a small `app/services/relay/noise.py` (~300 lines) validated against the
+  official cacophony/snow test vectors, avoiding the unmaintained
+  `noiseprotocol` package.
 - **Mobile**: iOS CryptoKit provides Curve25519, ChaChaPoly, and HKDF natively
   (BLAKE2s through a vetted small library, or use the `SHA256` Noise variant on
   both sides if that is simpler; decide in phase 0). Android uses Tink or
@@ -419,19 +480,23 @@ Google backup never restores device keys.
 | `device.revoke_self` / `device.revoke_sibling` | **signed** | `relay_device` | Kill switch |
 
 **Never available through the relay**: MCP server CRUD/test/enable
-(`/api/v1/mcp/*`, including OAuth connect), plugins, user settings and
+(`/api/v1/mcp/*`, including OAuth connect), security policy/inspector settings
+(`/api/v1/security/*`), dedicated LAN inference hosting and peer pairing
+(`/api/v1/inference-hosts/*`, PR #433), plugins, user settings and
 `agent_permissions`, model downloads/selection, files upload/delete (until
 phase 3), memory edit/delete, workflows edit, voice, routine create/edit, relay
-pairing/device management, and any future `tools.manage` route.
+pairing/device management, shared-chat participant management (owner-local in
+MVP), and any future `tools.manage` route.
 
 ### Streaming, ordering, and resume
 
-- Today a run dies with its SSE connection. Add a **run event buffer**
-  (`app/services/relay/run_streams.py`, later reusable by the web UI). It
-  consumes `ChatOrchestrator.stream` in a background task for relay-origin runs
-  and appends each event with a per-run monotonically increasing `seq` to a
-  bounded ring (for example 2,000 events / 4 MiB). Subscribers (zero or more
-  devices) read from it.
+- Today's legacy `/agent/complete_text_stream` dies with its SSE connection,
+  while PR #435 (`app/services/chat_events.py`, `ChatEventBroker`) introduces a
+  per-chat bounded ring buffer with monotonic `seq`, `after_seq` replay,
+  multi-subscriber fan-out, and detached background turns
+  (`POST /api/v1/chats/{chat_id}/turns`). Build the relay's stream adapter
+  (`app/services/relay/run_streams.py`) directly on `ChatEventBroker` rather
+  than maintaining a second event ring buffer.
 - **Detach policy**: when no device is subscribed, a relay-origin run keeps
   going. Pending approvals still time out by the existing 300 s rule (no change
   to `ToolApprovalRegistry` semantics). A run with no subscriber for 30 minutes
@@ -472,21 +537,52 @@ pairing/device management, and any future `tools.manage` route.
 
 ## Authorization Model
 
-- The relay dispatcher constructs an `OperatorPrincipal` with
-  `authentication_method="relay-device"`, `is_loopback=False`,
-  `subject="device:<device_id>"`, `credential_id=<device_id>`,
-  `controller_node_id=<device_id>`, `target_node_id=<node_id>`,
-  `audience="geist-node:<node_id>"`, `expires_at=<noise session expiry>`, and
-  `capabilities` from the `relay_device` row (default
-  `{workspace.read, tools.execute}`, never `tools.manage` or
-  `workspace.write`). `is_local_operator` is therefore false, so the existing
-  stdio-MCP guard already holds.
-- **Relay-origin permission floor**: add `origin: Literal["local", "relay",
-  "routine"]` to `ToolContext` (`agents/models/tool_calling.py`) and pass it from
-  the dispatcher. In `tool_requires_approval`, relay-origin runs **ignore
-  `auto_approve` and name-only `always_allow` grants for any tool whose
-  `side_effect != "read"`**. Every write needs a fresh mobile approval even if
-  the desktop is set to auto-approve.
+The relay dispatcher maps every incoming session onto `OperatorPrincipal`
+(`app/security/operator.py`), respecting both the workspace-owner remote model
+and PR #434's chat-scoped collaborator auth model:
+
+- **Owner mobile device (`authentication_method="relay-device"`):** constructs
+  an `OperatorPrincipal` with `is_loopback=False`, `scoped_chat_id=None`
+  (`is_chat_owner=True`, `is_chat_scoped=False`), `subject="device:<device_id>"`,
+  `credential_id=<device_id>`, `controller_node_id=<device_id>`,
+  `target_node_id=<node_id>`, `audience="geist-node:<node_id>"`,
+  `expires_at=<noise session expiry>`, and `capabilities` from the
+  `relay_device` row (default `{workspace.read, tools.execute}`, never
+  `tools.manage` or `workspace.write`). `is_local_operator` is `False`, so the
+  existing stdio-MCP and local-route guards hold.
+- **Invited collaborators over the relay (aligned with PR #434 / #435):** when
+  an invited Pitchblend account accesses a shared chat remotely rather than via
+  a direct `GeistShare` HTTP token, the relay dispatcher validates an active,
+  non-revoked `chat_participant` row on the host database on every request and
+  constructs a **chat-scoped** `OperatorPrincipal` matching
+  `CollaboratorShareTokenAuthenticator`:
+  `authentication_method="relay-collaborator"`, `is_loopback=False`,
+  `capabilities={workspace.read, workspace.write}` (no `tools.execute` or
+  `tools.manage`), `scoped_chat_id=<chat_id>`, `actor_sub=<pitchblend_sub>`,
+  `actor_name=<display_name>`, `chat_role="collaborator"`, so
+  `is_chat_scoped=True`, `is_chat_owner=False`, and `is_local_operator=False`.
+  Collaborator relay sessions are restricted strictly to their `scoped_chat_id`
+  (`chats.history`, any-turn `chat.send`, `run.subscribe`, `run.instruct`, and
+  chat-scoped `artifacts.*` operations), never receive `run.approve` or
+  workspace-wide ops, and inherit PR #434/#435's shared-chat isolation
+  (`memory_enabled=False` and `SHARED_CHAT_ALLOWED_TOOLS` only).
+- **Progressive adaptation & usability (never lock out local Geist):**
+  - If the relay is unconfigured, offline, or experiencing auth/handshake
+    trouble, local Geist continues running uninterrupted.
+  - On older or non-biometric devices where Secure Enclave/StrongBox hardware
+    attestation is unavailable, the client adapts gracefully to OS Keychain /
+    Keystore software keys and falls back to desktop confirmation for high-risk
+    approvals rather than refusing to connect.
+  - Stale devices (>30 days unseen) or expired tokens trigger a clear
+    one-tap re-confirm / re-pair prompt on the desktop rather than an opaque
+    hard failure.
+- **Relay-origin permission floor (owner devices):** add `origin: Literal["local",
+  "relay", "routine"]` to `ToolContext` (`agents/models/tool_calling.py`) and
+  pass it from the dispatcher (alongside PR #435's `actor_sub`, `actor_name`,
+  and `shared_chat` fields). In `tool_requires_approval`, relay-origin runs
+  **ignore `auto_approve` and name-only `always_allow` grants for any tool
+  whose `side_effect != "read"`**. Every write needs a fresh mobile approval
+  even if the desktop is set to auto-approve.
 - **Risk tiers for relay-origin calls:**
 
 | Tier | Tools (today) | Mobile behavior |
@@ -564,12 +660,12 @@ per-device activity view.
 
 | File | Responsibility |
 | --- | --- |
-| `identity.py` | Generate/load node keys; uses a generalized private store (`app/services/private_store.py`, extracted from #370's `mcp_oauth_store.py`) |
-| `noise.py` | Noise IK / XXpsk3 handshake and transport on `cryptography`, with test vectors |
+| `identity.py` | Generate/load node keys; uses a cross-platform private store (`app/services/private_store.py`, combining `mcp_oauth_store.py` and PR #433's `atomic_write` / `ensure_private_dir`, progressively upgrading to OS Keychain via `app/security/storage_key.py` when available) |
+| `noise.py` | Noise IK / XXpsk3 handshake and transport on `cryptography` (already pinned by PR #433), with test vectors |
 | `protocol.py` | Pydantic outer and inner message models, op enum, canonical approval payload |
-| `client.py` | asyncio WSS client (`websockets==15.0.1`, already a dependency): connect, challenge signing, multiplexing per device, backoff. Started from the `lifespan` in `create_app` only when `GEIST_RELAY_ENABLED` / settings say so, and stopped in `_stop_runtime_services` |
-| `dispatcher.py` | Allowlisted op table → service calls with a constructed relay principal; per-op capability + rate checks; idempotency |
-| `run_streams.py` | Run event buffer, detach policy, `seq` resume |
+| `client.py` | asyncio WSS client (`websockets==15.0.1`, already a dependency): connect, challenge signing, multiplexing per device, backoff. Started from the `lifespan` in `create_app` only when `GEIST_RELAY_ENABLED` / settings say so, stopped cleanly in `_stop_runtime_services`, and safe to restart across PR #433's `DesktopModes` normal↔hosting `lifespan` transitions |
+| `dispatcher.py` | Allowlisted op table → service calls with an owner (`relay-device`) or chat-scoped collaborator (`relay-collaborator`, per PR #434) `OperatorPrincipal`; per-op capability + chat-scope + rate checks; idempotency |
+| `run_streams.py` | Thin relay adapter over PR #435's `ChatEventBroker` (`app/services/chat_events.py`) adding 100 ms / 2 KiB delta coalescing and the 30-min orphan cancel policy |
 | `pairing.py` | Pairing sessions, safety code, local confirmation |
 | `audit.py` | Hash-chained audit writer |
 
@@ -668,10 +764,10 @@ protocol spec, Noise test vectors, and the node client. Push credentials
 
 - Protocol spec plus test vectors (Noise, canonical approval payload) checked
   into `docs/` and a shared fixture used by the Python and mobile tests.
-- Add `cryptography` (pinned, audited) and `app/services/relay/noise.py` with
-  vector tests.
-- Core-contract changes 1–3 above with contract tests. Extract
-  `chat_runs.py`. Run event buffer behind a flag.
+- Implement `app/services/relay/noise.py` with vector tests on top of
+  `cryptography==50.0.2` (already pinned by PR #433).
+- Core-contract changes 1–3 above with contract tests. Extract `chat_runs.py`
+  and wire `run_streams.py` onto PR #435's `ChatEventBroker` behind a flag.
 
 ### Phase 1: MVP (David, one node, one phone)
 
@@ -696,8 +792,8 @@ protocol spec, Noise test vectors, and the node client. Push credentials
 
 - Opt-in high-tier approvals with step-up, deferred prompts through
   `job_queue`, E2E file attachments (chunked, size-capped), possibly live voice
-  through the relay (#376 delegation over the run stream), Windows key storage,
-  and an OS keychain backend.
+  through the relay (#376 delegation over the run stream), and optional
+  hardware-backed OS keychain / DPAPI wrapping for node keys.
 
 ## Test Plan (for the implementation PRs)
 
@@ -725,33 +821,37 @@ protocol spec, Noise test vectors, and the node client. Push credentials
 
 1. **Who hosts the relay client: Geist (Python, works standalone) or the
    Pitchblend Electron wrapper?** This document recommends Geist so standalone
-   and headless nodes work. The wrapper would avoid a Python crypto dependency
-   but would leave standalone users out.
-2. **Is adding `cryptography` acceptable** under the minimal-dependency policy?
-   No standard-library alternative exists for X25519/AEAD. The alternative is
-   PyNaCl (libsodium), with a slightly different primitive set.
-3. **Noise hash choice** (BLAKE2s vs SHA256), which depends on mobile library
-   availability. Decide in phase 0 with both sides' test vectors.
-4. **High-tier tools from mobile ever?** Should `terminal.run` stay
+   and headless nodes work (and so PR #433's `DesktopModes` normal↔hosting
+   lifespan cycle stops/restarts the relay automatically). The wrapper would
+   leave standalone users out.
+2. **Noise hash choice** (BLAKE2s vs SHA256), which depends on mobile library
+   availability (`cryptography==50.0.2` from PR #433 supports both on Python).
+   Decide in phase 0 with both sides' test vectors.
+3. **High-tier tools from mobile ever?** Should `terminal.run` stay
    desktop-only permanently, or become a per-node opt-in with step-up in
    phase 3?
-5. **Should the cloud be able to *add* devices** for convenience (for example,
+4. **Should the cloud be able to *add* devices** for convenience (for example,
    re-enrolling a replacement phone without desktop access)? This document says
    no. Requiring local access is the core defense against a compromised
    Pitchblend Cloud.
-6. **Approval timeout for remote use**: 300 s may be short for phone
+5. **Approval timeout for remote use**: 300 s may be short for phone
    round-trips. Keep it global, or allow a longer relay-origin timeout (at the
    cost of executor threads held while waiting)?
-7. **Metadata privacy**: are encrypted node display names and delta coalescing
+6. **Metadata privacy**: are encrypted node display names and delta coalescing
    enough, or is padding needed?
-8. **Pitchblend Cloud scope**: does Pitchblend Cloud already have a device
+7. **Pitchblend Cloud scope**: does Pitchblend Cloud already have a device
    registry and push infrastructure, or are they new services? What are the
    account-recovery rules if David loses all devices? (Answer: re-pair from the
    desktop, but confirm with the Pitchblend account policy.)
-9. **Concurrent local inference**: should relay-origin runs queue behind local
-   runs on single-GPU nodes, or preempt them?
-10. **Windows nodes**: DPAPI-backed key storage timeline (the #370 store is
-    POSIX-only today).
+8. **Concurrent local inference & LAN hosting**: should relay-origin runs queue
+   behind local runs on single-GPU nodes, or preempt them? (When a node switches
+   into PR #433's dedicated inference-hosting mode, exiting normal `lifespan`
+   cleanly takes the relay offline until hosting stops.)
+9. **Collaborator relay routing (PR #434/#435)**: should invited collaborators
+   route through the same node WebSocket Durable Object (using `relay-collaborator`
+   chat-scoped `OperatorPrincipal` verified against `chat_participant`), or
+   connect directly via `GeistShare` tokens in Phase 1 before adding relay
+   collaborator routing in Phase 2?
 
 ## Red-Team Checklist (phase 1 exit)
 
@@ -762,8 +862,12 @@ protocol spec, Noise test vectors, and the node client. Push credentials
       cannot approve high-tier calls or change settings.
 - [ ] A stolen Pitchblend refresh token without the device key cannot reach a
       node.
+- [ ] A chat-scoped collaborator (`relay-collaborator` / `GeistShare`) cannot
+      access workspace routes, other chats, workspace memory, host tools, or
+      `run.approve`.
 - [ ] Revocation from desktop, cloud, or sibling device takes effect within one
       message.
-- [ ] No node port is opened, and Geist stays loopback-bound in packaged and
-      Docker modes.
+- [ ] Normal Geist stays loopback-bound with no inbound port opened; entering
+      and exiting PR #433's dedicated inference-hosting mode cleanly stops and
+      restarts the relay client without leaking normal control routes.
 - [ ] Audit log records every relay operation without sensitive bodies.
