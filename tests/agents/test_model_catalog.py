@@ -374,6 +374,30 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_glm54_metadata_is_explicit_and_server_backed():
+    glm = get_model_spec("z-ai/glm-5.4")
+
+    assert glm is not None
+    assert glm.provider == "openrouter"
+    assert glm.backend == "openai_compatible"
+    assert glm.local is False
+    assert glm.family == "glm"
+    assert glm.context_window == 1048576
+    assert glm.max_output_tokens == 943718
+    assert glm.supports_vision is True
+    assert glm.supports_function_calling is True
+    assert glm.supports_reasoning is True
+    assert glm.supports_streaming is True
+    assert glm.recommended is True
+    assert glm.mandatory_reasoning_effort is None
+    assert glm.unsupported_parameters == ("n",)
+    assert glm.aliases == ("z-ai/glm-5.4-20261202",)
+    assert resolve_request_spec(glm.aliases[0]) is glm
+    assert glm.performance_note is not None
+    assert "OpenRouter ZDR" in glm.performance_note
+    assert get_provider_endpoint(glm.provider) == "https://openrouter.ai/api/v1"
+
+
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
 
@@ -879,6 +903,8 @@ def test_existing_llama_id_preserves_optimized_runner():
         "openai/gpt-6.1-terra-20261026",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "z-ai/glm-5.4",
+        "z-ai/glm-5.4-20261202",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -963,6 +989,8 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "anthropic/claude-haiku-5.5",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "z-ai/glm-5.4",
+        "z-ai/glm-5.4-20261202",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -1142,6 +1170,10 @@ def test_model_routes_serialize_string_backed_providers():
         model.id == "anthropic/claude-haiku-5.5" for model in response.providers["openrouter"]
     )
     assert any(model.id == "particle-ai/particle-1" for model in response.providers["openrouter"])
+    assert any(
+        model.id == "z-ai/glm-5.4"
+        for model in response.providers["openrouter"]
+    )
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])
     assert any(model.id == "inception/mercury-3" for model in response.providers["openrouter"])
     assert any(

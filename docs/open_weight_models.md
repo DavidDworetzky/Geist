@@ -12,7 +12,7 @@ Gemma text, Granite, OLMo, GLM 4 9B Chat HF, gpt-oss, and DeepSeek distillations
 Gemini 3.8 Flash is available only as a hosted API model. Kimi K2.5, GLM 4.7
 Flash/5.2, full DeepSeek R1, Llama 70B, Qwen 72B, Mixtral 8x7B, gpt-oss 120B,
 and OpenRouter's GPT-6.1 Terra, Ling 3.1 Flash, Inception Mercury 3, Fireworks
-Ember-1, Claude Opus 5.5, Claude Sonnet 5.5, Claude Haiku 5.5, GLM 5.3 Flash,
+Ember-1, Claude Opus 5.5, Claude Sonnet 5.5, Claude Haiku 5.5, GLM 5.4, GLM 5.3 Flash,
 Grok 4.6/4.7, Qwen 3.8 Flash, and DeepSeek V4.1 Flash routes are also
 intentionally server-backed. OpenRouter's IBM Granite 4.2 8B route is also
 hosted-only even though IBM publishes separate open weights. For models with
@@ -108,6 +108,21 @@ prompt-retaining. The exact Azure Terra endpoint appears in OpenRouter's ZDR
 inventory and Azure is listed as zero retention/no training. Default routing
 can still select a retaining OpenAI endpoint, so confidential or regulated
 workloads must explicitly enforce OpenRouter ZDR and re-check endpoint policy.
+
+## OpenRouter-hosted GLM 5.4
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`z-ai/glm-5.4` (canonical alias `z-ai/glm-5.4-20261202`). Released on
+December 2, 2026, GLM 5.4 has a 1,048,576-token context window, up to
+943,718 output tokens on OpenRouter, native multimodal input, streaming,
+optional reasoning, native tools, and JSON-schema structured outputs.
+Geist strips only the unsupported generic `n` parameter.
+
+Several endpoints (including Nebius, Modal, Friendli ZDR, Crusoe, and
+BaseTen) appear in OpenRouter's ZDR inventory while non-ZDR routes also
+serve the model; enforce OpenRouter ZDR before confidential workloads.
+
+See the [OpenRouter model page](https://openrouter.ai/z-ai/glm-5.4).
 
 ## OpenRouter-hosted Particle-1
 
