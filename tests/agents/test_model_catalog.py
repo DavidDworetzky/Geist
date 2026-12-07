@@ -374,6 +374,32 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_qwen4_35b_a3b_metadata_is_explicit_and_server_backed():
+    qwen4 = get_model_spec("qwen/qwen4-35b-a3b")
+
+    assert qwen4 is not None
+    assert qwen4.provider == "openrouter"
+    assert qwen4.backend == "openai_compatible"
+    assert qwen4.local is False
+    assert qwen4.family == "qwen"
+    assert qwen4.context_window == 1048576
+    assert qwen4.max_output_tokens == 65536
+    assert qwen4.parameter_count == "35B"
+    assert qwen4.activated_parameters == "3B"
+    assert qwen4.supports_vision is True
+    assert qwen4.supports_function_calling is True
+    assert qwen4.supports_reasoning is True
+    assert qwen4.supports_streaming is True
+    assert qwen4.recommended is True
+    assert qwen4.mandatory_reasoning_effort is None
+    assert qwen4.unsupported_parameters == ("n",)
+    assert qwen4.aliases == ("qwen/qwen4-35b-a3b-20261203",)
+    assert resolve_request_spec(qwen4.aliases[0]) is qwen4
+    assert infer_model_spec("qwen4-35b-a3b") is qwen4
+    assert qwen4.performance_note is not None
+    assert "enforce OpenRouter ZDR" in qwen4.performance_note
+    assert get_provider_endpoint(qwen4.provider) == "https://openrouter.ai/api/v1"
+
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
 
@@ -806,6 +832,8 @@ def test_existing_llama_id_preserves_optimized_runner():
         "openai/gpt-6.1-terra-20261026",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "qwen/qwen4-35b-a3b",
+        "qwen/qwen4-35b-a3b-20261203",
         "fireworks/ember-1",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
@@ -887,6 +915,8 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "anthropic/claude-haiku-5.5",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "qwen/qwen4-35b-a3b",
+        "qwen/qwen4-35b-a3b-20261203",
         "fireworks/ember-1",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
@@ -1059,6 +1089,10 @@ def test_model_routes_serialize_string_backed_providers():
         model.id == "anthropic/claude-haiku-5.5" for model in response.providers["openrouter"]
     )
     assert any(model.id == "particle-ai/particle-1" for model in response.providers["openrouter"])
+    assert any(
+        model.id == "qwen/qwen4-35b-a3b"
+        for model in response.providers["openrouter"]
+    )
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])
     assert any(
         model.id == "inclusionai/ling-3.1-flash" for model in response.providers["openrouter"]

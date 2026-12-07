@@ -107,6 +107,26 @@ inventory and Azure is listed as zero retention/no training. Default routing
 can still select a retaining OpenAI endpoint, so confidential or regulated
 workloads must explicitly enforce OpenRouter ZDR and re-check endpoint policy.
 
+## OpenRouter-hosted Qwen4 35B A3B
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`qwen/qwen4-35b-a3b` (canonical alias `qwen/qwen4-35b-a3b-20261203`).
+Qwen4 35B A3B is an Apache-2.0 open-weight mixture-of-experts model
+(35B total parameters, 3B active) with a 1,048,576-token context window,
+a 65,536-token default maximum output on OpenRouter, multimodal input,
+streaming, optional reasoning, native tools, and JSON-schema structured
+outputs. Geist omits only the unsupported generic `n` parameter.
+
+Multiple OpenRouter endpoints appear in OpenRouter's ZDR inventory, while
+non-ZDR providers also serve the route; enforce OpenRouter ZDR and
+re-check endpoint policy before confidential workloads. In-process local
+MLX loading requires a newer `mlx-lm` release with `qwen4_moe` support
+than Geist's current pinned lockfile, so Geist routes `qwen/qwen4-35b-a3b`
+through OpenRouter.
+
+See the [OpenRouter model page](https://openrouter.ai/qwen/qwen4-35b-a3b)
+and [Hugging Face model card](https://huggingface.co/Qwen/Qwen4-35B-A3B).
+
 ## OpenRouter-hosted Particle-1
 
 Set `OPENROUTER_API_KEY` and select `particle-ai/particle-1`. The stable route
