@@ -374,6 +374,85 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_glm54_metadata_is_explicit_and_server_backed():
+    glm = get_model_spec("z-ai/glm-5.4")
+
+    assert glm is not None
+    assert glm.provider == "openrouter"
+    assert glm.backend == "openai_compatible"
+    assert glm.local is False
+    assert glm.family == "glm"
+    assert glm.context_window == 1048576
+    assert glm.max_output_tokens == 943718
+    assert glm.supports_vision is True
+    assert glm.supports_function_calling is True
+    assert glm.supports_reasoning is True
+    assert glm.supports_streaming is True
+    assert glm.recommended is True
+    assert glm.mandatory_reasoning_effort is None
+    assert glm.unsupported_parameters == ("n",)
+    assert glm.aliases == ("z-ai/glm-5.4-20261202",)
+    assert resolve_request_spec(glm.aliases[0]) is glm
+    assert glm.performance_note is not None
+    assert "OpenRouter ZDR" in glm.performance_note
+    assert get_provider_endpoint(glm.provider) == "https://openrouter.ai/api/v1"
+
+
+def test_openrouter_minimax_m4_metadata_is_explicit_and_server_backed():
+    minimax = get_model_spec("minimax/minimax-m4")
+
+    assert minimax is not None
+    assert minimax.provider == "openrouter"
+    assert minimax.backend == "openai_compatible"
+    assert minimax.local is False
+    assert minimax.family == "minimax"
+    assert minimax.context_window == 1000000
+    assert minimax.max_output_tokens == 524288
+    assert minimax.parameter_count == "2.74T"
+    assert minimax.activated_parameters == "66B"
+    assert minimax.supports_vision is True
+    assert minimax.supports_function_calling is True
+    assert minimax.supports_reasoning is True
+    assert minimax.supports_streaming is True
+    assert minimax.recommended is True
+    assert minimax.mandatory_reasoning_effort is None
+    assert minimax.unsupported_parameters == (
+        "n",
+        "frequency_penalty",
+        "presence_penalty",
+        "stop",
+    )
+    assert minimax.aliases == ("minimax/minimax-m4-20261203",)
+    assert resolve_request_spec(minimax.aliases[0]) is minimax
+    assert minimax.performance_note is not None
+    assert "non-ZDR" in minimax.performance_note
+    assert get_provider_endpoint(minimax.provider) == "https://openrouter.ai/api/v1"
+
+
+def test_openrouter_deepseek_v4_pro_0813_metadata_is_explicit_and_server_backed():
+    pro = get_model_spec("deepseek/deepseek-v4-pro-0813")
+
+    assert pro is not None
+    assert pro.provider == "openrouter"
+    assert pro.backend == "openai_compatible"
+    assert pro.local is False
+    assert pro.family == "deepseek"
+    assert pro.context_window == 1048576
+    assert pro.max_output_tokens == 393216
+    assert pro.supports_vision is False
+    assert pro.supports_function_calling is True
+    assert pro.supports_reasoning is True
+    assert pro.supports_streaming is True
+    assert pro.recommended is True
+    assert pro.mandatory_reasoning_effort is None
+    assert pro.unsupported_parameters == ("n",)
+    assert pro.aliases == ("deepseek/deepseek-v4-pro-20260813",)
+    assert resolve_request_spec(pro.aliases[0]) is pro
+    assert pro.performance_note is not None
+    assert "OpenRouter ZDR" in pro.performance_note
+    assert get_provider_endpoint(pro.provider) == "https://openrouter.ai/api/v1"
+
+
 def test_openrouter_mistral_small_4_metadata_is_explicit_and_server_backed():
     mistral = get_model_spec("mistralai/mistral-small-2603")
 
@@ -394,6 +473,7 @@ def test_openrouter_mistral_small_4_metadata_is_explicit_and_server_backed():
     assert mistral.performance_note is not None
     assert "OpenRouter ZDR" in mistral.performance_note
     assert get_provider_endpoint(mistral.provider) == "https://openrouter.ai/api/v1"
+
 
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
@@ -419,6 +499,34 @@ def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     assert "single Particle route is ZDR-listed" in particle.performance_note
     assert "enforce OpenRouter ZDR" in particle.performance_note
     assert get_provider_endpoint(particle.provider) == "https://openrouter.ai/api/v1"
+
+
+def test_openrouter_mercury3_metadata_is_explicit_and_server_backed():
+    mercury = get_model_spec("inception/mercury-3")
+
+    assert mercury.provider == "openrouter"
+    assert mercury.backend == "openai_compatible"
+    assert mercury.local is False
+    assert mercury.family == "mercury"
+    assert mercury.context_window == 1000000
+    assert mercury.max_output_tokens == 131072
+    assert mercury.parameter_count is None
+    assert mercury.activated_parameters is None
+    assert mercury.supports_vision is False
+    assert mercury.supports_function_calling is True
+    assert mercury.supports_reasoning is True
+    assert mercury.supports_streaming is True
+    assert mercury.recommended is False
+    assert mercury.mandatory_reasoning_effort is None
+    assert mercury.unsupported_parameters == (
+        "n",
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+    )
+    assert mercury.performance_note is not None
+    assert "enforce OpenRouter ZDR" in mercury.performance_note
+    assert get_provider_endpoint(mercury.provider) == "https://openrouter.ai/api/v1"
 
 
 def test_openrouter_ling31_flash_metadata_is_explicit_and_server_backed():
@@ -469,18 +577,18 @@ def test_openrouter_deepseek_v41_flash_1017_metadata_is_explicit_and_server_back
     assert resolve_request_spec("deepseek/deepseek-v4.1-flash") is flash
 
 
-def test_openrouter_hy4_preview_metadata_is_explicit_and_server_backed():
-    hy4 = get_model_spec("tencent/hy4-preview")
+def test_openrouter_hy4_metadata_is_explicit_and_server_backed():
+    hy4 = get_model_spec("tencent/hy4")
 
     assert hy4.provider == "openrouter"
     assert hy4.backend == "openai_compatible"
     assert hy4.local is False
     assert hy4.family == "hy"
     assert hy4.context_window == 1048576
-    assert hy4.max_output_tokens == 64000
-    assert hy4.parameter_count == "770B"
-    assert hy4.activated_parameters == "49B"
-    assert hy4.supports_vision is False
+    assert hy4.max_output_tokens == 65536
+    assert hy4.parameter_count is None
+    assert hy4.activated_parameters is None
+    assert hy4.supports_vision is True
     assert hy4.supports_function_calling is True
     assert hy4.supports_reasoning is True
     assert hy4.supports_streaming is True
@@ -491,7 +599,52 @@ def test_openrouter_hy4_preview_metadata_is_explicit_and_server_backed():
         "frequency_penalty",
         "presence_penalty",
     )
+    assert hy4.performance_note is not None
+    assert "Stable single-provider Tencent route" in hy4.performance_note
+    assert "Enforce OpenRouter ZDR" in hy4.performance_note
+    assert "EU in-region routing is unavailable" in hy4.performance_note
     assert get_provider_endpoint(hy4.provider) == "https://openrouter.ai/api/v1"
+    assert resolve_request_spec("tencent/hy4-20261104") is hy4
+
+
+def test_openrouter_hy4_preview_remains_available_for_existing_settings():
+    preview = get_model_spec("tencent/hy4-preview")
+
+    assert preview.provider == "openrouter"
+    assert preview.local is False
+    assert preview.context_window == 1048576
+    assert preview.max_output_tokens == 64000
+    assert preview.parameter_count == "770B"
+    assert preview.activated_parameters == "49B"
+    assert preview.supports_vision is False
+    assert preview.supports_function_calling is True
+    assert preview.unsupported_parameters == (
+        "n",
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+    )
+
+
+def test_openrouter_granite42_8b_metadata_is_explicit_and_server_backed():
+    granite = get_model_spec("ibm-granite/granite-4.2-8b")
+
+    assert granite.provider == "openrouter"
+    assert granite.backend == "openai_compatible"
+    assert granite.local is False
+    assert granite.family == "granite"
+    assert granite.context_window == 131072
+    assert granite.max_output_tokens == 117964
+    assert granite.parameter_count == "8B"
+    assert granite.activated_parameters is None
+    assert granite.supports_vision is False
+    assert granite.supports_function_calling is True
+    assert granite.supports_reasoning is True
+    assert granite.supports_streaming is True
+    assert granite.recommended is True
+    assert granite.mandatory_reasoning_effort is None
+    assert granite.unsupported_parameters == ("n",)
+    assert get_provider_endpoint(granite.provider) == "https://openrouter.ai/api/v1"
 
 
 def test_openrouter_grok_46_metadata_is_explicit_and_server_backed():
@@ -827,14 +980,23 @@ def test_existing_llama_id_preserves_optimized_runner():
         "openai/gpt-6.1-terra-20261026",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "z-ai/glm-5.4",
+        "z-ai/glm-5.4-20261202",
+        "minimax/minimax-m4",
+        "minimax/minimax-m4-20261203",
+        "deepseek/deepseek-v4-pro-0813",
+        "deepseek/deepseek-v4-pro-20260813",
         "mistralai/mistral-small-2603",
         "fireworks/ember-1",
+        "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
         "qwen3.8-max",
         "qwen/qwen3.8-flash",
         "deepseek/deepseek-v4.1-flash-1017",
         "deepseek/deepseek-v4.1-flash",
+        "ibm-granite/granite-4.2-8b",
+        "tencent/hy4",
         "tencent/hy4-preview",
         "z-ai/glm-5.3-flash",
         "meta/muse-spark-1.2-contributor",
@@ -909,14 +1071,23 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "anthropic/claude-haiku-5.5",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
+        "z-ai/glm-5.4",
+        "z-ai/glm-5.4-20261202",
+        "minimax/minimax-m4",
+        "minimax/minimax-m4-20261203",
+        "deepseek/deepseek-v4-pro-0813",
+        "deepseek/deepseek-v4-pro-20260813",
         "mistralai/mistral-small-2603",
         "fireworks/ember-1",
+        "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
         "qwen/qwen3.8-max",
         "qwen3.8-max",
         "qwen/qwen3.8-flash",
+        "ibm-granite/granite-4.2-8b",
         "deepseek/deepseek-v4.1-flash-1017",
         "deepseek/deepseek-v4.1-flash",
+        "tencent/hy4",
         "tencent/hy4-preview",
         "z-ai/glm-5.3-flash",
         "meta/muse-spark-1.2-contributor",
@@ -1079,14 +1250,31 @@ def test_model_routes_serialize_string_backed_providers():
         model.id == "anthropic/claude-sonnet-5.5" for model in response.providers["openrouter"]
     )
     assert any(
+        model.id == "ibm-granite/granite-4.2-8b"
+        for model in response.providers["openrouter"]
+    )
+    assert any(
         model.id == "anthropic/claude-haiku-5.5" for model in response.providers["openrouter"]
     )
     assert any(model.id == "particle-ai/particle-1" for model in response.providers["openrouter"])
+    assert any(
+        model.id == "z-ai/glm-5.4"
+        for model in response.providers["openrouter"]
+    )
+    assert any(
+        model.id == "minimax/minimax-m4"
+        for model in response.providers["openrouter"]
+    )
+    assert any(
+        model.id == "deepseek/deepseek-v4-pro-0813"
+        for model in response.providers["openrouter"]
+    )
     assert any(
         model.id == "mistralai/mistral-small-2603"
         for model in response.providers["openrouter"]
     )
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])
+    assert any(model.id == "inception/mercury-3" for model in response.providers["openrouter"])
     assert any(
         model.id == "inclusionai/ling-3.1-flash" for model in response.providers["openrouter"]
     )
@@ -1096,6 +1284,7 @@ def test_model_routes_serialize_string_backed_providers():
         for model in response.providers["openrouter"]
     )
     assert any(model.id == "stealth/union-alpha" for model in response.providers["openrouter"])
+    assert any(model.id == "tencent/hy4" for model in response.providers["openrouter"])
     assert any(model.id == "tencent/hy4-preview" for model in response.providers["openrouter"])
     assert any(model.id == "z-ai/glm-5.3-flash" for model in response.providers["openrouter"])
     assert any(

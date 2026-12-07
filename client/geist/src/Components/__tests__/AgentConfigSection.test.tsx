@@ -545,6 +545,45 @@ describe('AgentConfigSection', () => {
       expect(screen.getByText(performanceNote)).toBeInTheDocument();
     });
 
+    it('shows Inception Mercury 3 guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'Low-latency tool route; enforce OpenRouter ZDR.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'inception/mercury-3',
+              name: 'Inception Mercury 3',
+              provider: 'openrouter',
+              context_window: 1000000,
+              max_output_tokens: 131072,
+              supports_vision: false,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supports_streaming: true,
+              recommended: false,
+              family: 'mercury',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="inception/mercury-3"
+        />
+      );
+
+      expect(await screen.findByRole('option', {
+        name: 'Inception Mercury 3',
+      })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
     it('shows Fireworks Ember-1 from live OpenRouter catalog data', async () => {
       const performanceNote = 'Fireworks-hosted model with a zero-retention route.';
       global.fetch = jest.fn().mockResolvedValue({
@@ -616,6 +655,117 @@ describe('AgentConfigSection', () => {
       );
 
       expect(await screen.findByRole('option', { name: 'GPT-6.1 Terra' })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
+    it('shows GLM 5.4 guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'Z.ai flagship Loop Transformer route; enforce OpenRouter ZDR.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'z-ai/glm-5.4',
+              name: 'GLM 5.4',
+              provider: 'openrouter',
+              context_window: 1048576,
+              max_output_tokens: 943718,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supports_streaming: true,
+              recommended: true,
+              family: 'glm',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="z-ai/glm-5.4"
+        />
+      );
+
+      expect(await screen.findByRole('option', { name: 'GLM 5.4' })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
+    it('shows MiniMax M4 guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'Open-weight MiniMax flagship MoE; single non-ZDR route.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'minimax/minimax-m4',
+              name: 'MiniMax M4',
+              provider: 'openrouter',
+              context_window: 1000000,
+              max_output_tokens: 524288,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supports_streaming: true,
+              recommended: true,
+              family: 'minimax',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="minimax/minimax-m4"
+        />
+      );
+
+      expect(await screen.findByRole('option', { name: 'MiniMax M4' })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
+    it('shows DeepSeek V4 Pro 0813 guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'GA DeepSeek V4 Pro route; enforce OpenRouter ZDR.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'deepseek/deepseek-v4-pro-0813',
+              name: 'DeepSeek V4 Pro 0813',
+              provider: 'openrouter',
+              context_window: 1048576,
+              max_output_tokens: 393216,
+              supports_vision: false,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supports_streaming: true,
+              recommended: true,
+              family: 'deepseek',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="deepseek/deepseek-v4-pro-0813"
+        />
+      );
+
+      expect(await screen.findByRole('option', { name: 'DeepSeek V4 Pro 0813' })).toBeInTheDocument();
       expect(screen.getByText(performanceNote)).toBeInTheDocument();
     });
 
@@ -769,7 +919,44 @@ describe('AgentConfigSection', () => {
       expect(screen.getByText(performanceNote)).toBeInTheDocument();
     });
 
-    it('shows Tencent Hy4 Preview guidance from live OpenRouter catalog data', async () => {
+    it('shows stable Tencent Hy4 guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'Stable Tencent route with vision; enforce ZDR routing.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'tencent/hy4',
+              name: 'Tencent Hy4',
+              provider: 'openrouter',
+              context_window: 1048576,
+              max_output_tokens: 65536,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supports_streaming: true,
+              recommended: true,
+              family: 'hy',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="tencent/hy4"
+        />
+      );
+
+      expect(await screen.findByRole('option', { name: 'Tencent Hy4' })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
+    it('keeps Tencent Hy4 Preview available from live OpenRouter catalog data', async () => {
       const performanceNote = 'Single Tencent FP8 preview route; enforce ZDR routing.';
       global.fetch = jest.fn().mockResolvedValue({
         ok: true,
