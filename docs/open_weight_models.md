@@ -107,6 +107,21 @@ inventory and Azure is listed as zero retention/no training. Default routing
 can still select a retaining OpenAI endpoint, so confidential or regulated
 workloads must explicitly enforce OpenRouter ZDR and re-check endpoint policy.
 
+## OpenRouter-hosted Mistral Small 4
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`mistralai/mistral-small-2603`. Mistral Small 4 provides a 262,144-token
+context window, a 209,715-token max output limit on OpenRouter,
+multimodal text/image input, streaming, optional reasoning, native
+tools, and JSON-schema structured outputs. Geist omits only the
+unsupported generic `n` parameter.
+
+Mistral's active endpoint (`mistral/zdr`) appears in OpenRouter's ZDR
+inventory; enforce OpenRouter ZDR and re-check endpoint policy before
+confidential workloads.
+
+See the [OpenRouter model page](https://openrouter.ai/mistralai/mistral-small-2603).
+
 ## OpenRouter-hosted Particle-1
 
 Set `OPENROUTER_API_KEY` and select `particle-ai/particle-1`. The stable route
