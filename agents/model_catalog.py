@@ -521,6 +521,36 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "openai/gpt-6.2-sol",
+        "GPT-6.2 Sol",
+        "gpt",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1050000,
+        max_output_tokens=128000,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=(
+            "n",
+            "temperature",
+            "top_p",
+            "frequency_penalty",
+            "presence_penalty",
+            "stop",
+        ),
+        mandatory_reasoning_effort="medium",
+        aliases=("openai/gpt-6.2-sol-20261117",),
+        local=False,
+        performance_note=(
+            "OpenAI everyday coding and agent route on OpenRouter with mandatory "
+            "reasoning (defaults to medium; none is rejected), native tools, and "
+            "structured output. Enforce OpenRouter ZDR before confidential workloads."
+        ),
+    ),
+    ModelSpec(
         "particle-ai/particle-1",
         "Particle-1",
         "particle",
