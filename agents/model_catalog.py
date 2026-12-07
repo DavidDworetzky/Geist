@@ -786,6 +786,31 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "qwen/qwen4-35b-a3b",
+        "Qwen4 35B A3B",
+        "qwen",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=65536,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        parameter_count="35B",
+        activated_parameters="3B",
+        unsupported_parameters=("n",),
+        aliases=("qwen/qwen4-35b-a3b-20261203",),
+        local=False,
+        performance_note=(
+            "Open-weight Qwen4 MoE (35B total, 3B active, Apache-2.0) on OpenRouter "
+            "with optional reasoning, native tools, and structured outputs. Multiple "
+            "ZDR routes are listed, while non-ZDR routes exist; enforce OpenRouter "
+            "ZDR before confidential workloads."
+        ),
+    ),
+    ModelSpec(
         "deepseek/deepseek-v4.1-flash-1017",
         "DeepSeek V4.1 Flash 1017",
         "deepseek",
@@ -1059,6 +1084,8 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
     # trillion-parameter load.
     if "qwen3.8-max" in value:
         return get_model_spec("qwen/qwen3.8-max")
+    if "qwen4-35b-a3b" in value:
+        return get_model_spec("qwen/qwen4-35b-a3b")
     if "moonshotai/kimi-k2" in value:
         return get_model_spec("kimi-k2.5")
     if "zai-org/glm-5" in value:
