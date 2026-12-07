@@ -853,6 +853,29 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "z-ai/glm-5.4",
+        "GLM 5.4",
+        "glm",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=943718,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n",),
+        aliases=("z-ai/glm-5.4-20261202",),
+        local=False,
+        performance_note=(
+            "Z.ai flagship Loop Transformer model with native vision, optional "
+            "reasoning, native tools, and structured outputs on OpenRouter. "
+            "Multiple ZDR routes exist alongside non-ZDR routes; enforce "
+            "OpenRouter ZDR before confidential workloads."
+        ),
+    ),
+    ModelSpec(
         "stealth/union-alpha",
         "Union Alpha (Preview)",
         "stealth",

@@ -107,6 +107,21 @@ inventory and Azure is listed as zero retention/no training. Default routing
 can still select a retaining OpenAI endpoint, so confidential or regulated
 workloads must explicitly enforce OpenRouter ZDR and re-check endpoint policy.
 
+## OpenRouter-hosted GLM 5.4
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`z-ai/glm-5.4` (canonical alias `z-ai/glm-5.4-20261202`). Released on
+December 2, 2026, GLM 5.4 has a 1,048,576-token context window, up to
+943,718 output tokens on OpenRouter, native multimodal input, streaming,
+optional reasoning, native tools, and JSON-schema structured outputs.
+Geist strips only the unsupported generic `n` parameter.
+
+Several endpoints (including Nebius, Modal, Friendli ZDR, Crusoe, and
+BaseTen) appear in OpenRouter's ZDR inventory while non-ZDR routes also
+serve the model; enforce OpenRouter ZDR before confidential workloads.
+
+See the [OpenRouter model page](https://openrouter.ai/z-ai/glm-5.4).
+
 ## OpenRouter-hosted Particle-1
 
 Set `OPENROUTER_API_KEY` and select `particle-ai/particle-1`. The stable route
