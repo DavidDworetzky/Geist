@@ -521,6 +521,27 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "openrouter/auto-code",
+        "OpenRouter Auto Code",
+        "router",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=2000000,
+        max_output_tokens=65536,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=False,
+        unsupported_parameters=("n",),
+        local=False,
+        performance_note=(
+            "Coding-focused router with variable downstream model, provider, price, "
+            "and data policy. Configure OpenRouter guardrails and require ZDR before "
+            "confidential workloads; EU in-region routing is unavailable."
+        ),
+    ),
+    ModelSpec(
         "particle-ai/particle-1",
         "Particle-1",
         "particle",
