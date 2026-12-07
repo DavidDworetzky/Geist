@@ -619,6 +619,43 @@ describe('AgentConfigSection', () => {
       expect(screen.getByText(performanceNote)).toBeInTheDocument();
     });
 
+    it('shows GPT-6.2 Astra guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'Flagship OpenAI route; enforce OpenRouter ZDR.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'openai/gpt-6.2-astra',
+              name: 'GPT-6.2 Astra',
+              provider: 'openrouter',
+              context_window: 1050000,
+              max_output_tokens: 128000,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supports_streaming: true,
+              recommended: true,
+              family: 'gpt',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="openai/gpt-6.2-astra"
+        />
+      );
+
+      expect(await screen.findByRole('option', { name: 'GPT-6.2 Astra' })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
     it('shows Particle-1 guidance from live OpenRouter catalog data', async () => {
       const performanceNote = 'Low-cost analytics route; enforce OpenRouter ZDR.';
       global.fetch = jest.fn().mockResolvedValue({
