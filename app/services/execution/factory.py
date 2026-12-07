@@ -3,13 +3,14 @@
 Environment variables (all optional):
 
 - ``GEIST_EXEC_BACKEND``: ``auto`` (default when unset) | ``docker`` |
-  ``podman`` | ``local`` | ``off``. When unset or ``auto``, Geist probes for a
-  local Docker or Podman runtime and enables the hardened container sandbox if
-  one is available and responding; otherwise execution falls back to host
-  ``local`` execution (with per-call approval) rather than failing closed. Set
-  ``off``/``none``/``disabled``/``false``/``0`` to disable execution even when
-  a container runtime is installed. ``podman`` is the docker backend pinned to
-  the podman CLI — same sandbox hardening, daemonless runtime.
+  ``podman`` | ``local`` | ``sandbox`` | ``off``. When unset or ``auto``, Geist
+  probes for a local Docker or Podman runtime and enables the hardened container
+  sandbox if one is available and responding; otherwise execution falls back to
+  host ``local`` execution (with per-call approval) rather than failing closed.
+  Set ``off``/``none``/``disabled``/``false``/``0`` to disable execution even
+  when a container runtime is installed. ``podman`` is the docker backend pinned
+  to the podman CLI — same sandbox hardening, daemonless runtime. ``sandbox``
+  (also ``native_sandbox``/``native``) selects OS-native workspace sandboxing.
 - ``GEIST_EXEC_RUNTIME``: pin the container runtime CLI (a PATH name like
   ``podman`` or an absolute binary path), mirroring Hermes-agent's
   ``HERMES_DOCKER_BINARY``. When the pinned runtime is missing, sandbox
@@ -46,6 +47,7 @@ from app.services.execution.docker import (
     find_container_runtime,
 )
 from app.services.execution.local import LocalExecutionEnvironment
+from app.services.execution.sandbox import NativeSandboxExecutionEnvironment
 
 
 if TYPE_CHECKING:
@@ -130,9 +132,21 @@ def create_execution_environment() -> ExecutionEnvironment | None:
         )
     if backend == "local":
         return LocalExecutionEnvironment(workdir=workspace)
+    if backend in ("sandbox", "native_sandbox", "native"):
+        if not workspace:
+            logger.warning(
+                "GEIST_EXEC_BACKEND=%s requires a configured workspace root; "
+                "native sandbox disabled until a workspace is selected",
+                backend,
+            )
+            return None
+        return NativeSandboxExecutionEnvironment(
+            workdir=workspace,
+            network=_env_flag("GEIST_EXEC_SANDBOX_NETWORK"),
+        )
     logger.warning(
         "Unknown GEIST_EXEC_BACKEND %r; tool execution disabled "
-        "(valid: auto, docker, podman, local, off)",
+        "(valid: auto, docker, podman, local, sandbox, off)",
         backend,
     )
     return None
