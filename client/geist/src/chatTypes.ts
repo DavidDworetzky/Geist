@@ -29,6 +29,7 @@ export interface ToolCallResult {
   artifact_ids?: string[];
   error?: string;
   preview?: ToolCallPreview | null;
+  blocked_content_id?: string;
 }
 
 export interface WorkArtifact {

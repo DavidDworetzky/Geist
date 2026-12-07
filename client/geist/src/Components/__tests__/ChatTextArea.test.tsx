@@ -145,6 +145,67 @@ describe('ChatTextArea tool activity', () => {
       'https://example.com/notes.txt',
     );
   });
+
+  it('reveals blocked content through the user-only security endpoint', async () => {
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn(() => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ content: 'Original email body' }),
+    } as Response)) as typeof fetch;
+    try {
+      render(<ChatTextArea chatHistory={[{
+        run_id: 'run_blocked',
+        user: 'Read it',
+        ai: '',
+        tool_calls: [{
+          id: 'call_blocked',
+          name: 'mcp.mail.read',
+          arguments: {},
+          status: 'failed',
+          error: 'block',
+          blocked_content_id: 'blocked_123',
+        }],
+      }]} />);
+
+      fireEvent.click(screen.getByText('Reveal blocked original'));
+
+      expect(await screen.findByText('Original email body')).toBeInTheDocument();
+      expect(global.fetch).toHaveBeenCalledWith('/api/v1/security/blocked/blocked_123');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('explains when blocked content is no longer available after 404', async () => {
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn(() => Promise.resolve({
+      ok: false,
+      status: 404,
+      json: () => Promise.resolve({ detail: 'Blocked content not found' }),
+    } as Response)) as typeof fetch;
+    try {
+      render(<ChatTextArea chatHistory={[{
+        run_id: 'run_blocked_404',
+        user: 'Read it',
+        ai: '',
+        tool_calls: [{
+          id: 'call_blocked_404',
+          name: 'mcp.mail.read',
+          arguments: {},
+          status: 'failed',
+          error: 'block',
+          blocked_content_id: 'blocked_expired',
+        }],
+      }]} />);
+
+      fireEvent.click(screen.getByText('Reveal blocked original'));
+
+      expect(await screen.findByText(/no longer available/i)).toBeInTheDocument();
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });
 
 describe('ChatTextArea agentic progress', () => {
