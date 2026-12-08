@@ -397,3 +397,39 @@ def test_multimodal_architecture_is_not_misrouted(config_cls, _tokenizer, _find_
     runner = TransformersRunner()
     with pytest.raises(ValueError, match="multimodal"):
         runner.load("some-org/multimodal-model", {"device": "cpu"})
+
+
+def test_torch_cpu_compiler_works_with_installed_setuptools():
+    """Verify Torch's runtime CPU compiler and local-transformers stack work with setuptools>=84."""
+    import importlib
+    from importlib import metadata
+
+    setuptools_version = metadata.version("setuptools")
+    assert int(setuptools_version.split(".", 1)[0]) >= 84
+
+    for module_name in (
+        "setuptools",
+        "torch.utils.cpp_extension",
+        "torch._dynamo",
+        "torch._inductor",
+        "transformers",
+        "accelerate",
+        "sentencepiece",
+    ):
+        importlib.import_module(module_name)
+
+    module = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.ReLU()).eval()
+    sample = torch.ones(2, 4)
+    with torch.no_grad():
+        expected = module(sample)
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(module, backend="inductor")
+        with torch.no_grad():
+            actual = compiled(sample)
+    finally:
+        torch._dynamo.reset()
+
+    assert torch.allclose(actual, expected, atol=1e-5)
+
