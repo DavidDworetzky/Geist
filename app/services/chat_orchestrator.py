@@ -32,7 +32,11 @@ from agents.models.tool_calling import (
 )
 from app.models.database.chat_session import get_chat_history, update_chat_history
 from app.models.database.mcp_security_policy import McpSecurityPolicyModel
-from app.services.agent_permissions import AgentPermissions, load_agent_permissions
+from app.services.agent_permissions import (
+    AgentPermissions,
+    build_tool_context,
+    load_agent_permissions,
+)
 from app.services.goal_runtime import (
     CheckpointRecoveryError,
     GoalRuntime,
@@ -676,13 +680,12 @@ class ChatOrchestrator:
                 "support native tool calling",
                 run.run_id,
             )
-        context = ToolContext(
-            workspace_id=workspace_id,
-            cancellation=cancellation,
+        context = build_tool_context(
+            workspace_id,
             chat_id=chat_id,
             run_id=run.run_id,
-            permission_mode=permissions.mode,
-            always_allow_tools=frozenset(permissions.always_allow),
+            permissions=permissions,
+            cancellation=cancellation,
             agentic_mode=goal_loop_enabled,
             workspace_root=workspace_root,
         )

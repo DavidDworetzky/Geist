@@ -386,6 +386,39 @@ describe('Settings page', () => {
     expect(JSON.parse(mutation[1].body).agent_permissions).toEqual(changed);
   });
 
+  it('omits read-only disabled_tools when saving permission changes', async () => {
+    const loadedWithDisabled = {
+      ...baseSettings,
+      agent_permissions: {
+        mode: 'default',
+        always_allow: ['web.search'],
+        disabled_tools: ['terminal.run'],
+      },
+    };
+    const savedResponse = {
+      ...baseSettings,
+      agent_permissions: {
+        mode: 'require_approval',
+        always_allow: ['web.search'],
+        disabled_tools: ['terminal.run'],
+      },
+    };
+    global.fetch = createFetchMock([
+      { ok: true, json: async () => loadedWithDisabled },
+      { ok: true, json: async () => savedResponse },
+    ]) as unknown as typeof fetch;
+    renderSettings();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Permissions' }));
+    await waitForSettingsRefresh();
+    fireEvent.change(screen.getByLabelText(/Approval Mode/i), { target: { value: 'require_approval' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await screen.findByText(/Settings saved successfully/i);
+    const mutation = (global.fetch as jest.Mock).mock.calls.find(([, options]) => options?.method === 'PUT');
+    const sentPermissions = JSON.parse(mutation[1].body).agent_permissions;
+    expect(sentPermissions).toEqual({ mode: 'require_approval', always_allow: ['web.search'] });
+    expect(sentPermissions).not.toHaveProperty('disabled_tools');
+  });
+
   it('marks unsaved changes when local values change and saves', async () => {
     // @ts-ignore
     global.fetch = createFetchMock([

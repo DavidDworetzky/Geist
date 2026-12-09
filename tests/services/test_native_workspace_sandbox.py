@@ -337,7 +337,7 @@ def test_per_chat_workspace_root_enables_file_and_terminal_tools_without_env(
 ):
     monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
     monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
-    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
 
     project = tmp_path / "chat_project"
     project.mkdir()
@@ -508,4 +508,36 @@ def test_per_chat_workspace_root_forces_per_call_approval_over_docker_defaults(
     terminal_def = registry.get("terminal.run", bound_ctx)
     assert terminal_def is not None
     assert terminal_def.source_adapter == "execution.native_sandbox"
+
+
+def test_per_chat_workspace_root_works_with_default_auto_fallback(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+
+    project = tmp_path / "auto_proj"
+    project.mkdir()
+
+    with patch("app.services.execution.factory.find_container_runtime", return_value=None):
+        registry = build_default_tool_registry()
+
+    empty_ctx = ToolContext(workspace_id=1, chat_id=1, run_id="r-empty")
+    empty_names = {tool.name for tool in registry.definitions_for_context(empty_ctx)}
+    assert "terminal.run" in empty_names
+    assert "workspace.read_file" not in empty_names
+
+    bound_ctx = ToolContext(
+        workspace_id=1,
+        chat_id=1,
+        run_id="r-bound",
+        workspace_root=str(project),
+        permission_mode="auto_approve",
+    )
+    bound_names = {tool.name for tool in registry.definitions_for_context(bound_ctx)}
+    assert "workspace.read_file" in bound_names
+    assert "terminal.run" in bound_names
+    terminal_def = registry.get("terminal.run", bound_ctx)
+    assert terminal_def is not None
+    assert terminal_def.source_adapter == "execution.native_sandbox"
+    assert terminal_def.requires_per_call_approval is True
 

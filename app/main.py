@@ -54,6 +54,7 @@ from app.models.completion import (
     InitializeAgentParams,
     RunInstructionParams,
     ToolApprovalParams,
+    ToolToggleParams,
 )
 from app.models.database.agent_preset import AgentPreset
 from app.models.database.chat_session import (
@@ -166,6 +167,7 @@ if enhanced_logging:
 install_log_redaction()
 logger = logging.getLogger(__name__)
 _require_tool_operator = require_operator_capability(OperatorCapability.TOOLS_EXECUTE)
+_require_tools_manage_operator = require_operator_capability(OperatorCapability.TOOLS_MANAGE)
 
 
 def get_envs() -> dict[str, str]:
@@ -942,6 +944,8 @@ def create_app(
         chat_id: int | None = None,
         operator: OperatorPrincipal = Depends(_require_tool_operator),
     ):
+        from app.services.agent_permissions import load_agent_permissions
+
         active_workspace_root, _source = workspace_root_registry.resolve_workspace_root(
             operator.workspace_id, chat_id=chat_id
         )
@@ -952,42 +956,107 @@ def create_app(
             workspace_root=active_workspace_root,
         )
         catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
+        permissions = await run_in_threadpool(load_agent_permissions, operator.workspace_id)
         image_configuration = ImageGenerationAdapter()
+
+        def serialize_tool(tool):
+            available = chat_orchestrator.registry.is_enabled(tool) and (
+                tool.availability is None or tool.availability(context)
+            )
+            user_disabled = tool.name in permissions.disabled_tools
+            return {
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters_schema(),
+                "enabled": available and not user_disabled,
+                "available": available,
+                "user_disabled": user_disabled,
+                "enabled_by_default": tool.enabled_by_default,
+                "requires_approval": tool.requires_approval,
+                "requires_per_call_approval": tool.requires_per_call_approval,
+                "allows_standing_grant": tool.allows_standing_grant,
+                "side_effect": tool.side_effect,
+                "source_adapter": tool.source_adapter,
+                "semantic_tags": sorted(tool.semantic_tags),
+                "configuration": (
+                    {
+                        "kind": "environment",
+                        "provider": "OpenAI-compatible image API",
+                        "api_key_configured": bool(image_configuration.api_key),
+                        "base_url": image_configuration.base_url,
+                        "model": image_configuration.model,
+                        "environment_variables": {
+                            "api_key": "OPENAI_API_KEY",
+                            "base_url": "OPENAI_IMAGE_BASE_URL",
+                            "model": "OPENAI_IMAGE_MODEL",
+                        },
+                    }
+                    if tool.name == "image.generate"
+                    else None
+                ),
+            }
+
         return {
             "tools": [
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.parameters_schema(),
-                    "enabled": chat_orchestrator.registry.is_enabled(tool)
-                    and (tool.availability is None or tool.availability(context)),
-                    "enabled_by_default": tool.enabled_by_default,
-                    "requires_approval": tool.requires_approval,
-                    "requires_per_call_approval": tool.requires_per_call_approval,
-                    "allows_standing_grant": tool.allows_standing_grant,
-                    "side_effect": tool.side_effect,
-                    "source_adapter": tool.source_adapter,
-                    "semantic_tags": sorted(tool.semantic_tags),
-                    "configuration": (
-                        {
-                            "kind": "environment",
-                            "provider": "OpenAI-compatible image API",
-                            "api_key_configured": bool(image_configuration.api_key),
-                            "base_url": image_configuration.base_url,
-                            "model": image_configuration.model,
-                            "environment_variables": {
-                                "api_key": "OPENAI_API_KEY",
-                                "base_url": "OPENAI_IMAGE_BASE_URL",
-                                "model": "OPENAI_IMAGE_MODEL",
-                            },
-                        }
-                        if tool.name == "image.generate"
-                        else None
-                    ),
-                }
+                serialize_tool(tool)
                 for tool in catalog
                 if not tool.approval_exempt and tool.name not in UI_HIDDEN_TOOL_NAMES
             ]
+        }
+
+    @agent_router.put("/tools/{tool_name}")
+    async def toggle_chat_tool(
+        tool_name: str,
+        params: ToolToggleParams,
+        chat_id: int | None = None,
+        operator: OperatorPrincipal = Depends(_require_tools_manage_operator),
+    ):
+        from app.services.agent_permissions import set_tool_disabled
+
+        active_workspace_root, _source = workspace_root_registry.resolve_workspace_root(
+            operator.workspace_id, chat_id=chat_id
+        )
+        context = ToolContext(
+            workspace_id=operator.workspace_id,
+            chat_id=chat_id,
+            run_id="catalog",
+            workspace_root=active_workspace_root,
+        )
+        catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
+        tool = next(
+            (
+                candidate
+                for candidate in catalog
+                if candidate.name == tool_name
+                and not candidate.approval_exempt
+                and candidate.name not in UI_HIDDEN_TOOL_NAMES
+            ),
+            None,
+        )
+        if tool is None:
+            raise HTTPException(status_code=404, detail=f"Unknown tool: {tool_name}")
+
+        available = chat_orchestrator.registry.is_enabled(tool) and (
+            tool.availability is None or tool.availability(context)
+        )
+        try:
+            permissions = await run_in_threadpool(
+                set_tool_disabled,
+                operator.workspace_id,
+                tool.name,
+                disabled=not params.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        user_disabled = tool.name in permissions.disabled_tools
+        return {
+            "name": tool.name,
+            "enabled": available and not user_disabled,
+            "available": available,
+            "user_disabled": user_disabled,
         }
 
     @agent_router.post("/initialize_task_and_tick")

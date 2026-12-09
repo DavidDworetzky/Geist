@@ -53,6 +53,10 @@ class CodingWorkspace:
 
     @property
     def available(self) -> bool:
+        if isinstance(self.environment, DockerExecutionEnvironment):
+            if self.environment.is_available():
+                return True
+            return self.files is not None
         return self.sessions is not None or self.files is not None
 
     def is_available_for(self, context: ToolContext | None = None) -> bool:
@@ -67,10 +71,11 @@ class CodingWorkspace:
 
     @property
     def requires_per_call_approval(self) -> bool:
-        return self.sessions is None or bool(
-            isinstance(self.environment, DockerExecutionEnvironment)
-            and self.environment.has_host_access
-        )
+        if isinstance(self.environment, DockerExecutionEnvironment):
+            if not self.environment.is_available():
+                return True
+            return self.environment.has_host_access
+        return self.sessions is None
 
     def requires_per_call_approval_for(self, context: ToolContext | None = None) -> bool:
         if context is not None and context.workspace_root:
@@ -121,11 +126,18 @@ class CodingWorkspace:
         }
         if operation not in allowed_operations:
             raise ValueError("Unsupported workspace operation")
-
         # Per-chat host workspace roots always operate directly on the bound
         # host directory rather than a mountless container tmpfs.
         host_adapter = self._adapter_for_context(context) if context.workspace_root else None
-        if host_adapter is None and self.sessions is None:
+        use_container_session = (
+            host_adapter is None
+            and self.sessions is not None
+            and (
+                not isinstance(self.environment, DockerExecutionEnvironment)
+                or self.environment.is_available()
+            )
+        )
+        if host_adapter is None and not use_container_session:
             if self.files is None:
                 raise WorkspaceOperationError(
                     "Select a workspace folder or GEIST_WORKSPACE_ROOT to use host file tools."

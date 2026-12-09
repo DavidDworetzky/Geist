@@ -242,7 +242,12 @@ const Settings: React.FC = () => {
         backup_providers: localSettings.backup_providers,
         ui_preferences: localSettings.ui_preferences,
         ...(dirtyKeys.has('agent_permissions')
-          ? { agent_permissions: localSettings.agent_permissions }
+          ? {
+              agent_permissions: {
+                mode: localSettings.agent_permissions.mode,
+                always_allow: localSettings.agent_permissions.always_allow,
+              },
+            }
           : {}),
         ...(dirtyKeys.has('privacy_mode')
           ? { privacy_mode: localSettings.privacy_mode }
