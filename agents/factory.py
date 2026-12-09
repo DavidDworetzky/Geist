@@ -226,6 +226,16 @@ class AgentFactory:
         try:
             from agents.online_agent import OnlineAgent
 
+            if endpoint and endpoint.startswith("geist-paired://"):
+                from app.inference_client import create_paired_agent
+
+                return create_paired_agent(
+                    endpoint.removeprefix("geist-paired://"),
+                    agent_context,
+                    model,
+                    kwargs.get("generation_config"),
+                )
+
             if not model:
                 model = "gpt-4"
             if not endpoint:

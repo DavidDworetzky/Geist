@@ -187,6 +187,10 @@ class RunControlRegistry:
             )
         return cancellation
 
+    def active(self) -> bool:
+        with self._lock:
+            return bool(self._runs)
+
     def enqueue(
         self, run_id: str, workspace_id: int, instruction_id: str, text: str
     ) -> dict[str, str] | None:

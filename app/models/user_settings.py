@@ -253,16 +253,15 @@ class AgentFactoryConfig(BaseModel):
             device_config = {}
             # Anthropic is not OpenAI wire-compatible. Other providers use the
             # generic provider catalog and the existing OpenAI-compatible agent.
-            if settings.default_online_provider == "anthropic":
+            online_provider = settings.default_online_provider or ""
+            if online_provider.startswith("geist-host-"):
+                endpoint = "geist-paired://" + online_provider.removeprefix("geist-host-")
+            elif online_provider == "anthropic":
                 endpoint = overrides.endpoint or "https://api.anthropic.com/v1/messages"
             else:
                 from agents.model_catalog import get_provider_endpoint
 
-                provider = (
-                    "xai"
-                    if settings.default_online_provider == "grok"
-                    else settings.default_online_provider
-                )
+                provider = "xai" if online_provider == "grok" else online_provider
                 endpoint = overrides.endpoint or get_provider_endpoint(provider)
             api_key = None  # Will be retrieved from environment
 

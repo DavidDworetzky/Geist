@@ -260,6 +260,10 @@ class UserSettingsService:
 
         settings_model = update_user_settings(workspace_id, update_dict)
         if settings_model:
+            if {"default_online_model", "default_online_provider"}.intersection(update_dict):
+                from app.online_configuration import invalidate_online_agent
+
+                invalidate_online_agent()
             return _to_user_settings_response(settings_model)
         return None
 
