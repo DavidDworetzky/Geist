@@ -22,19 +22,26 @@ export default function ChatMessageSearch({ query, folder, titles, onOpen }: Pro
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
-        const response = await fetch('/agent/chat_sessions/search', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query, folder_id: folder === 'all' ? null : folder }),
-          signal: controller.signal,
-        });
-        if (!response.ok) throw new Error('Search failed');
-        const results: MessageMatch[] = await response.json();
-        if (!controller.signal.aborted) setMatches(results);
+        let before: number | null = null;
+        const matches: MessageMatch[] = [];
+        do {
+          const response = await fetch('/agent/chat_sessions/search', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query, before_chat_id: before, folder_id: folder === 'all' ? null : folder }),
+            signal: controller.signal,
+          });
+          if (!response.ok) throw new Error('Search failed');
+          const page: { matches: MessageMatch[]; before_chat_id: number | null } = await response.json();
+          if (controller.signal.aborted) return;
+          matches.push(...page.matches);
+          before = page.before_chat_id;
+        } while (before !== null && matches.length < 50);
+        setMatches(matches.slice(0, 50));
       } catch {
         if (!controller.signal.aborted) setFailed(true);
       }
-    }, 250);
+    }, 450);
     return () => {
       window.clearTimeout(timer);
       controller.abort();

@@ -222,7 +222,7 @@ describe('Chat history panel', () => {
     const history = Array.from({ length: 23 }, (_, i) => ({ user: String(i), ai: 'Answer' }));
     global.fetch = jest.fn(async (url) => {
       const body = String(url).endsWith('/search')
-        ? [{ chat_id: 77, turn_index: 1, role: 'ai', title: 'Old chat', snippet: 'shipment' }]
+        ? { matches: [{ chat_id: 77, turn_index: 1, role: 'ai', title: 'Old chat', snippet: 'shipment' }], before_chat_id: null }
         : { total_messages: 23, chat_history: String(url).includes('page=2') ? history.slice(0, 3) : history.slice(3) };
       return { ok: true, json: async () => body } as Response;
     });

@@ -777,8 +777,12 @@ const Chat = () => {
   }, [chatContainerRef, displayedHistory, isLoading]);
 
   useEffect(() => {
-    if (!searchTarget || String(searchTarget.chat_id) !== chatId) return;
-    if (loadedHistoryChat.current !== chatId || historyLoadFailed || !chatHistory || isLoadingHistory) return;
+    if (!searchTarget) return;
+    if (String(searchTarget.chat_id) !== chatId || historyLoadFailed) {
+      setSearchTarget(null);
+      return;
+    }
+    if (loadedHistoryChat.current !== chatId || !chatHistory || isLoadingHistory) return;
     const offset = searchTarget.turn_index - firstLoadedTurn.current;
     if (offset < 0 && hasMore) {
       void fetchHistory(page + 1, chatId);

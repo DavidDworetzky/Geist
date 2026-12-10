@@ -309,15 +309,23 @@ def get_all_chat_history() -> list[ChatHistory]:
         ]
 
 
-def search_chat_messages(workspace_id: int, query: str, folder_id: int | None) -> list[dict]:
+def search_chat_messages(
+    workspace_id: int, query: str, folder_id: int | None, before_chat_id: int | None
+) -> dict:
     pattern = re.compile(re.escape(query), re.IGNORECASE)
     matches = []
     with SessionLocal() as session:
         rows = session.query(ChatSession).filter_by(user_id=workspace_id)
         if folder_id is not None:
             rows = rows.filter_by(folder_id=folder_id)
-        ordered = rows.order_by(ChatSession.update_date.desc(), ChatSession.chat_session_id.desc())
-        for row in ordered.yield_per(16):
+        if before_chat_id is not None:
+            rows = rows.filter(ChatSession.chat_session_id < before_chat_id)
+        ordered = rows.order_by(ChatSession.chat_session_id.desc()).limit(32)
+        count = 0
+        last_id = None
+        for row in ordered.yield_per(4):
+            count += 1
+            last_id = row.chat_session_id
             history = json.loads(row.chat_history or "[]")
             for index in reversed(range(len(history))):
                 for role in ("user", "ai"):
@@ -340,8 +348,8 @@ def search_chat_messages(workspace_id: int, query: str, folder_id: int | None) -
                             }
                         )
                         if len(matches) == 50:
-                            return matches
-    return matches
+                            return {"matches": matches, "before_chat_id": None}
+    return {"matches": matches, "before_chat_id": last_id if count == 32 else None}
 
 
 def get_paginated_chat_sessions(page: int = 1, page_size: int = 20) -> list[ChatHistory]:

@@ -955,7 +955,9 @@ def create_app(
             require_operator_capability(OperatorCapability.WORKSPACE_READ)
         ),
     ):
-        return search_chat_messages(operator.workspace_id, params.query, params.folder_id)
+        return search_chat_messages(
+            operator.workspace_id, params.query, params.folder_id, params.before_chat_id
+        )
 
     @agent_router.get("/chat_sessions/paginated")
     async def get_paginated_sessions_endpoint(page: int = 1, page_size: int = 20):
