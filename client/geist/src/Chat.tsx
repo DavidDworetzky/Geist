@@ -9,6 +9,7 @@ import useChatMemory, { MemoryScope } from './Hooks/useChatMemory';
 import useOverflowObserver from './Hooks/useOverflowObserver';
 import useChatWorkspace from './Hooks/useChatWorkspace';
 import ChatTextArea from './Components/ChatTextArea';
+import ChatMessageSearch, { MessageMatch } from './Components/ChatMessageSearch';
 import EnhancedChatInput from './Components/EnhancedChatInput';
 import ChatMemoryControls from './Components/ChatMemoryControls';
 import ChatPrivacyControls from './Components/ChatPrivacyControls';
@@ -75,6 +76,9 @@ const Chat = () => {
   const [chatHistory, setChatHistory] = useState<ChatHistory>();
   const [chatDrawerState, setChatDrawerState] = useState<ChatDrawerState>(getInitialDrawerState);
   const [chatSearch, setChatSearch] = useState('');
+  const [searchTarget, setSearchTarget] = useState<MessageMatch | null>(null);
+  const firstLoadedTurn = useRef(0);
+  const loadedHistoryChat = useRef<string>();
   const [chatTitles, setChatTitles] = useState<ChatTitles>(getInitialChatTitles);
   const [editingChatId, setEditingChatId] = useState<number | null>(null);
   const [chatTitleDraft, setChatTitleDraft] = useState('');
@@ -300,6 +304,7 @@ const Chat = () => {
 
   useLayoutEffect(() => {
     historyGeneration.current += 1;
+    loadedHistoryChat.current = undefined;
     historyRequestPending.current = false;
     setIsLoadingHistory(false);
     setHistoryLoadFailed(false);
@@ -355,6 +360,8 @@ const Chat = () => {
       });
 
       const total = data.total_messages || 0;
+      loadedHistoryChat.current = currentChatId;
+      firstLoadedTurn.current = Math.max(0, total - pageNum * PAGE_SIZE);
       setPage(pageNum);
       setHistoryLoadFailed(false);
       setHasMore(!(newMessages.length < PAGE_SIZE || (pageNum * PAGE_SIZE >= total)));
@@ -769,6 +776,25 @@ const Chat = () => {
     }
   }, [chatContainerRef, displayedHistory, isLoading]);
 
+  useEffect(() => {
+    if (!searchTarget || String(searchTarget.chat_id) !== chatId) return;
+    if (loadedHistoryChat.current !== chatId || historyLoadFailed || !chatHistory || isLoadingHistory) return;
+    const offset = searchTarget.turn_index - firstLoadedTurn.current;
+    if (offset < 0 && hasMore) {
+      void fetchHistory(page + 1, chatId);
+      return;
+    }
+    const turn = chatContainerRef.current?.querySelectorAll('.chat-turn')[offset];
+    const message = turn?.querySelector<HTMLElement>(`.chat-message-${searchTarget.role}`);
+    if (message) {
+      followLatestRef.current = false;
+      message.tabIndex = -1;
+      message.focus({ preventScroll: true });
+      message.scrollIntoView({ block: 'center' });
+    }
+    setSearchTarget(null);
+  }, [chatId, chatContainerRef, chatHistory, fetchHistory, hasMore, historyLoadFailed, isLoadingHistory, page, searchTarget]);
+
   const handleToolApproval = useCallback(async (
     runId: string,
     callId: string,
@@ -960,6 +986,7 @@ const Chat = () => {
                         value={chatSearch}
                         onChange={(event) => setChatSearch(event.target.value)}
                         placeholder="Search chats"
+                        maxLength={200}
                         autoFocus
                       />
                     </label>
@@ -1096,8 +1123,14 @@ const Chat = () => {
                       folderId={selectedFolder?.folder_id ?? null}
                     />
 
+                    {searchQuery && <ChatMessageSearch key={JSON.stringify([chatSearch.trim(), folderFilter])}
+                      query={chatSearch.trim()} folder={folderFilter} titles={chatTitles} onOpen={match => {
+                        setSearchTarget(match);
+                        setDrawerState('minimized');
+                        navigate(`/chat/${match.chat_id}`);
+                      }} />}
                     <div className="chat-drawer-section-title">
-                      <span>Recent chats</span>
+                      <span>{searchQuery ? 'Matching chat titles' : 'Recent chats'}</span>
                     </div>
 
                     {filteredChatSessionLinks.length > 0 ? (

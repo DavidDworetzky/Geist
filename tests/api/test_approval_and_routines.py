@@ -128,3 +128,29 @@ def test_routine_http_ownership_validation_and_disabled_run_now(client):
     assert [entry["routine_id"] for entry in listed] == [routine["routine_id"]]
     assert listed[0]["last_status"] is None
     assert client.delete(path).status_code == 200
+
+
+def test_message_search_scopes_and_locates_persisted_turns(client):
+    from app.models.database.chat_session import update_chat_history
+
+    chat = update_chat_history("Unrelated title", "Hello", user_id=1)
+    for turn in range(21):
+        update_chat_history(str(turn), None, session_id=chat.chat_session_id)
+    update_chat_history("user [NEEDLE]", "answer [needle]", session_id=chat.chat_session_id)
+    update_chat_history("other [needle]", None, user_id=2)
+    update_chat_history("unowned [needle]", None)
+
+    route = "/agent/chat_sessions/search"
+    response = client.post(route, json={"query": "  [needle]  "})
+    assert response.status_code == 200
+    matches = response.json()
+    assert [
+        (hit["chat_id"], hit["turn_index"], hit["role"], hit["snippet"]) for hit in matches
+    ] == [
+        (chat.chat_session_id, 22, "user", "user [NEEDLE]"),
+        (chat.chat_session_id, 22, "ai", "answer [needle]"),
+    ]
+    assert client.post(route, json={"query": "needle", "folder_id": 999}).json() == []
+    assert client.post(route, json={"query": "  "}).status_code == 422
+    history = client.get(f"/agent/chat_history/{chat.chat_session_id}/paginated?page_size=20")
+    assert history.json()["total_messages"] == 23
