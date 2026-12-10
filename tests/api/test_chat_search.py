@@ -50,3 +50,19 @@ def test_message_search_scopes_and_locates_persisted_turns(workspace_client):
         chat.chat_session_id,
         in_folder.chat_session_id,
     }
+
+
+def test_search_skips_unreadable_histories_and_preserves_turn_indexes(workspace_client):
+    from app.models.database.chat_session import ChatSession
+    from app.models.database.database import SessionLocal
+
+    with SessionLocal() as session:
+        for raw in ("{", "null", "{}", '[null, {"user": 42}, {"ai": "find me"}]'):
+            session.add(ChatSession(user_id=1, chat_history=raw))
+        session.commit()
+    response = workspace_client.post("/agent/chat_sessions/search", json={"query": "find me"})
+    assert response.status_code == 200
+    matches = response.json()["matches"]
+    assert [(hit["turn_index"], hit["title"], hit["snippet"]) for hit in matches] == [
+        (2, "", "find me")
+    ]

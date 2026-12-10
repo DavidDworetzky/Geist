@@ -77,6 +77,7 @@ const Chat = () => {
   const [chatDrawerState, setChatDrawerState] = useState<ChatDrawerState>(getInitialDrawerState);
   const [chatSearch, setChatSearch] = useState('');
   const [searchTarget, setSearchTarget] = useState<MessageMatch | null>(null);
+  const [missingSearchMessage, setMissingSearchMessage] = useState(false);
   const firstLoadedTurn = useRef(0);
   const loadedHistoryChat = useRef<string>();
   const [chatTitles, setChatTitles] = useState<ChatTitles>(getInitialChatTitles);
@@ -305,6 +306,7 @@ const Chat = () => {
   useLayoutEffect(() => {
     historyGeneration.current += 1;
     loadedHistoryChat.current = undefined;
+    setMissingSearchMessage(false);
     historyRequestPending.current = false;
     setIsLoadingHistory(false);
     setHistoryLoadFailed(false);
@@ -795,6 +797,8 @@ const Chat = () => {
       message.tabIndex = -1;
       message.focus({ preventScroll: true });
       message.scrollIntoView({ block: 'center' });
+    } else {
+      setMissingSearchMessage(true);
     }
     setSearchTarget(null);
   }, [chatId, chatContainerRef, chatHistory, fetchHistory, hasMore, historyLoadFailed, isLoadingHistory, page, searchTarget]);
@@ -1129,6 +1133,7 @@ const Chat = () => {
 
                     {searchQuery && <ChatMessageSearch key={JSON.stringify([chatSearch.trim(), folderFilter])}
                       query={chatSearch.trim()} folder={folderFilter} titles={chatTitles} onOpen={match => {
+                        setMissingSearchMessage(false);
                         setSearchTarget(match);
                         setDrawerState('minimized');
                         navigate(`/chat/${match.chat_id}`);
@@ -1275,6 +1280,7 @@ const Chat = () => {
             </div>
           </aside>
 
+          {missingSearchMessage && <p role="status">The matching message is no longer available.</p>}
           <div className="chat-composer-dock" aria-hidden={chatDrawerState === 'expanded'}>
             {userSettings?.default_agent_type === 'local' && localArtifactsError && (
               <div className="notice notice-error chat-runtime-notice" role="alert">

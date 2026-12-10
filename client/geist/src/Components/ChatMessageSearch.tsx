@@ -34,6 +34,14 @@ export default function ChatMessageSearch({ query, folder, titles, onOpen }: Pro
           if (!response.ok) throw new Error('Search failed');
           const page: { matches: MessageMatch[]; before_chat_id: number | null } = await response.json();
           if (controller.signal.aborted) return;
+          const cursor = page.before_chat_id;
+          if (!Array.isArray(page.matches) || page.matches.some(match =>
+            !match || !Number.isInteger(match.chat_id) || !Number.isInteger(match.turn_index)
+            || !['user', 'ai'].includes(match.role) || typeof match.title !== 'string'
+            || typeof match.snippet !== 'string'
+          ) || (cursor !== null && (!Number.isSafeInteger(cursor) || cursor < 1 || (before !== null && cursor >= before)))) {
+            throw new Error('Invalid search response');
+          }
           matches.push(...page.matches);
           before = page.before_chat_id;
         } while (before !== null && matches.length < 50);

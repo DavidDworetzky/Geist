@@ -326,8 +326,18 @@ def search_chat_messages(
         for row in ordered.yield_per(4):
             count += 1
             last_id = row.chat_session_id
-            history = json.loads(row.chat_history or "[]")
+            try:
+                history = json.loads(row.chat_history or "[]")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(history, list) or not history:
+                continue
+            first = history[0]
+            prompt = first.get("user") if isinstance(first, dict) else None
+            title = " ".join(prompt.split()[:6]) if isinstance(prompt, str) else ""
             for index in reversed(range(len(history))):
+                if not isinstance(history[index], dict):
+                    continue
                 for role in ("user", "ai"):
                     message = history[index].get(role)
                     if not isinstance(message, str):
@@ -341,7 +351,7 @@ def search_chat_messages(
                                 "chat_id": row.chat_session_id,
                                 "turn_index": index,
                                 "role": role,
-                                "title": " ".join((history[0].get("user") or "").split()[:6]),
+                                "title": title,
                                 "snippet": ("…" if start else "")
                                 + message[start:end]
                                 + ("…" if end < len(message) else ""),
