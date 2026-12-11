@@ -6,9 +6,12 @@ import useUserSettings, { PrivacyMode } from './Hooks/useUserSettings';
 import useLocalRuntimeReadiness from './Hooks/useLocalRuntimeReadiness';
 import useLocalArtifacts, { isArtifactInstalling } from './Hooks/useLocalArtifacts';
 import useChatMemory, { MemoryScope } from './Hooks/useChatMemory';
+import useChatCollaboration from './Hooks/useChatCollaboration';
 import useOverflowObserver from './Hooks/useOverflowObserver';
 import useChatWorkspace from './Hooks/useChatWorkspace';
 import ChatTextArea from './Components/ChatTextArea';
+import ChatCollaborationBar from './Components/ChatCollaborationBar';
+import ChatArtifactsDrawer from './Components/ChatArtifactsDrawer';
 import EnhancedChatInput from './Components/EnhancedChatInput';
 import ChatMemoryControls from './Components/ChatMemoryControls';
 import ChatPrivacyControls from './Components/ChatPrivacyControls';
@@ -101,7 +104,9 @@ const Chat = () => {
   } = useUserSettings();
   const [isPrivacyUpdating, setIsPrivacyUpdating] = useState(false);
   const [privacyError, setPrivacyError] = useState<string | null>(null);
+  const [artifactsDrawerOpen, setArtifactsDrawerOpen] = useState(false);
   const activePrivacyMode: PrivacyMode = userSettings?.privacy_mode ?? 'standard';
+  const collaboration = useChatCollaboration(chatId);
 
   const handlePrivacyModeChange = async (mode: PrivacyMode) => {
     setIsPrivacyUpdating(true);
@@ -858,6 +863,29 @@ const Chat = () => {
       <section className="ChatContent">
         <div className="chat-stage">
           <div className="chat-transcript-layer" aria-hidden={chatDrawerState === 'expanded'}>
+            <ChatCollaborationBar
+              chatId={chatId ?? null}
+              shared={collaboration.shared}
+              participants={collaboration.participants}
+              presence={collaboration.presence}
+              typingUsers={collaboration.typingUsers}
+              activeRunId={collaboration.activeRunId}
+              artifactCount={collaboration.artifacts.length}
+              artifactsOpen={artifactsDrawerOpen}
+              onToggleArtifacts={() => setArtifactsDrawerOpen((prev) => !prev)}
+              onInviteParticipant={collaboration.inviteParticipant}
+              onRevokeParticipant={collaboration.revokeParticipant}
+            />
+            <ChatArtifactsDrawer
+              open={artifactsDrawerOpen && Boolean(chatId)}
+              artifacts={collaboration.artifacts}
+              onClose={() => setArtifactsDrawerOpen(false)}
+              onCreateArtifact={collaboration.createArtifact}
+              onUpdateArtifact={collaboration.updateArtifact}
+              onDeleteArtifact={collaboration.deleteArtifact}
+              onSearchArtifacts={collaboration.searchArtifacts}
+              onReload={collaboration.refresh}
+            />
             <div className="chat-history-scroll" ref={chatContainerRef} role="region" aria-label="Conversation history">
               <ChatTextArea
                 chatHistory={displayedHistory}
