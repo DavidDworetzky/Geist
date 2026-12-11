@@ -211,3 +211,160 @@ def test_timed_out_runner_is_cancelled_and_never_replaced_while_alive():
         release.set()
         scheduler._active_run.join(1)
     assert not scheduler.blocked
+
+
+def test_run_routine_returns_chat_id_and_preserves_it_on_failure(monkeypatch):
+    import app.main as main
+    from app.services.chat_orchestrator import ChatStreamEvent
+    from app.services.routine_scheduler import RoutineExecutionError
+
+    class FakeAgent:
+        def stream_model_turn(self):
+            raise AssertionError("test seam only")
+
+    monkeypatch.setattr(main, "get_active_agent", lambda agent_type: FakeAgent())
+    monkeypatch.setattr(main, "get_default_workspace", lambda: SimpleNamespace(workspace_id=42))
+    monkeypatch.setattr(
+        main.UserSettingsService,
+        "get_or_create_workspace_settings_by_id",
+        lambda workspace_id: SimpleNamespace(
+            default_agent_type="local",
+            default_max_tokens=77,
+            default_temperature=0.2,
+            default_top_p=0.8,
+            default_frequency_penalty=0.1,
+            default_presence_penalty=0.3,
+        ),
+    )
+    monkeypatch.setattr(
+        main.chat_orchestrator,
+        "stream",
+        lambda **kwargs: iter(
+            [
+                ChatStreamEvent("run_started", {"run_id": "r1", "chat_id": None}),
+                ChatStreamEvent("done", {"run_id": "r1", "chat_id": 91}),
+            ]
+        ),
+    )
+    assert main.run_routine(_routine(user_id=42)) == 91
+
+    monkeypatch.setattr(
+        main.chat_orchestrator,
+        "stream",
+        lambda **kwargs: iter(
+            [
+                ChatStreamEvent("error", {"run_id": "r2", "chat_id": 92, "message": "boom"}),
+            ]
+        ),
+    )
+    with pytest.raises(RoutineExecutionError) as exc_info:
+        main.run_routine(_routine(user_id=42))
+    assert exc_info.value.chat_id == 92
+
+
+def test_run_routine_routes_online_override_through_user_settings_and_privacy(monkeypatch):
+    import app.main as main
+    from app.services.privacy_policy import PrivacyPolicyError
+
+    captured_calls = []
+
+    class FakeAgent:
+        def stream_model_turn(self):
+            raise AssertionError("test seam only")
+
+    def fake_create_agent(workspace_id, agent_context, overrides=None):
+        captured_calls.append((workspace_id, overrides))
+        return FakeAgent()
+
+    monkeypatch.setattr(main, "get_default_workspace", lambda: SimpleNamespace(workspace_id=42))
+    monkeypatch.setattr(main, "get_default_agent_context", lambda: SimpleNamespace())
+    monkeypatch.setattr(
+        main.UserSettingsService,
+        "get_or_create_workspace_settings_by_id",
+        lambda workspace_id: SimpleNamespace(
+            default_agent_type="local",
+            default_local_model="Qwen/Qwen3-4B",
+            default_online_provider="openai",
+            default_online_model="gpt-4",
+            privacy_mode="standard",
+            default_max_tokens=100,
+            default_temperature=0.5,
+            default_top_p=1.0,
+            default_frequency_penalty=0.0,
+            default_presence_penalty=0.0,
+        ),
+    )
+    monkeypatch.setattr(
+        main.UserSettingsService,
+        "create_agent_from_workspace_settings",
+        fake_create_agent,
+    )
+    monkeypatch.setattr(main.chat_orchestrator, "stream", lambda **kwargs: iter(()))
+
+    online_routine = _routine(user_id=42)
+    online_routine.agent_type = "online"
+    online_routine.model = "claude-3-5-sonnet-20241022"
+    main.run_routine(online_routine)
+
+    assert len(captured_calls) == 1
+    assert captured_calls[0][0] == 42
+    assert captured_calls[0][1].agent_type == "online"
+    assert captured_calls[0][1].model == "claude-3-5-sonnet-20241022"
+    assert captured_calls[0][1].endpoint == "https://api.anthropic.com/v1/messages"
+
+    outcomes = []
+    monkeypatch.setattr(
+        "app.services.routine_scheduler.finish_routine_run",
+        lambda routine, status, error=None, *, chat_id=None: outcomes.append(
+            (routine.routine_id, status, error, chat_id)
+        ),
+    )
+
+    def blocked_runner(routine, cancellation):
+        raise PrivacyPolicyError("Outbound cloud inference is blocked")
+
+    scheduler = RoutineScheduler(
+        runner=blocked_runner,
+        due_loader=lambda: [online_routine],
+        routine_claimer=lambda routine: True,
+    )
+    assert scheduler.run_due_once() == 0
+    assert outcomes == [(1, "failed", "Outbound cloud inference is blocked", None)]
+
+
+def test_run_routine_local_override_shares_active_local_cache(monkeypatch):
+    import app.main as main
+
+    active_calls = []
+
+    class FakeAgent:
+        def stream_model_turn(self):
+            raise AssertionError("test seam only")
+
+    monkeypatch.setattr(main, "get_default_workspace", lambda: SimpleNamespace(workspace_id=42))
+    monkeypatch.setattr(
+        main,
+        "get_active_agent",
+        lambda agent_type: active_calls.append(agent_type) or FakeAgent(),
+    )
+    monkeypatch.setattr(
+        main.UserSettingsService,
+        "get_or_create_workspace_settings_by_id",
+        lambda workspace_id: SimpleNamespace(
+            default_agent_type="online",
+            default_local_model="Qwen/Qwen3-4B",
+            default_max_tokens=100,
+            default_temperature=0.5,
+            default_top_p=1.0,
+            default_frequency_penalty=0.0,
+            default_presence_penalty=0.0,
+        ),
+    )
+    monkeypatch.setattr(main.chat_orchestrator, "stream", lambda **kwargs: iter(()))
+
+    local_routine = _routine(user_id=42)
+    local_routine.agent_type = "local"
+    local_routine.model = None
+    main.run_routine(local_routine)
+
+    assert active_calls == [main.AgentType.LOCALAGENT]

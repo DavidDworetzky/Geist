@@ -128,3 +128,91 @@ def test_routine_http_ownership_validation_and_disabled_run_now(client):
     assert [entry["routine_id"] for entry in listed] == [routine["routine_id"]]
     assert listed[0]["last_status"] is None
     assert client.delete(path).status_code == 200
+
+
+def test_routine_cron_validation_model_choice_and_runs_endpoint(client):
+    from app.models.database.agent_routine import (
+        AgentRoutineRun,
+        claim_routine_run,
+        create_routine,
+        finish_routine_run,
+        schedule_routine_once,
+    )
+    from app.models.database.chat_session import ChatSession
+
+    # Impossible calendar date (Feb 30), invalid syntax, and unknown timezone return 422.
+    for bad_payload in (
+        {"name": "Feb30", "prompt": "Work", "cron_expression": "0 9 30 2 *", "enabled": False},
+        {"name": "Apr31", "prompt": "Work", "cron_expression": "0 9 31 4 *"},
+        {"name": "BadCron", "prompt": "Work", "cron_expression": "not a cron"},
+        {"name": "BadTz", "prompt": "Work", "cron_expression": "0 9 * * *", "timezone": "Mars/Phobos"},
+    ):
+        assert client.post("/api/v1/routines/", json=bad_payload).status_code == 422
+
+    created = client.post(
+        "/api/v1/routines/",
+        json={
+            "name": "Weekday briefing",
+            "prompt": "Summarize priorities",
+            "cron_expression": "0 9 * * 1-5",
+            "timezone": "America/Chicago",
+            "agent_type": "online",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert created.status_code == 200
+    body = created.json()
+    assert body["cron_expression"] == "0 9 * * 1-5"
+    assert body["timezone"] == "America/Chicago"
+    assert body["agent_type"] == "online"
+    assert body["model"] == "gpt-4o-mini"
+    assert body["next_run_at"] is not None
+
+    path = f"/api/v1/routines/{body['routine_id']}"
+    assert client.put(path, json={"cron_expression": "0 9 30 2 *"}).status_code == 422
+    switched = client.put(
+        path,
+        json={"cron_expression": None, "interval_minutes": 45, "agent_type": None, "model": None},
+    )
+    assert switched.status_code == 200
+    assert switched.json()["cron_expression"] is None
+    assert switched.json()["interval_minutes"] == 45
+    assert switched.json()["agent_type"] is None
+    assert switched.json()["model"] is None
+
+    with SessionLocal() as session:
+        session.add(ChatSession(chat_session_id=55, user_id=1, chat_history="[]"))
+        session.commit()
+
+    scheduled = schedule_routine_once(body["routine_id"])
+    assert scheduled is not None
+    assert claim_routine_run(scheduled) is True
+    finish_routine_run(scheduled, "succeeded", chat_id=55)
+
+    # Also add an overdue running row to verify outcome_unknown projection on read.
+    with SessionLocal() as session:
+        session.add(
+            AgentRoutineRun(
+                routine_id=body["routine_id"],
+                user_id=1,
+                trigger_type="schedule",
+                scheduled_for=datetime.datetime(2000, 1, 1),
+                started_at=datetime.datetime(2000, 1, 1),
+                status="running",
+            )
+        )
+        session.commit()
+
+    runs_response = client.get(f"{path}/runs")
+    assert runs_response.status_code == 200
+    runs = runs_response.json()
+    assert len(runs) == 2
+    assert runs[0]["status"] == "succeeded"
+    assert runs[0]["trigger_type"] == "manual"
+    assert runs[0]["chat_id"] == 55
+    assert runs[0]["chat_url"] == "/chat/55"
+    assert runs[1]["status"] == "outcome_unknown"
+    assert runs[1]["error"] is not None
+
+    foreign = create_routine(2, "Foreign", "Private", 60)
+    assert client.get(f"/api/v1/routines/{foreign.routine_id}/runs").status_code == 404

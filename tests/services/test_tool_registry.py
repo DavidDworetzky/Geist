@@ -68,11 +68,15 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
         "workspace.search",
         "workspace.write_file",
         "workspace.edit_file",
+        "routines.create",
         "workspace.git_status",
         "workspace.git_diff",
         "adapter.JobStatusAdapter.check_async_tool",
     }
     assert catalog["web.search"].enabled_by_default is True
+    assert catalog["routines.create"].enabled_by_default is False
+    assert catalog["routines.create"].requires_approval is True
+    assert catalog["routines.create"].allows_standing_grant is False
     assert catalog["adapter.JobStatusAdapter.check_async_tool"].enabled_by_default is False
     assert catalog["adapter.JobStatusAdapter.check_async_tool"].allows_standing_grant is False
     assert catalog["documents.search"].enabled_by_default is True
@@ -495,3 +499,113 @@ def test_tool_definition_requires_exactly_one_argument_contract():
         )
     with pytest.raises(ValueError, match="requires a handler"):
         ToolDefinition(name="broken", description="broken", arguments_model=WebSearchArguments)
+
+
+def test_routines_create_tool_requires_opt_in_capability_and_approval(monkeypatch, tmp_path):
+    import importlib
+
+    from app.models.database.agent_routine import list_routines
+    from app.models.database.database import (
+        DATABASE_CONFIG,
+        Base,
+        Session,
+        SessionLocal,
+        configure_database,
+    )
+    from app.models.database.database_config import DatabaseConfig
+    from app.models.database.geist_user import GeistUser
+    from app.security.operator import OperatorCapability
+
+    original_config = DATABASE_CONFIG
+    engine = configure_database(
+        DatabaseConfig(
+            provider="sqlite",
+            database_url=f"sqlite:///{tmp_path / 'routine-tool.sqlite3'}",
+        )
+    )
+    importlib.import_module("app.models.database")
+    Base.metadata.create_all(bind=engine)
+    try:
+        with SessionLocal() as session:
+            session.add(GeistUser(user_id=42, workspace_key="default"))
+            session.commit()
+
+        monkeypatch.delenv("GEIST_ENABLED_CHAT_TOOLS", raising=False)
+        default_registry = build_default_tool_registry()
+        call = ToolCall.create(
+            "routines.create",
+            {
+                "name": "Weekday briefing",
+                "prompt": "Summarize updates",
+                "cron_expression": "0 9 * * 1-5",
+                "timezone": "America/Chicago",
+            },
+        )
+        capable_context = ToolContext(
+            workspace_id=42,
+            chat_id=7,
+            run_id="run-test",
+            operator_capabilities=frozenset({OperatorCapability.TOOLS_EXECUTE.value}),
+        )
+        disabled = default_registry.execute(call, capable_context)
+        assert disabled.status == "failed"
+        assert disabled.error == "tool_disabled"
+
+        monkeypatch.setenv("GEIST_ENABLED_CHAT_TOOLS", "routines.create")
+        enabled_registry = build_default_tool_registry()
+
+        # Without OperatorCapability.TOOLS_EXECUTE, the tool is unavailable.
+        uncapable_context = ToolContext(workspace_id=42, chat_id=7, run_id="run-test")
+        assert "routines.create" not in {
+            d.name for d in enabled_registry.definitions_for_context(uncapable_context)
+        }
+        blocked = enabled_registry.execute(call, uncapable_context)
+        assert blocked.status == "failed"
+        assert blocked.error == "tool_unavailable"
+
+        # With capability, it is visible but requires explicit approval before saving.
+        assert "routines.create" in {
+            d.name for d in enabled_registry.definitions_for_context(capable_context)
+        }
+        unapproved = enabled_registry.execute(call, capable_context)
+        assert unapproved.status == "awaiting_approval"
+        assert unapproved.error == "approval_required"
+        assert list_routines(42) == []
+
+        # Impossible cron date (Feb 30) is rejected even when approved.
+        bad_call = ToolCall.create(
+            "routines.create",
+            {"name": "Bad", "prompt": "Nope", "cron_expression": "0 9 30 2 *"},
+        )
+        bad_context = ToolContext(
+            workspace_id=42,
+            chat_id=7,
+            run_id="run-test",
+            operator_capabilities=frozenset({OperatorCapability.TOOLS_EXECUTE.value}),
+            invocation_approval=InvocationApproval(bad_call),
+        )
+        invalid = enabled_registry.execute(bad_call, bad_context)
+        assert invalid.status == "failed"
+        assert invalid.error == "invalid_arguments"
+
+        approved_context = ToolContext(
+            workspace_id=42,
+            chat_id=7,
+            run_id="run-test",
+            operator_capabilities=frozenset({OperatorCapability.TOOLS_EXECUTE.value}),
+            invocation_approval=InvocationApproval(call),
+        )
+        created = enabled_registry.execute(call, approved_context)
+        assert created.status == "succeeded"
+        payload = json.loads(created.content)
+        assert payload["name"] == "Weekday briefing"
+        assert payload["cron_expression"] == "0 9 * * 1-5"
+        assert payload["timezone"] == "America/Chicago"
+        stored = list_routines(42)
+        assert len(stored) == 1
+        assert stored[0].cron_expression == "0 9 * * 1-5"
+    finally:
+        Session.remove()
+        Base.metadata.drop_all(bind=engine)
+        engine.dispose()
+        configure_database(original_config)

@@ -178,6 +178,7 @@ class ToolContext:
     current_call_id: str | None = None
     cancellation: threading.Event | None = None
     invocation_approval: InvocationApproval | None = None
+    operator_capabilities: frozenset[str] = frozenset()
     disabled_tools: frozenset[str] = frozenset()
 
 

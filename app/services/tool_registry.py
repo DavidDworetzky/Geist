@@ -11,7 +11,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import replace
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from adapters.image_generation_adapter import ImageGenerationAdapter
 from adapters.job_status_adapter import JobStatusAdapter
@@ -28,7 +28,9 @@ from agents.models.tool_calling import (
     tool_requires_approval,
 )
 from app.runtime_config import default_markdown_root
+from app.security.operator import OperatorCapability
 from app.services.coding_workspace import CodingWorkspace, WorkspaceOperationError
+from app.services.cron_schedule import parse_cron, validate_timezone
 from app.services.document_search import DocumentSearchService
 from app.services.execution import (
     create_execution_environment,
@@ -170,6 +172,47 @@ class EmailSendArguments(StrictToolArguments):
     content: str = Field(min_length=1, max_length=100_000)
     to_name: str | None = Field(default=None, max_length=200)
     idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class RoutineCreateArguments(StrictToolArguments):
+    name: str = Field(min_length=1, max_length=200)
+    prompt: str = Field(min_length=1, max_length=8_000)
+    interval_minutes: int | None = Field(default=None, ge=5, le=7 * 24 * 60)
+    cron_expression: str | None = Field(default=None, max_length=100)
+    timezone: str = Field(default="UTC", min_length=1, max_length=100)
+    agent_type: Literal["local", "online"] | None = None
+    model: str | None = Field(default=None, max_length=255)
+    enabled: bool = True
+
+    @field_validator("name", "prompt")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Value cannot be blank")
+        return stripped
+
+    @field_validator("cron_expression")
+    @classmethod
+    def validate_cron(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return parse_cron(value).expression
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_tz(cls, value: str) -> str:
+        normalized = value.strip()
+        validate_timezone(normalized)
+        return normalized
+
+    @field_validator("model")
+    @classmethod
+    def normalize_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
 
 
 _JSON_TYPE_CHECKS: dict[str, type | tuple[type, ...]] = {
@@ -869,6 +912,48 @@ def build_default_tool_registry(
             summary="SMS sent",
         )
 
+    def routine_create(
+        context: ToolContext, arguments: RoutineCreateArguments
+    ) -> ToolExecutionOutput:
+        if OperatorCapability.TOOLS_EXECUTE.value not in context.operator_capabilities:
+            return ToolExecutionOutput(
+                content="Operator capability tools.execute is required to create routines.",
+                summary="Missing tools.execute capability",
+                error="capability_required",
+            )
+        from app.models.database.agent_routine import create_routine
+
+        routine = create_routine(
+            user_id=context.workspace_id,
+            name=arguments.name,
+            prompt=arguments.prompt,
+            interval_minutes=(
+                arguments.interval_minutes if arguments.interval_minutes is not None else 60
+            ),
+            enabled=arguments.enabled,
+            cron_expression=arguments.cron_expression,
+            timezone=arguments.timezone,
+            agent_type=arguments.agent_type,
+            model=arguments.model,
+        )
+        return ToolExecutionOutput(
+            content=json.dumps(
+                {
+                    "routine_id": routine.routine_id,
+                    "name": routine.name,
+                    "interval_minutes": routine.interval_minutes,
+                    "cron_expression": routine.cron_expression,
+                    "timezone": routine.timezone,
+                    "agent_type": routine.agent_type,
+                    "model": routine.model,
+                    "enabled": routine.enabled,
+                    "next_run_at": routine.next_run_at.isoformat() if routine.next_run_at else None,
+                },
+                ensure_ascii=False,
+            ),
+            summary=f"Created routine '{routine.name}' (#{routine.routine_id})",
+        )
+
     registry.register(
         ToolDefinition(
             name="web.search",
@@ -1040,7 +1125,26 @@ def build_default_tool_registry(
             semantic_tags=frozenset({"local_retrieval"}),
         )
     )
-
+    registry.register(
+        ToolDefinition(
+            name="routines.create",
+            description=(
+                "Propose a recurring scheduled routine for the current workspace using either "
+                "an interval in minutes or a five-field cron expression with an IANA time zone. "
+                "Requires user approval before saving."
+            ),
+            arguments_model=RoutineCreateArguments,
+            handler=routine_create,
+            side_effect="external_write",
+            requires_approval=True,
+            allows_standing_grant=False,
+            enabled_by_default=False,
+            source_adapter="AgentRoutine.create_routine",
+            availability=lambda context: (
+                OperatorCapability.TOOLS_EXECUTE.value in context.operator_capabilities
+            ),
+        )
+    )
     # Native tool execution backend (GEIST_EXEC_BACKEND). Sandboxed Docker
     # runs approval-free; local or host-mounted Docker requires approval —
     # isolation and approval are two implementations of the same safety
