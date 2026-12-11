@@ -453,6 +453,28 @@ def test_openrouter_deepseek_v4_pro_0813_metadata_is_explicit_and_server_backed(
     assert get_provider_endpoint(pro.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_mistral_small_4_metadata_is_explicit_and_server_backed():
+    mistral = get_model_spec("mistralai/mistral-small-2603")
+
+    assert mistral is not None
+    assert mistral.provider == "openrouter"
+    assert mistral.backend == "openai_compatible"
+    assert mistral.local is False
+    assert mistral.family == "mistral"
+    assert mistral.context_window == 262144
+    assert mistral.max_output_tokens == 209715
+    assert mistral.supports_vision is True
+    assert mistral.supports_function_calling is True
+    assert mistral.supports_reasoning is True
+    assert mistral.supports_streaming is True
+    assert mistral.recommended is True
+    assert mistral.mandatory_reasoning_effort is None
+    assert mistral.unsupported_parameters == ("n",)
+    assert mistral.performance_note is not None
+    assert "OpenRouter ZDR" in mistral.performance_note
+    assert get_provider_endpoint(mistral.provider) == "https://openrouter.ai/api/v1"
+
+
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
 
@@ -964,6 +986,7 @@ def test_existing_llama_id_preserves_optimized_runner():
         "minimax/minimax-m4-20261203",
         "deepseek/deepseek-v4-pro-0813",
         "deepseek/deepseek-v4-pro-20260813",
+        "mistralai/mistral-small-2603",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -1054,6 +1077,7 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "minimax/minimax-m4-20261203",
         "deepseek/deepseek-v4-pro-0813",
         "deepseek/deepseek-v4-pro-20260813",
+        "mistralai/mistral-small-2603",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -1243,6 +1267,10 @@ def test_model_routes_serialize_string_backed_providers():
     )
     assert any(
         model.id == "deepseek/deepseek-v4-pro-0813"
+        for model in response.providers["openrouter"]
+    )
+    assert any(
+        model.id == "mistralai/mistral-small-2603"
         for model in response.providers["openrouter"]
     )
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])

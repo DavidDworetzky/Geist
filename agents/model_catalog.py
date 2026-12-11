@@ -566,6 +566,28 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "non-ZDR MiniMax endpoint; do not use for confidential workloads."
         ),
     ),
+    ModelSpec(
+        "mistralai/mistral-small-2603",
+        "Mistral Small 4",
+        "mistral",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=262144,
+        max_output_tokens=209715,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n",),
+        local=False,
+        performance_note=(
+            "Low-cost Mistral Small 4 route on OpenRouter with vision, optional "
+            "reasoning, native tools, and structured outputs. Served via Mistral's "
+            "ZDR-listed endpoint; enforce OpenRouter ZDR before confidential "
+            "workloads."
+        ),
+    ),
     # Heavyweight models are deliberately server-backed.
     ModelSpec(
         "zai-org/GLM-4.7-Flash",
