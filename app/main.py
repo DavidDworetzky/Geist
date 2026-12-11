@@ -590,25 +590,39 @@ def run_chat_completion(
 
 
 def stream_chat_events(
-    params: CompleteTextParams, chat_id: int | None = None, *, yield_approval_wait: bool = False
+    params: CompleteTextParams,
+    chat_id: int | None = None,
+    *,
+    yield_approval_wait: bool = False,
+    author: dict[str, str] | None = None,
+    shared_chat: bool | None = None,
 ):
     try:
+        from app.services.chat_collaboration import is_chat_shared
+
         agent = get_active_agent(resolve_agent_type(params.agent_type))
         if hasattr(agent, "stream_model_turn"):
             workspace_id = get_default_workspace().workspace_id
+            effective_shared = (
+                bool(shared_chat) if shared_chat is not None else is_chat_shared(chat_id)
+            )
             agentic_mode = resolved_agentic_mode(params, workspace_id)
             memory_enabled, memory_mode, folder_id = resolved_memory_settings(
                 params, chat_id, workspace_id
             )
             workspace_root = resolved_workspace_root(params, chat_id, workspace_id)
-            memory_context = build_memory_context(
-                workspace_id,
-                params.prompt,
-                chat_session_id=chat_id,
-                memory_enabled=memory_enabled,
-                memory_mode=memory_mode,
-                folder_id=folder_id,
-            )
+            if effective_shared:
+                memory_enabled = False
+                memory_context = ""
+            else:
+                memory_context = build_memory_context(
+                    workspace_id,
+                    params.prompt,
+                    chat_session_id=chat_id,
+                    memory_enabled=memory_enabled,
+                    memory_mode=memory_mode,
+                    folder_id=folder_id,
+                )
             yield from chat_orchestrator.stream(
                 backend=agent,
                 prompt=params.prompt,
@@ -627,6 +641,8 @@ def stream_chat_events(
                 folder_id=folder_id,
                 workspace_root=workspace_root,
                 yield_approval_wait=yield_approval_wait,
+                author=author,
+                shared_chat=effective_shared,
             )
             return
 
@@ -916,11 +932,26 @@ def create_app(
     def add_run_instruction(
         run_id: str,
         params: RunInstructionParams,
-        operator: OperatorPrincipal = Depends(_require_tool_operator),
+        operator: OperatorPrincipal = Depends(get_operator_principal),
     ):
+        run_chat_id = run_controls.chat_id_for_run(run_id, workspace_id=operator.workspace_id)
+        if operator.is_chat_scoped:
+            if run_chat_id is None or not operator.can_access_chat(run_chat_id):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Not authorized to steer this run",
+                )
+        elif not operator.has_capability(OperatorCapability.TOOLS_EXECUTE):
+            raise HTTPException(status_code=403, detail="Operator capability is required")
+
+        author = operator.author_metadata() if operator.is_chat_scoped else None
         try:
             instruction = run_controls.enqueue(
-                run_id, operator.workspace_id, params.instruction_id, params.text
+                run_id,
+                operator.workspace_id,
+                params.instruction_id,
+                params.text,
+                author=author,
             )
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
@@ -928,6 +959,18 @@ def create_app(
             raise HTTPException(
                 status_code=409,
                 detail="This run is no longer accepting instructions. Send a new chat message to resume.",
+            )
+        if run_chat_id is not None:
+            from app.services.chat_events import chat_event_broker
+
+            chat_event_broker.publish(
+                run_chat_id,
+                "instruction_queued",
+                {
+                    "run_id": run_id,
+                    "instruction": instruction,
+                    "author": operator.author_metadata(),
+                },
             )
         return {"run_id": run_id, "instruction": instruction}
 
@@ -1124,6 +1167,9 @@ def create_app(
         prefix="/api/v1/credentials",
         tags=["credentials"],
     )
+    from app.api.v1.endpoints.chat_collaboration import router as chat_collaboration_router
+
+    app.include_router(chat_collaboration_router, prefix="/api/v1/chats", tags=["chats"])
 
     from app.services.privacy_policy import PrivacyPolicyError
 
