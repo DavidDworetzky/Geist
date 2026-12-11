@@ -1,7 +1,7 @@
 """Add cron scheduling, model selection, and run history to agent routines.
 
 Revision ID: e3f6a9b2c5d8
-Revises: d2e5f8a1b4c7
+Revises: b5d7f9a1c3e6
 Create Date: 2026-12-05 22:00:00.000000
 """
 
@@ -12,7 +12,7 @@ from alembic import op
 
 
 revision: str = "e3f6a9b2c5d8"
-down_revision: str | Sequence[str] | None = "d2e5f8a1b4c7"
+down_revision: str | Sequence[str] | None = "b5d7f9a1c3e6"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

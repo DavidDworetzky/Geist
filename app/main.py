@@ -12,7 +12,7 @@ from typing import Any, cast
 import anyio
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
@@ -40,17 +40,21 @@ from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
 from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
 from app.api.v1.endpoints.routines import router as routines_router
+from app.api.v1.endpoints.security import router as security_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
 from app.api.v1.endpoints.voice import router as voice_router
 from app.api.v1.endpoints.workflows import router as workflow_router
+from app.api.v1.endpoints.workspace import router as workspace_router
 from app.environment import load_environment_dictionary
 from app.logging_redaction import install_log_redaction
 from app.loopback_security import install_loopback_security
 from app.models.completion import (
     CompleteTextParams,
+    FileRevertParams,
     InitializeAgentParams,
     RunInstructionParams,
     ToolApprovalParams,
+    ToolToggleParams,
 )
 from app.models.database.agent_preset import AgentPreset
 from app.models.database.chat_session import (
@@ -61,6 +65,7 @@ from app.models.database.chat_session import (
 )
 from app.models.database.database import SessionLocal
 from app.models.database.geist_user import get_default_workspace
+from app.models.database.mcp_security_policy import get_or_create_mcp_security_policy
 from app.models.database.memory import MemoryFolder
 from app.models.user_settings import AgentConfigRequest, AgentFactoryConfig
 from app.runtime_config import application_version
@@ -84,6 +89,10 @@ from app.services.tool_approvals import approval_registry as tool_approval_regis
 from app.services.tool_intent_router import ToolIntentRouter
 from app.services.tool_registry import build_default_tool_registry
 from app.services.user_settings_service import UserSettingsService
+from app.services.workspace_root_service import (
+    validate_workspace_root,
+    workspace_root_registry,
+)
 from app.static_web import install_spa
 
 
@@ -144,6 +153,7 @@ install_plugin_support(_tool_registry)
 chat_orchestrator = ChatOrchestrator(
     _tool_registry,
     run_controls=run_controls,
+    security_policy_loader=get_or_create_mcp_security_policy,
     orchestration_runs=goal_runtime_registry,
     goal_store=DatabaseGoalStore(),
     intent_router=ToolIntentRouter(),
@@ -157,6 +167,7 @@ if enhanced_logging:
 install_log_redaction()
 logger = logging.getLogger(__name__)
 _require_tool_operator = require_operator_capability(OperatorCapability.TOOLS_EXECUTE)
+_require_tools_manage_operator = require_operator_capability(OperatorCapability.TOOLS_MANAGE)
 
 
 def get_envs() -> dict[str, str]:
@@ -168,6 +179,14 @@ def get_or_create_agent(agent_type: AgentType):
         return _get_or_create_local_agent(agent_type)
 
     with _agent_cache_lock:
+        if agent_type == AgentType.HTTPAGENT:
+            from app.online_configuration import revision as signature
+            previous = _agent_cache_signatures[agent_type]
+            if previous is not None and signature != previous:
+                # Active requests retain their agent until completion. OnlineAgent
+                # closes its pooled client when the final reference is released.
+                agent_cache[agent_type] = None
+            _agent_cache_signatures[agent_type] = signature
         if agent_cache[agent_type] is None:
             agent_cache[agent_type] = agent_mappings[agent_type]()
             logger.info("Created new %s agent", agent_type)
@@ -484,6 +503,41 @@ def resolved_agentic_mode(params: CompleteTextParams, user_id: int) -> bool:
     return bool(settings.agentic_mode_enabled)
 
 
+def authorize_requested_workspace_root(params: CompleteTextParams, request: Request) -> None:
+    """Reject completion requests that bind a host workspace root without TOOLS_MANAGE.
+
+    Runs before any streaming response starts so failures surface as plain HTTP errors.
+    """
+    if params.workspace_root is None or not params.workspace_root.strip():
+        return
+    principal = get_operator_principal(request)
+    if not principal.has_capability(OperatorCapability.TOOLS_MANAGE):
+        raise HTTPException(status_code=403, detail="Operator capability is required")
+    try:
+        validate_workspace_root(params.workspace_root)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+def resolved_workspace_root(
+    params: CompleteTextParams,
+    chat_id: int | None,
+    workspace_id: int,
+) -> str | None:
+    if params.workspace_root is not None and params.workspace_root.strip():
+        try:
+            validated = validate_workspace_root(params.workspace_root)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if chat_id is not None:
+            workspace_root_registry.set_workspace_root(workspace_id, validated, chat_id=chat_id)
+        return validated
+    active_root, _source = workspace_root_registry.resolve_workspace_root(
+        workspace_id, chat_id=chat_id
+    )
+    return active_root
+
+
 def run_chat_completion(
     params: CompleteTextParams,
     chat_id: int | None = None,
@@ -495,6 +549,7 @@ def run_chat_completion(
     workspace_id = get_default_workspace().workspace_id
     agentic_mode = resolved_agentic_mode(params, workspace_id)
     memory_enabled, memory_mode, folder_id = resolved_memory_settings(params, chat_id, workspace_id)
+    workspace_root = resolved_workspace_root(params, chat_id, workspace_id)
     memory_context = build_memory_context(
         workspace_id,
         params.prompt,
@@ -538,6 +593,7 @@ def run_chat_completion(
         memory_mode=memory_mode,
         folder_id=folder_id,
         operator_capabilities=operator_capabilities,
+        workspace_root=workspace_root,
     )
 
 
@@ -556,6 +612,7 @@ def stream_chat_events(
             memory_enabled, memory_mode, folder_id = resolved_memory_settings(
                 params, chat_id, workspace_id
             )
+            workspace_root = resolved_workspace_root(params, chat_id, workspace_id)
             memory_context = build_memory_context(
                 workspace_id,
                 params.prompt,
@@ -580,6 +637,7 @@ def stream_chat_events(
                 memory_enabled=memory_enabled,
                 memory_mode=memory_mode,
                 folder_id=folder_id,
+                workspace_root=workspace_root,
                 yield_approval_wait=yield_approval_wait,
                 operator_capabilities=operator_capabilities,
             )
@@ -842,6 +900,9 @@ def create_app(
     app.add_middleware(OperatorAuthenticationMiddleware)
     if loopback_only:
         install_loopback_security(app)
+        from app.inference_desktop import router as inference_client_router
+
+        app.include_router(inference_client_router, prefix="/api/v1/inference-hosts")
     app.state.ready = False
     app.state.job_worker = None
     app.state.routine_scheduler = routine_scheduler
@@ -855,9 +916,11 @@ def create_app(
     @agent_router.post("/complete_text_new")
     def complete_text_new_agents(
         params: CompleteTextParams,
+        request: Request,
         operator: OperatorPrincipal = Depends(get_operator_principal),
     ) -> AgentCompletion:
         """Complete text using new agent architecture (LocalAgent/OnlineAgent)."""
+        authorize_requested_workspace_root(params, request)
         from app.models.user_settings import AgentConfigRequest
 
         # Create agent config overrides from params
@@ -886,8 +949,10 @@ def create_app(
     @agent_router.post("/complete_text")
     def complete_text_endpoint(
         params: CompleteTextParams,
+        request: Request,
         operator: OperatorPrincipal = Depends(get_operator_principal),
     ) -> AgentCompletion:
+        authorize_requested_workspace_root(params, request)
         return run_chat_completion(
             params,
             operator_capabilities=_operator_capabilities(operator),
@@ -896,8 +961,10 @@ def create_app(
     @agent_router.post("/complete_text_stream")
     async def complete_text_stream_endpoint(
         params: CompleteTextParams,
+        request: Request,
         operator: OperatorPrincipal = Depends(get_operator_principal),
     ):
+        await run_in_threadpool(authorize_requested_workspace_root, params, request)
         return StreamingResponse(
             async_stream_chat_completion(
                 params,
@@ -911,8 +978,10 @@ def create_app(
     async def update_chat_session_and_stream_complete_text(
         params: CompleteTextParams,
         session_id: int,
+        request: Request,
         operator: OperatorPrincipal = Depends(get_operator_principal),
     ):
+        await run_in_threadpool(authorize_requested_workspace_root, params, request)
         return StreamingResponse(
             async_stream_chat_completion(
                 params,
@@ -927,8 +996,10 @@ def create_app(
     def update_chat_session_and_complete_text(
         params: CompleteTextParams,
         session_id: int,
+        request: Request,
         operator: OperatorPrincipal = Depends(get_operator_principal),
     ):
+        authorize_requested_workspace_root(params, request)
         return run_chat_completion(
             params,
             chat_id=session_id,
@@ -971,6 +1042,31 @@ def create_app(
             "decision": params.decision,
         }
 
+    @agent_router.post("/runs/{run_id}/revert")
+    def revert_run_file_edits(
+        run_id: str,
+        params: FileRevertParams,
+        operator: OperatorPrincipal = Depends(_require_tool_operator),
+    ):
+        from app.services.file_revert_service import (
+            FileRevertConflictError,
+            file_revert_registry,
+        )
+
+        try:
+            return file_revert_registry.revert(
+                operator.workspace_id,
+                run_id,
+                call_id=params.call_id,
+                force=params.force,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except FileRevertConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
     @agent_router.post("/runs/{run_id}/instructions")
     def add_run_instruction(
         run_id: str,
@@ -1011,51 +1107,123 @@ def create_app(
 
     @agent_router.get("/tools")
     async def get_chat_tool_catalog(
+        chat_id: int | None = None,
         operator: OperatorPrincipal = Depends(_require_tool_operator),
     ):
+        from app.services.agent_permissions import load_agent_permissions
+
+        active_workspace_root, _source = workspace_root_registry.resolve_workspace_root(
+            operator.workspace_id, chat_id=chat_id
+        )
         context = ToolContext(
             workspace_id=operator.workspace_id,
-            chat_id=None,
+            chat_id=chat_id,
             run_id="catalog",
             operator_capabilities=_operator_capabilities(operator),
+            workspace_root=active_workspace_root,
         )
         catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
+        permissions = await run_in_threadpool(load_agent_permissions, operator.workspace_id)
         image_configuration = ImageGenerationAdapter()
+
+        def serialize_tool(tool):
+            available = chat_orchestrator.registry.is_enabled(tool) and (
+                tool.availability is None or tool.availability(context)
+            )
+            user_disabled = tool.name in permissions.disabled_tools
+            return {
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters_schema(),
+                "enabled": available and not user_disabled,
+                "available": available,
+                "user_disabled": user_disabled,
+                "enabled_by_default": tool.enabled_by_default,
+                "requires_approval": tool.requires_approval,
+                "requires_per_call_approval": tool.requires_per_call_approval,
+                "allows_standing_grant": tool.allows_standing_grant,
+                "side_effect": tool.side_effect,
+                "source_adapter": tool.source_adapter,
+                "semantic_tags": sorted(tool.semantic_tags),
+                "configuration": (
+                    {
+                        "kind": "environment",
+                        "provider": "OpenAI-compatible image API",
+                        "api_key_configured": bool(image_configuration.api_key),
+                        "base_url": image_configuration.base_url,
+                        "model": image_configuration.model,
+                        "environment_variables": {
+                            "api_key": "OPENAI_API_KEY",
+                            "base_url": "OPENAI_IMAGE_BASE_URL",
+                            "model": "OPENAI_IMAGE_MODEL",
+                        },
+                    }
+                    if tool.name == "image.generate"
+                    else None
+                ),
+            }
+
         return {
             "tools": [
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.parameters_schema(),
-                    "enabled": chat_orchestrator.registry.is_enabled(tool)
-                    and (tool.availability is None or tool.availability(context)),
-                    "enabled_by_default": tool.enabled_by_default,
-                    "requires_approval": tool.requires_approval,
-                    "requires_per_call_approval": tool.requires_per_call_approval,
-                    "allows_standing_grant": tool.allows_standing_grant,
-                    "side_effect": tool.side_effect,
-                    "source_adapter": tool.source_adapter,
-                    "semantic_tags": sorted(tool.semantic_tags),
-                    "configuration": (
-                        {
-                            "kind": "environment",
-                            "provider": "OpenAI-compatible image API",
-                            "api_key_configured": bool(image_configuration.api_key),
-                            "base_url": image_configuration.base_url,
-                            "model": image_configuration.model,
-                            "environment_variables": {
-                                "api_key": "OPENAI_API_KEY",
-                                "base_url": "OPENAI_IMAGE_BASE_URL",
-                                "model": "OPENAI_IMAGE_MODEL",
-                            },
-                        }
-                        if tool.name == "image.generate"
-                        else None
-                    ),
-                }
+                serialize_tool(tool)
                 for tool in catalog
                 if not tool.approval_exempt and tool.name not in UI_HIDDEN_TOOL_NAMES
             ]
+        }
+
+    @agent_router.put("/tools/{tool_name}")
+    async def toggle_chat_tool(
+        tool_name: str,
+        params: ToolToggleParams,
+        chat_id: int | None = None,
+        operator: OperatorPrincipal = Depends(_require_tools_manage_operator),
+    ):
+        from app.services.agent_permissions import set_tool_disabled
+
+        active_workspace_root, _source = workspace_root_registry.resolve_workspace_root(
+            operator.workspace_id, chat_id=chat_id
+        )
+        context = ToolContext(
+            workspace_id=operator.workspace_id,
+            chat_id=chat_id,
+            run_id="catalog",
+            workspace_root=active_workspace_root,
+        )
+        catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
+        tool = next(
+            (
+                candidate
+                for candidate in catalog
+                if candidate.name == tool_name
+                and not candidate.approval_exempt
+                and candidate.name not in UI_HIDDEN_TOOL_NAMES
+            ),
+            None,
+        )
+        if tool is None:
+            raise HTTPException(status_code=404, detail=f"Unknown tool: {tool_name}")
+
+        available = chat_orchestrator.registry.is_enabled(tool) and (
+            tool.availability is None or tool.availability(context)
+        )
+        try:
+            permissions = await run_in_threadpool(
+                set_tool_disabled,
+                operator.workspace_id,
+                tool.name,
+                disabled=not params.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        user_disabled = tool.name in permissions.disabled_tools
+        return {
+            "name": tool.name,
+            "enabled": available and not user_disabled,
+            "available": available,
+            "user_disabled": user_disabled,
         }
 
     @agent_router.post("/initialize_task_and_tick")
@@ -1101,10 +1269,12 @@ def create_app(
     app.include_router(memory_router, prefix="/api/v1/memory", tags=["memory"])
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
+    app.include_router(security_router, prefix="/api/v1/security", tags=["security"])
     from app.api.v1.endpoints.mcp_oauth import router as mcp_oauth_router
 
     app.include_router(mcp_oauth_router, prefix="/api/v1/mcp", tags=["mcp"])
     app.include_router(plugins_router, prefix="/api/v1/plugins", tags=["plugins"])
+    app.include_router(workspace_router, prefix="/api/v1/workspace", tags=["workspace"])
     app.include_router(
         provider_credentials_router,
         prefix="/api/v1/credentials",

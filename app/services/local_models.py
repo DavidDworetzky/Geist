@@ -37,6 +37,14 @@ from app.runtime_config import default_data_dir
 
 logger = logging.getLogger(__name__)
 
+
+def _resolve_hugging_face_token() -> str | None:
+    """Resolve a Hugging Face token from the credential store, falling back to env vars."""
+    from app.services.provider_credentials import ProviderCredentialService
+
+    return ProviderCredentialService.resolve_hugging_face_token()
+
+
 GGUF_MAGIC = b"GGUF"
 COPY_CHUNK_SIZE = 4 * 1024 * 1024
 DOWNLOAD_DISK_RESERVE_BYTES = 256 * 1024 * 1024
@@ -1590,7 +1598,7 @@ class LocalModelManager:
                     return None
                 return super().update(n)
 
-        token = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+        token = _resolve_hugging_face_token()
         snapshot_download(
             repo_id=component.repo_id,
             revision=component.revision,
@@ -1626,8 +1634,8 @@ class LocalModelManager:
             for marker in ("401", "403", "gated", "unauthorized", "forbidden")
         ):
             return (
-                "This gated model requires accepted Hugging Face access and an HF_TOKEN or "
-                "HUGGING_FACE_HUB_TOKEN. " + message
+                "This gated model requires accepted Hugging Face access and a configured "
+                "Hugging Face token in Settings (or HF_TOKEN / HUGGING_FACE_HUB_TOKEN). " + message
             )
         return message
 
@@ -1865,7 +1873,7 @@ class LocalModelManager:
         from huggingface_hub import snapshot_download
         from tqdm.auto import tqdm
 
-        token = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+        token = _resolve_hugging_face_token()
 
         class SnapshotProgress(tqdm):
             def __init__(self, *args, **kwargs):
@@ -1906,7 +1914,7 @@ class LocalModelManager:
             artifact.filename,
             revision=artifact.revision or "main",
         )
-        token = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+        token = _resolve_hugging_face_token()
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         offset = destination.stat().st_size if destination.exists() else 0
         if offset:

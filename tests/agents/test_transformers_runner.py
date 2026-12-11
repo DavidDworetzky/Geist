@@ -397,3 +397,29 @@ def test_multimodal_architecture_is_not_misrouted(config_cls, _tokenizer, _find_
     runner = TransformersRunner()
     with pytest.raises(ValueError, match="multimodal"):
         runner.load("some-org/multimodal-model", {"device": "cpu"})
+
+
+@patch("agents.architectures.transformers_runner.importlib.util.find_spec", return_value=None)
+@patch("agents.architectures.transformers_runner.AutoModelForCausalLM")
+@patch("agents.architectures.transformers_runner.AutoTokenizer")
+@patch("agents.architectures.transformers_runner.AutoConfig")
+def test_load_uses_hugging_face_token_from_credential_store(
+    config_cls, tokenizer_cls, model_cls, _find_spec, monkeypatch
+):
+    from app.services.provider_credentials import ProviderCredentialService
+
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr(
+        ProviderCredentialService,
+        "resolve_hugging_face_token",
+        staticmethod(lambda **_kwargs: "hf_stored_token"),
+    )
+    config_cls.from_pretrained.return_value = MagicMock(architectures=["Phi3ForCausalLM"])
+    tokenizer_cls.from_pretrained.return_value = _tokenizer()
+    model_cls.from_pretrained.return_value = _model()
+
+    TransformersRunner().load("microsoft/Phi-4-mini-instruct", {"device": "cpu"})
+
+    for loader in (config_cls, tokenizer_cls, model_cls):
+        assert loader.from_pretrained.call_args.kwargs["token"] == "hf_stored_token"
