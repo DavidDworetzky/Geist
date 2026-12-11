@@ -3,6 +3,7 @@ from app.models.database.agent_goal import AgentGoal
 from app.models.database.agent_preset import AgentPreset
 from app.models.database.agent_routine import AgentRoutine
 from app.models.database.agent_snapshot import AgentSnapshot
+from app.models.database.chat_collaboration import ChatArtifact, ChatParticipant
 from app.models.database.chat_session import ChatSession
 from app.models.database.file_upload import FileUpload
 from app.models.database.geist_user import GeistUser

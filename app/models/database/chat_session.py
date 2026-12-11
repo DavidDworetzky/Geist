@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -12,6 +13,19 @@ from app.models.database.encrypted_types import EncryptedString
 
 # Create logger for this module
 logger = logging.getLogger(__name__)
+_CHAT_WRITE_LOCKS_GUARD = threading.Lock()
+_CHAT_WRITE_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _chat_write_lock(session_id: int | None) -> threading.Lock:
+    """Return a per-chat lock so concurrent turns serialize history writes safely."""
+    key = int(session_id) if session_id is not None else -1
+    with _CHAT_WRITE_LOCKS_GUARD:
+        lock = _CHAT_WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CHAT_WRITE_LOCKS[key] = lock
+        return lock
 
 
 class ChatSession(Base):
@@ -117,12 +131,13 @@ def update_chat_history(
     memory_mode: str | None = None,
     folder_id: int | None = None,
     local_only_taint: bool | None = None,
+    author: dict[str, str] | None = None,
 ) -> ChatSession:
     """
     Method to update chat history by ID
     Adds a new user-AI message pair to the conversation
     """
-    with SessionLocal() as session:
+    with _chat_write_lock(session_id), SessionLocal() as session:
         chat_session = None
         if session_id:
             chat_session = session.query(ChatSession).filter_by(chat_session_id=session_id).first()
@@ -172,6 +187,8 @@ def update_chat_history(
             history_entry["status"] = status
         if orchestration:
             history_entry["orchestration"] = _serialize_chat_extension(orchestration)
+        if author:
+            history_entry["author"] = _serialize_chat_extension(author)
         current_history.append(history_entry)
 
         chat_session.chat_history = json.dumps(current_history)
