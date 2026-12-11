@@ -146,6 +146,28 @@ jest.mock('./Hooks/useChatMemory', () => ({
   }),
 }));
 
+jest.mock('./Hooks/useChatCollaboration', () => ({
+  __esModule: true,
+  default: () => ({
+    shared: false,
+    participants: [],
+    presence: [],
+    typingUsers: [],
+    activeRunId: null,
+    artifacts: [],
+    loading: false,
+    error: null,
+    refresh: jest.fn(),
+    inviteParticipant: jest.fn(),
+    revokeParticipant: jest.fn(),
+    sendTyping: jest.fn(),
+    createArtifact: jest.fn(),
+    updateArtifact: jest.fn(),
+    deleteArtifact: jest.fn(),
+    searchArtifacts: jest.fn(),
+  }),
+}));
+
 jest.mock('./Components/ChatTextArea', () => {
   const React = require('react');
   return {

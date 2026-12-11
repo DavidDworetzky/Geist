@@ -66,7 +66,7 @@ export interface OrchestrationState {
   completion_evidence?: string[];
   decomposition_warning?: string | null;
   waiting_question?: string | null;
-  instructions?: Array<{ id: string; text: string; status: string }>;
+  instructions?: UserInstruction[];
 }
 
 export interface CompleteTextResponse {
