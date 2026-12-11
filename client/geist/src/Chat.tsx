@@ -496,6 +496,7 @@ const Chat = () => {
       artifacts: completedTurn.artifacts,
       orchestration: completedTurn.orchestration,
       instructions: completedTurn.instructions,
+      generation_stats: completedTurn.generation_stats,
     };
     setChatHistory(previous => {
       const existingHistory = previous?.chatHistory ?? [];

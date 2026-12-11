@@ -174,6 +174,7 @@ export const chatStreamReducer = (
           started_at: action.startedAt ?? new Date().toISOString(),
           tool_calls: [],
           artifacts: [],
+          generation_stats: [],
         },
         completedTurn: null,
         loading: true,
@@ -297,6 +298,7 @@ export const chatStreamReducer = (
         artifacts: dedupeArtifacts(action.data.artifacts ?? []),
         orchestration: action.data.orchestration ?? state.activeTurn?.orchestration ?? null,
         instructions: action.data.instructions ?? state.activeTurn?.instructions ?? [],
+        generation_stats: action.data.generation_stats ?? [],
       };
       return {
         ...state,

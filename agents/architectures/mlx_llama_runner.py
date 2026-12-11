@@ -5,22 +5,25 @@ import logging
 import os
 import re
 import threading
+import time
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any, Protocol, TypeVar, cast
 
 from agents.model_load_errors import ModelMemoryError, is_mlx_memory_error
 from agents.models.llama_completion import LlamaCompletion
 from agents.models.tool_calling import (
     ChatMessage,
+    GenerationStats,
     ModelEvent,
     ModelRequestConfig,
     ModelTurn,
     ToolDefinition,
 )
 
-from .base_runner import BaseRunner, GenerationConfig
+from .base_runner import BaseRunner, GenerationConfig, RunnerCompletion
 
 
 logger = logging.getLogger(__name__)
@@ -288,9 +291,103 @@ class MLXLlamaRunner(BaseRunner):
         messages: list[dict[str, str | None]],
         generation_config: GenerationConfig,
     ) -> list[dict[str, str]]:
+        return self.complete_messages_with_stats(messages, generation_config).messages
+
+    def complete_messages_with_stats(
+        self,
+        messages: list[dict[str, str | None]],
+        generation_config: GenerationConfig,
+    ) -> RunnerCompletion:
         with self._claim_request():
-            backend = self._on_worker(self._apply_generation_config, generation_config)
-            return self._on_worker(backend.complete_messages, messages)
+            return self._on_worker(
+                self._complete_messages_with_stats,
+                messages,
+                generation_config,
+            )
+
+    def _complete_messages_with_stats(
+        self,
+        messages: list[dict[str, str | None]],
+        generation_config: GenerationConfig,
+    ) -> RunnerCompletion:
+        backend = self._apply_generation_config(generation_config)
+        started = time.perf_counter()
+        completed_messages = backend.complete_messages(messages)
+        total_seconds = time.perf_counter() - started
+        return RunnerCompletion(
+            completed_messages,
+            self._build_generation_stats(backend, total_seconds=total_seconds),
+        )
+
+    def _build_generation_stats(
+        self,
+        backend: _MLXBackend,
+        *,
+        total_seconds: float,
+        time_to_first_token: float | None = None,
+    ) -> GenerationStats:
+        raw_stats = getattr(backend, "last_stats", {})
+        stats = dict(raw_stats) if isinstance(raw_stats, dict) else {}
+        prompt_tokens = self._non_negative_int(stats.get("prompt_tokens")) or 0
+        completion_tokens = self._non_negative_int(stats.get("generation_tokens")) or 0
+        cached_prompt_tokens = self._non_negative_int(stats.get("cached_prompt_tokens"))
+        prompt_tps = self._positive_float(stats.get("prompt_tps"))
+        generation_tps = self._positive_float(stats.get("generation_tps"))
+        uncached_prompt_tokens = (
+            max(0, prompt_tokens - cached_prompt_tokens)
+            if cached_prompt_tokens is not None
+            else prompt_tokens
+        )
+        prompt_seconds = self._positive_float(stats.get("prefill_seconds")) or self._duration(
+            uncached_prompt_tokens, prompt_tps
+        )
+        generation_seconds = self._positive_float(stats.get("decode_seconds")) or self._duration(
+            completion_tokens, generation_tps
+        )
+        backend_name = (
+            "mlx-dflash"
+            if stats.get("implementation") == "mlx_dflash"
+            else ("mlx-lm" if self.implementation == "mlx_lm" else "mlx-manual")
+        )
+        return GenerationStats(
+            backend=backend_name,
+            model_id=self.model_id,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_prompt_tokens=cached_prompt_tokens,
+            prompt_seconds=prompt_seconds,
+            generation_seconds=generation_seconds,
+            total_seconds=total_seconds,
+            time_to_first_token=time_to_first_token,
+            prompt_tps=prompt_tps,
+            generation_tps=generation_tps,
+            completion_tps=self._rate(completion_tokens, total_seconds),
+            peak_memory_gb=self._positive_float(stats.get("peak_memory_gb")),
+        )
+
+    @staticmethod
+    def _non_negative_int(value: Any) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+            return None
+        return int(value)
+
+    @staticmethod
+    def _positive_float(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+            return None
+        return float(value)
+
+    @staticmethod
+    def _rate(token_count: int, seconds: float | None) -> float | None:
+        if token_count <= 0 or seconds is None or seconds <= 0:
+            return None
+        return token_count / seconds
+
+    @classmethod
+    def _duration(cls, token_count: int, rate: float | None) -> float | None:
+        if token_count <= 0 or rate is None:
+            return None
+        return token_count / rate
 
     def stream_model_turn(
         self,
@@ -336,20 +433,66 @@ class MLXLlamaRunner(BaseRunner):
         )
         native_stream = getattr(backend, "stream_model_turn", None)
         if callable(native_stream):
-            yield from native_stream(messages, tools, config)
+            started = time.perf_counter()
+            time_to_first_token: float | None = None
+            stream = native_stream(messages, tools, config)
+            try:
+                for event in stream:
+                    if (
+                        time_to_first_token is None
+                        and event.kind == "text_delta"
+                        and event.text
+                    ):
+                        time_to_first_token = time.perf_counter() - started
+                    if (
+                        event.kind == "turn_complete"
+                        and event.turn is not None
+                        and event.turn.generation_stats is None
+                    ):
+                        raw_stats = getattr(backend, "last_stats", None)
+                        if isinstance(raw_stats, dict) and raw_stats:
+                            total_seconds = time.perf_counter() - started
+                            yield ModelEvent.turn_complete(
+                                replace(
+                                    event.turn,
+                                    generation_stats=self._build_generation_stats(
+                                        backend,
+                                        total_seconds=total_seconds,
+                                        time_to_first_token=time_to_first_token,
+                                    ),
+                                )
+                            )
+                            continue
+                    yield event
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
             return
 
         structured_messages = [
             {"role": message.role, "content": message.content} for message in messages
         ]
-        completion = LlamaCompletion.from_dict(backend.complete_messages(structured_messages))
+        started = time.perf_counter()
+        completed_messages = backend.complete_messages(structured_messages)
+        total_seconds = time.perf_counter() - started
+        completion = LlamaCompletion.from_dict(completed_messages)
         text = next(
             (message.content for message in completion.messages if message.role == "assistant"),
             "",
         )
         if text:
             yield ModelEvent.text_delta(text)
-        yield ModelEvent.turn_complete(ModelTurn(text=text, finish_reason="stop"))
+        yield ModelEvent.turn_complete(
+            ModelTurn(
+                text=text,
+                finish_reason="stop",
+                generation_stats=self._build_generation_stats(
+                    backend,
+                    total_seconds=total_seconds,
+                ),
+            )
+        )
 
     def cleanup(self) -> None:
         # Model phase-out intentionally waits for the active stream to close;
