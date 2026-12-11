@@ -84,6 +84,49 @@ describe('useVoiceChat audio playback contract', () => {
     unmount();
   });
 
+  it('sends the chat memory settings so voice turns keep the chat private', async () => {
+    const { result, unmount } = renderHook(() => useVoiceChat({
+      ...live,
+      memorySettings: { memory_enabled: false, memory_mode: 'private', folder_id: 12 },
+    }));
+    await act(async () => { await result.current.startRecording(); });
+    const params = new URL(FakeWebSocket.instances[0].url).searchParams;
+    expect(params.get('memory_enabled')).toBe('false');
+    expect(params.get('memory_mode')).toBe('private');
+    expect(params.get('folder_id')).toBe('12');
+    unmount();
+  });
+
+  it('omits folder_id when the chat has no memory folder', async () => {
+    const { result, unmount } = renderHook(() => useVoiceChat({
+      ...live,
+      memorySettings: { memory_enabled: true, memory_mode: 'public', folder_id: null },
+    }));
+    await act(async () => { await result.current.startRecording(); });
+    const params = new URL(FakeWebSocket.instances[0].url).searchParams;
+    expect(params.get('memory_enabled')).toBe('true');
+    expect(params.get('memory_mode')).toBe('public');
+    expect(params.has('folder_id')).toBe(false);
+    unmount();
+  });
+
+  it('clears pending tool approvals when the voice socket closes', async () => {
+    const { result, unmount } = renderHook(() => useVoiceChat({ ...live }));
+    await act(async () => { await result.current.startRecording(); });
+    const socket = FakeWebSocket.instances[0];
+    await act(async () => {
+      await socket.onmessage?.({ data: JSON.stringify({
+        type: 'tool_approval_required',
+        run_id: 'run-1',
+        tool_call: { id: 'call-1', name: 'send_email', arguments: {}, status: 'awaiting_approval' },
+      }) } as MessageEvent);
+    });
+    expect(result.current.pipelineTools.toolCalls).toHaveLength(1);
+    act(() => socket.onclose?.({ code: 1006 } as CloseEvent));
+    expect(result.current.pipelineTools).toEqual({ runId: null, toolCalls: [] });
+    unmount();
+  });
+
   it('uses audio_start sample-rate metadata for streamed PCM playback', async () => {
     const { result, unmount } = renderHook(() => useVoiceChat({
       ...live,
