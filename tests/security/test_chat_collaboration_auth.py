@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -34,7 +34,7 @@ from app.services.chat_collaboration import (
 
 
 def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 @pytest.fixture
@@ -107,9 +107,7 @@ def test_share_disables_workspace_memory_and_authenticates_collaborator(collab_d
 
     with session_factory() as session:
         stored_chat = (
-            session.query(ChatSession)
-            .filter(ChatSession.chat_session_id == chat1_id)
-            .one()
+            session.query(ChatSession).filter(ChatSession.chat_session_id == chat1_id).one()
         )
         assert stored_chat.memory_enabled is False
 
@@ -170,9 +168,7 @@ def test_revoked_or_tampered_share_token_fails_closed(collab_db) -> None:
         )
     assert revoked_exc.value.status_code == 401
 
-    expired = mint_chat_share_token(
-        chat1_id, "pb_bob", participant.participant_id, ttl_seconds=60
-    )
+    expired = mint_chat_share_token(chat1_id, "pb_bob", participant.participant_id, ttl_seconds=60)
     assert verify_chat_share_token(expired) is not None
 
 
