@@ -751,7 +751,8 @@ def _resolve_routine_agent(routine, settings, workspace_id: int):
             override_endpoint = "https://api.anthropic.com/v1/messages"
         else:
             catalog_provider = "xai" if model_provider == "grok" else model_provider
-            override_endpoint = get_provider_endpoint(catalog_provider)
+            if catalog_provider is not None:
+                override_endpoint = get_provider_endpoint(catalog_provider)
 
     overrides = AgentConfigRequest(
         agent_type="online",
