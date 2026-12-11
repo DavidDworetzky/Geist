@@ -522,14 +522,16 @@ class LlamaMLX:
         # If any key file doesn't exist, pull them
         if not (os.path.exists(config_path) and weights and os.path.exists(tokenizer_path)):
             logger.info("Downloading model files from HuggingFace...")
-            token = os.environ.get("HUGGING_FACE_HUB_TOKEN") or os.environ.get("HF_TOKEN")
+            from app.services.local_models import get_local_model_manager
+            from app.services.provider_credentials import ProviderCredentialService
+
+            token = ProviderCredentialService.resolve_hugging_face_token()
             if not token:
                 raise ValueError(
-                    "HUGGING_FACE_HUB_TOKEN not found in environment variables. "
-                    "Set your token to download model from Hugging Face."
+                    "Hugging Face token not found in Settings or environment variables "
+                    "(HUGGING_FACE_HUB_TOKEN / HF_TOKEN). Set your token to download "
+                    "models from Hugging Face."
                 )
-
-            from app.services.local_models import get_local_model_manager
 
             get_local_model_manager().ensure_hugging_face_snapshot(
                 self.model_id,

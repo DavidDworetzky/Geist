@@ -1,0 +1,126 @@
+"""Console lifecycle for a dedicated inference host."""
+
+import asyncio
+import errno
+import ipaddress
+import json
+import sys
+import threading
+
+import uvicorn
+from zeroconf import Error as DiscoveryError
+
+from app.cli import _bind_socket, _serve_until_exit
+from app.inference_host import InferenceModel, create_inference_app
+from app.inference_pairing import (
+    Pairings,
+    add_pairing,
+    advertise,
+    ensure_identity,
+    ensure_private_dir,
+)
+from app.runtime_config import default_data_dir
+
+
+def run_host(args) -> int:
+    address = ipaddress.ip_address(args.host)
+    if address.is_unspecified or address.is_multicast or address.is_link_local:
+        raise ValueError("Choose a specific LAN or loopback interface address")
+    directory = default_data_dir() / "inference-host"
+    ensure_private_dir(directory)
+    with (directory / "host.lock").open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            raise ValueError("This profile is already hosting inference") from None
+        return serve(args, address, directory)
+
+
+def serve(args, address, directory) -> int:
+    identity, fingerprint = ensure_identity(directory)
+    pairings = Pairings(directory)
+    with _bind_socket(str(address), args.port) as listener:
+        port = listener.getsockname()[1]
+        model = InferenceModel(
+            args.model,
+            {
+                "llama_backend": args.llama_backend,
+                "llama_gpu_device_ids": args.llama_device,
+                "llama_allow_system_ram": args.allow_system_ram,
+            },
+        )
+        discovery = None
+        try:
+            app = create_inference_app(model, pairings.authorized)
+            add_pairing(app, pairings)
+            server = uvicorn.Server(
+                uvicorn.Config(
+                    app,
+                    ssl_certfile=str(identity),
+                    ssl_keyfile=str(identity),
+                    access_log=False,
+                    proxy_headers=False,
+                    log_level="critical",
+                    timeout_graceful_shutdown=2,
+                )
+            )
+
+            def controls():
+                for line in sys.stdin:
+                    parts = line.strip().split()
+                    if parts == ["stop"]:
+                        break
+                    try:
+                        if parts == ["status"]:
+                            print(
+                                json.dumps(
+                                    dict(pairings.inventory(), active=app.state.generating())
+                                ),
+                                flush=True,
+                            )
+                        elif len(parts) == 2 and parts[0] in ("approve", "revoke"):
+                            ok = pairings.decide(*parts)
+                            print(
+                                "Accepted" if ok else "Unknown or expired client code", flush=True
+                            )
+                    except Exception as error:
+                        print(json.dumps({"error": str(error)}), flush=True)
+                server.should_exit = True
+
+            def ready():
+                nonlocal discovery
+                if not address.is_loopback:
+                    try:
+                        discovery = advertise(str(address), port, fingerprint)
+                    except (OSError, DiscoveryError):
+                        print("LAN discovery unavailable; use the listening address.", flush=True)
+                print(
+                    json.dumps(
+                        {
+                            "event": "geist.inference.ready",
+                            "host": str(address),
+                            "port": port,
+                            "model": model.model_id,
+                            "fingerprint": fingerprint,
+                        }
+                    ),
+                    flush=True,
+                )
+                print("Commands: status, approve CLIENT_CODE, revoke CLIENT_CODE, stop", flush=True)
+                threading.Thread(target=controls, daemon=True).start()
+
+            return 0 if asyncio.run(_serve_until_exit(server, listener, ready)) else 1
+        finally:
+            if discovery is not None:
+                discovery.close()
+            model.close()
