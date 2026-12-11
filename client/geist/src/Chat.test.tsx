@@ -164,7 +164,7 @@ jest.mock('./Components/ChatTextArea', () => {
     default: React.forwardRef(({ chatHistory }: { chatHistory: unknown[] }, ref: React.Ref<HTMLDivElement>) => (
       <div ref={ref}>
         <span data-message-count={chatHistory.length}>Chat transcript</span>
-        {chatHistory.map((_, index) => <div key={index} className="chat-turn" data-index={index} />)}
+        {chatHistory.map((_, index) => <div key={index} className="chat-turn" data-index={index}><div className="chat-message-ai" /></div>)}
       </div>
     ))
   };
@@ -215,6 +215,31 @@ describe('Chat history panel', () => {
     mockLocalArtifactsError = null;
   });
 
+  it('opens a matching assistant message on an older page from a new chat', async () => {
+    const originalFetch = global.fetch;
+    const oldScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = jest.fn();
+    const history = Array.from({ length: 23 }, (_, i) => ({ user: String(i), ai: 'Answer' }));
+    global.fetch = jest.fn(async (url) => {
+      const body = String(url).endsWith('/search')
+        ? { matches: [{ chat_id: 77, turn_index: 1, role: 'ai', title: 'Old chat', snippet: 'shipment' }], before_chat_id: null }
+        : { total_messages: 23, chat_history: String(url).includes('page=2') ? history.slice(0, 3) : history.slice(3) };
+      return { ok: true, json: async () => body } as Response;
+    });
+    try {
+      render(<MemoryRouter initialEntries={['/chat']}><Routes>
+        <Route path="/chat" element={<Chat />} /><Route path="/chat/:chatId" element={<Chat />} />
+      </Routes></MemoryRouter>);
+      fireEvent.click(screen.getByRole('button', { name: 'Expand chat history' }));
+      fireEvent.change(screen.getByPlaceholderText('Search chats'), { target: { value: 'shipment' } });
+      fireEvent.click(await screen.findByRole('button', { name: /Old chat.*shipment/ }));
+      await waitFor(() => expect(document.activeElement?.parentElement).toHaveAttribute('data-index', '1'));
+      expect(document.activeElement).toHaveClass('chat-message-ai');
+    } finally {
+      global.fetch = originalFetch;
+      HTMLElement.prototype.scrollIntoView = oldScroll;
+    }
+  });
   it.each(['local', 'online'])('passes the saved %s runtime to the voice input', (agentType) => {
     mockUserSettings = { default_agent_type: agentType };
     render(<MemoryRouter initialEntries={['/chat']}><Chat /></MemoryRouter>);

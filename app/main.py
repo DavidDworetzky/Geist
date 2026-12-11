@@ -49,6 +49,7 @@ from app.environment import load_environment_dictionary
 from app.logging_redaction import install_log_redaction
 from app.loopback_security import install_loopback_security
 from app.models.completion import (
+    ChatSearchParams,
     CompleteTextParams,
     FileRevertParams,
     InitializeAgentParams,
@@ -62,6 +63,7 @@ from app.models.database.chat_session import (
     get_chat_history,
     get_paginated_chat_history,
     get_paginated_chat_sessions,
+    search_chat_messages,
 )
 from app.models.database.database import SessionLocal
 from app.models.database.geist_user import get_default_workspace
@@ -181,6 +183,7 @@ def get_or_create_agent(agent_type: AgentType):
     with _agent_cache_lock:
         if agent_type == AgentType.HTTPAGENT:
             from app.online_configuration import revision as signature
+
             previous = _agent_cache_signatures[agent_type]
             if previous is not None and signature != previous:
                 # Active requests retain their agent until completion. OnlineAgent
@@ -944,6 +947,17 @@ def create_app(
     async def get_chat_sessions():
         chat_sessions = get_all_chat_history()
         return chat_sessions
+
+    @agent_router.post("/chat_sessions/search")
+    def search_sessions(
+        params: ChatSearchParams,
+        operator: OperatorPrincipal = Depends(
+            require_operator_capability(OperatorCapability.WORKSPACE_READ)
+        ),
+    ):
+        return search_chat_messages(
+            operator.workspace_id, params.query, params.folder_id, params.before_chat_id
+        )
 
     @agent_router.get("/chat_sessions/paginated")
     async def get_paginated_sessions_endpoint(page: int = 1, page_size: int = 20):

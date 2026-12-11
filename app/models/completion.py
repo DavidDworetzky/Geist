@@ -36,6 +36,13 @@ class InitializeAgentParams(BaseModel):
     agent_type: str | None = None
 
 
+class ChatSearchParams(BaseModel):
+    before_chat_id: int | None = Field(default=None, gt=0)
+    model_config = ConfigDict(str_strip_whitespace=True)
+    query: str = Field(min_length=1, max_length=200)
+    folder_id: int | None = Field(default=None, gt=0)
+
+
 class ToolApprovalParams(BaseModel):
     call_id: str
     decision: Literal["approve", "session", "always", "deny"]
