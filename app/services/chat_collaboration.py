@@ -11,7 +11,7 @@ import os
 import secrets
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.models.database.chat_collaboration import ChatParticipant
@@ -21,8 +21,8 @@ from app.models.database.database import SessionLocal
 
 logger = logging.getLogger(__name__)
 
-SHARE_TOKEN_SCHEME = "GeistShare"
-SHARE_TOKEN_HEADER = "x-geist-share-token"
+SHARE_TOKEN_SCHEME = "GeistShare"  # nosec B105 -- public authentication scheme name
+SHARE_TOKEN_HEADER = "x-geist-share-token"  # nosec B105 -- public HTTP header name
 SHARE_TOKEN_SECRET_ENV = "GEIST_SHARE_TOKEN_SECRET"  # nosec B105
 DEFAULT_SHARE_TOKEN_TTL_SECONDS = 7 * 24 * 3600
 MAX_SHARE_TOKEN_TTL_SECONDS = 30 * 24 * 3600
@@ -45,7 +45,7 @@ _FALLBACK_SIGNING_KEY = secrets.token_bytes(32)
 
 
 def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _share_signing_key() -> bytes:
@@ -55,7 +55,7 @@ def _share_signing_key() -> bytes:
         return hashlib.sha256(explicit.strip().encode("utf-8")).digest()
     operator_token = os.getenv("GEIST_OPERATOR_TOKEN")
     if operator_token and operator_token.strip():
-        return hashlib.sha256(f"geist-share:{operator_token.strip()}".encode("utf-8")).digest()
+        return hashlib.sha256(f"geist-share:{operator_token.strip()}".encode()).digest()
     return _FALLBACK_SIGNING_KEY
 
 
@@ -96,9 +96,11 @@ class ChatParticipantInfo:
 
 
 def _participant_to_info(row: ChatParticipant) -> ChatParticipantInfo:
+    if row.participant_id is None or row.chat_session_id is None:
+        raise ValueError("Persisted chat participant is missing its database identity")
     return ChatParticipantInfo(
-        participant_id=int(row.participant_id),
-        chat_session_id=int(row.chat_session_id),
+        participant_id=row.participant_id,
+        chat_session_id=row.chat_session_id,
         pitchblend_sub=str(row.pitchblend_sub),
         display_name=str(row.display_name),
         role=str(row.role),
@@ -173,7 +175,7 @@ def verify_chat_share_token(token: str) -> VerifiedShareToken | None:
         chat_session_id=chat_id,
         pitchblend_sub=sub.strip(),
         participant_id=pid,
-        expires_at=datetime.fromtimestamp(exp, tz=timezone.utc),
+        expires_at=datetime.fromtimestamp(exp, tz=UTC),
     )
 
 

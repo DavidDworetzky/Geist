@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
@@ -19,7 +19,7 @@ from app.models.database.geist_user import GeistUser
 
 
 def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def test_collaboration_tables_registered_in_metadata() -> None:
@@ -106,11 +106,7 @@ def test_chat_artifact_persists_with_version_and_attribution(tmp_path) -> None:
         session.add(artifact)
         session.commit()
 
-        stored = (
-            session.query(ChatArtifact)
-            .filter(ChatArtifact.artifact_id == "art_test123")
-            .one()
-        )
+        stored = session.query(ChatArtifact).filter(ChatArtifact.artifact_id == "art_test123").one()
         assert stored.title == "Architecture Notes"
         assert stored.content_text == "# Notes\nShared draft"
         assert stored.version == 1
