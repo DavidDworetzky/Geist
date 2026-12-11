@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -17,13 +17,14 @@ from app.models.database.database import Base
 from app.models.database.geist_user import GeistUser
 from app.security import operator
 from app.security.middleware import OperatorAuthenticationMiddleware
+from app.security.operator import OPERATOR_AUTHENTICATION_SCHEME
 from app.services import chat_artifacts, chat_collaboration
 from app.services.chat_collaboration import SHARE_TOKEN_SCHEME
 from app.services.chat_orchestrator import RunControlRegistry
 
 
 def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 @pytest.fixture
@@ -34,7 +35,8 @@ def collab_api(tmp_path, monkeypatch):
     monkeypatch.setattr(chat_collaboration, "SessionLocal", session_factory)
     monkeypatch.setattr(chat_artifacts, "SessionLocal", session_factory)
     monkeypatch.setenv("GEIST_SHARE_TOKEN_SECRET", "api-test-share-secret-0123456789")
-    monkeypatch.delenv("GEIST_OPERATOR_TOKEN", raising=False)
+    operator_token = "o" * 43
+    monkeypatch.setenv("GEIST_OPERATOR_TOKEN", operator_token)
     monkeypatch.delenv("GEIST_OPERATOR_TOKEN_FILE", raising=False)
     monkeypatch.setattr(
         operator,
@@ -66,7 +68,10 @@ def collab_api(tmp_path, monkeypatch):
     app = FastAPI()
     app.add_middleware(OperatorAuthenticationMiddleware)
     app.include_router(chat_collaboration_router, prefix="/api/v1/chats")
-    client = TestClient(app)
+    client = TestClient(
+        app,
+        headers={"Authorization": f"{OPERATOR_AUTHENTICATION_SCHEME} {operator_token}"},
+    )
     return client, chat1_id, chat2_id
 
 

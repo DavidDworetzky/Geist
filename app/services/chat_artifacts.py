@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.models.database.chat_collaboration import ChatArtifact
@@ -31,7 +31,7 @@ _DEFAULT_MIME_BY_KIND: dict[str, str] = {
 
 
 def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class ArtifactVersionConflictError(RuntimeError):
@@ -73,9 +73,11 @@ class ChatArtifactRecord:
 
 
 def _to_record(row: ChatArtifact) -> ChatArtifactRecord:
+    if row.chat_session_id is None:
+        raise ValueError("Persisted chat artifact is missing its chat identity")
     return ChatArtifactRecord(
         artifact_id=str(row.artifact_id),
-        chat_session_id=int(row.chat_session_id),
+        chat_session_id=row.chat_session_id,
         title=str(row.title),
         kind=str(row.kind or "markdown"),
         mime_type=str(row.mime_type or "text/markdown"),
@@ -239,7 +241,9 @@ def update_chat_artifact(
         if mime_type is not None:
             cleaned_mime = mime_type.strip()
             if not cleaned_mime or len(cleaned_mime) > MAX_ARTIFACT_MIME_LENGTH:
-                raise ValueError(f"mime_type must be between 1 and {MAX_ARTIFACT_MIME_LENGTH} chars")
+                raise ValueError(
+                    f"mime_type must be between 1 and {MAX_ARTIFACT_MIME_LENGTH} chars"
+                )
             row.mime_type = cleaned_mime
         if content is not None:
             row.content_text = _normalize_content(content)

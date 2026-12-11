@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from agents.agent_type import AgentType
 from app.models.completion import CompleteTextParams
 from app.security.operator import (
     OperatorPrincipal,
@@ -56,7 +57,7 @@ class PresenceUpdateRequest(BaseModel):
 class CollaborativeTurnRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=200_000)
     instruction_id: str | None = Field(default=None, min_length=1, max_length=128)
-    agent_type: str | None = None
+    agent_type: AgentType | None = None
     max_tokens: int | None = None
     temperature: float | None = None
     top_p: float | None = None
@@ -357,10 +358,10 @@ def submit_collaborative_turn(
 
     completion_params = CompleteTextParams(
         prompt=payload.prompt,
-        agent_type=payload.agent_type,
-        max_tokens=payload.max_tokens,
-        temperature=payload.temperature,
-        top_p=payload.top_p,
+        agent_type=payload.agent_type or AgentType.LLAMA,
+        max_tokens=payload.max_tokens if payload.max_tokens is not None else 16,
+        temperature=payload.temperature if payload.temperature is not None else 1.0,
+        top_p=payload.top_p if payload.top_p is not None else 1.0,
         enable_tools=payload.enable_tools,
     )
     shared = principal.is_chat_scoped or is_chat_shared(chat_id)

@@ -9,8 +9,9 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -22,7 +23,7 @@ TYPING_TTL_SECONDS = 8.0
 
 
 def _utcnow_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 @dataclass(frozen=True)
@@ -124,13 +125,8 @@ class ChatEventBroker:
     @staticmethod
     def _fan_out(event: ChatCollabEvent, subscribers: list[_Subscriber]) -> None:
         for subscriber in subscribers:
-            try:
-                subscriber.loop.call_soon_threadsafe(
-                    _enqueue_drop_oldest, subscriber.queue, event
-                )
-            except RuntimeError:
-                # Subscriber event loop closed; cleanup happens on disconnect.
-                pass
+            with suppress(RuntimeError):
+                subscriber.loop.call_soon_threadsafe(_enqueue_drop_oldest, subscriber.queue, event)
 
     def publish(self, chat_id: int, event_type: str, payload: dict[str, Any]) -> ChatCollabEvent:
         """Publish an event to all subscribers of chat_id and store it in the replay buffer."""
@@ -245,7 +241,7 @@ class ChatEventBroker:
             while True:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=heartbeat_seconds)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     yield None
                     continue
                 if event.seq > last_sent_seq:
@@ -255,35 +251,29 @@ class ChatEventBroker:
             leave_event: ChatCollabEvent | None = None
             remaining: list[_Subscriber] = []
             with self._lock:
-                channel = self._channels.get(chat_id)
-                if channel is not None:
-                    channel.subscribers.pop(subscriber.subscriber_id, None)
+                disconnect_channel = self._channels.get(chat_id)
+                if disconnect_channel is not None:
+                    disconnect_channel.subscribers.pop(subscriber.subscriber_id, None)
                     still_connected = any(
                         s.participant_sub == participant_sub
-                        for s in channel.subscribers.values()
+                        for s in disconnect_channel.subscribers.values()
                     )
                     if not still_connected:
-                        channel.typing.pop(participant_sub, None)
-                    presence = self._presence_snapshot_unlocked(channel)
+                        disconnect_channel.typing.pop(participant_sub, None)
+                    presence = self._presence_snapshot_unlocked(disconnect_channel)
                     leave_event, remaining = self._publish_unlocked(
-                        channel, "presence", {"participants": presence}
+                        disconnect_channel, "presence", {"participants": presence}
                     )
             if leave_event is not None and remaining:
                 self._fan_out(leave_event, remaining)
 
 
-def _enqueue_drop_oldest(
-    queue: asyncio.Queue[ChatCollabEvent], event: ChatCollabEvent
-) -> None:
+def _enqueue_drop_oldest(queue: asyncio.Queue[ChatCollabEvent], event: ChatCollabEvent) -> None:
     if queue.full():
-        try:
+        with suppress(asyncio.QueueEmpty):
             queue.get_nowait()
-        except asyncio.QueueEmpty:
-            pass
-    try:
+    with suppress(asyncio.QueueFull):
         queue.put_nowait(event)
-    except asyncio.QueueFull:
-        pass
 
 
 chat_event_broker = ChatEventBroker()

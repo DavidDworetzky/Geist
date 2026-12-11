@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
@@ -23,11 +23,11 @@ from app.services.chat_artifacts import (
     update_chat_artifact,
 )
 from app.services.chat_collaboration import SHARED_CHAT_ALLOWED_TOOLS
-from app.services.tool_registry import create_default_tool_registry
+from app.services.tool_registry import build_default_tool_registry
 
 
 def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 @pytest.fixture
@@ -131,7 +131,7 @@ def test_artifact_search_ranks_title_and_extracts_snippets(artifacts_db) -> None
 
 def test_tool_registry_artifact_tools_and_shared_chat_ceiling(artifacts_db) -> None:
     chat1_id, _chat2_id = artifacts_db
-    registry = create_default_tool_registry()
+    registry = build_default_tool_registry()
 
     shared_context = ToolContext(
         workspace_id=1,
