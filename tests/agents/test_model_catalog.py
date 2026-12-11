@@ -374,6 +374,49 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_gpt63_astra_metadata_is_explicit_and_server_backed():
+    from agents.architectures.registry import get_models_for_provider
+
+    astra = get_model_spec("openai/gpt-6.3-astra")
+
+    assert astra.provider == "openrouter"
+    assert astra.backend == "openai_compatible"
+    assert astra.local is False
+    assert astra.family == "gpt"
+    assert astra.context_window == 1050000
+    assert astra.max_output_tokens == 128000
+    assert astra.parameter_count is None
+    assert astra.activated_parameters is None
+    assert astra.supports_vision is True
+    assert astra.supports_function_calling is True
+    assert astra.supports_reasoning is True
+    assert astra.supports_streaming is True
+    assert astra.recommended is True
+    assert astra.mandatory_reasoning_effort == "medium"
+    assert astra.unsupported_parameters == (
+        "n",
+        "temperature",
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "stop",
+    )
+    assert astra.aliases == ("openai/gpt-6.3-astra-20261211",)
+    assert resolve_request_spec(astra.aliases[0]) is astra
+    assert astra.performance_note is not None
+    assert "Amazon Bedrock" in astra.performance_note
+    assert "enforce OpenRouter ZDR" in astra.performance_note
+    assert get_provider_endpoint(astra.provider) == "https://openrouter.ai/api/v1"
+
+    api_model = next(
+        model
+        for model in get_models_for_provider("openrouter")
+        if model.id == "openai/gpt-6.3-astra"
+    )
+    assert api_model.to_dict()["backend"] == "openai_compatible"
+    assert api_model.to_dict()["supports_function_calling"] is True
+
+
 def test_openrouter_glm54_metadata_is_explicit_and_server_backed():
     glm = get_model_spec("z-ai/glm-5.4")
 
@@ -956,6 +999,8 @@ def test_existing_llama_id_preserves_optimized_runner():
         "anthropic/claude-haiku-5.5",
         "openai/gpt-6.1-terra",
         "openai/gpt-6.1-terra-20261026",
+        "openai/gpt-6.3-astra",
+        "openai/gpt-6.3-astra-20261211",
         "particle-ai/particle-1",
         "particle-ai/particle-1-20261027",
         "z-ai/glm-5.4",
@@ -1012,6 +1057,18 @@ def test_hosted_glm_infers_zai_endpoint():
     ["openai/gpt-6.1-terra", "openai/gpt-6.1-terra-20261026"],
 )
 def test_gpt61_terra_infers_openrouter_endpoint(model_id):
+    context = MagicMock()
+    with patch("agents.online_agent.OnlineAgent") as online_agent:
+        AgentFactory.create_agent("online", context, model=model_id)
+
+    assert online_agent.call_args.kwargs["base_url"] == "https://openrouter.ai/api/v1"
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    ["openai/gpt-6.3-astra", "openai/gpt-6.3-astra-20261211"],
+)
+def test_gpt63_astra_infers_openrouter_endpoint(model_id):
     context = MagicMock()
     with patch("agents.online_agent.OnlineAgent") as online_agent:
         AgentFactory.create_agent("online", context, model=model_id)
