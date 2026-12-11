@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import (
     Column,
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 def _utcnow_naive() -> datetime:
     """Return a naive UTC timestamp consistent with existing SQLAlchemy columns."""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class ChatParticipant(Base):

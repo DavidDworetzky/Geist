@@ -55,9 +55,8 @@ class OperatorPrincipal:
 
     @property
     def is_local_operator(self) -> bool:
-        return (
-            not self.is_chat_scoped
-            and (self.is_loopback or self.authentication_method == "local-token-file")
+        return not self.is_chat_scoped and (
+            self.is_loopback or self.authentication_method == "local-token-file"
         )
 
     @property
@@ -307,7 +306,7 @@ def _share_token_from_request(connection: HTTPConnection) -> str | None:
     """Extract an explicit GeistShare token from Authorization or X-Geist-Share-Token."""
     from app.services.chat_collaboration import SHARE_TOKEN_HEADER, SHARE_TOKEN_SCHEME
 
-    explicit_headers = [
+    explicit_headers: list[str] = [
         value.decode("latin-1").strip()
         for name, value in connection.scope.get("headers", [])
         if name.lower() == SHARE_TOKEN_HEADER.encode("ascii")
@@ -315,7 +314,7 @@ def _share_token_from_request(connection: HTTPConnection) -> str | None:
     if explicit_headers:
         return explicit_headers[0] if len(explicit_headers) == 1 else ""
 
-    authorization_headers = [
+    authorization_headers: list[str] = [
         value.decode("latin-1").strip()
         for name, value in connection.scope.get("headers", [])
         if name.lower() == b"authorization"
