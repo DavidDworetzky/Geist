@@ -28,6 +28,7 @@ The **See more…** badge beside **Model unavailable** in the composer reopens t
 dialog without changing the chat layout. Draft messages are retained.
 
 Geist is a local first, privacy first, voice enabled harness for AI agents.
+Geist progressively adapts to the user's machine and puts convenience first.
 
 # Roadmap
 1. Create core OODA architecture for AI Assistants using various LLM transformer architectures.
@@ -218,3 +219,7 @@ To run against PostgreSQL natively instead:
 ## Scripts 
 1. scripts/download_models.py - download models from huggingface.
 2. scripts/copy_weights.py - copy weights from desktop to /app/models/weights/. Used for weights that are not hosted on huggingface. 
+
+## Inference server mode
+
+Use a second machine's installed model from Geist, with LAN discovery and certificate pairing. See the [two-machine setup guide](docs/inference-server.md) for desktop and headless hosting.

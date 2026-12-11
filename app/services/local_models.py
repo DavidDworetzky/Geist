@@ -37,6 +37,14 @@ from app.runtime_config import default_data_dir
 
 logger = logging.getLogger(__name__)
 
+
+def _resolve_hugging_face_token() -> str | None:
+    """Resolve a Hugging Face token from the credential store, falling back to env vars."""
+    from app.services.provider_credentials import ProviderCredentialService
+
+    return ProviderCredentialService.resolve_hugging_face_token()
+
+
 GGUF_MAGIC = b"GGUF"
 COPY_CHUNK_SIZE = 4 * 1024 * 1024
 DOWNLOAD_DISK_RESERVE_BYTES = 256 * 1024 * 1024
@@ -266,6 +274,40 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
                 size_bytes=78_823_104,
                 sha256="cc86d36d821a27cdc1d4ef600a3e2b0dabe76e88fcc2a8652d9543134c07ef2d",
             ),
+        ),
+    ),
+    LocalModelArtifact(
+        id="whisper-large-v3-turbo-transformers",
+        model_id="openai/whisper-large-v3-turbo",
+        display_name="Whisper Large v3 Turbo (Local STT)",
+        format="snapshot",
+        backend="transformers_whisper",
+        runtime="transformers_whisper",
+        modality="stt",
+        repo_id="openai/whisper-large-v3-turbo",
+        revision="41f01f3fe87f28c78e2fbf8b568835947dd65ed9",
+        filename="snapshot",
+        size_bytes=1_620_000_000,
+        quantization="BF16/FP16",
+        license="MIT",
+        license_url="https://huggingface.co/openai/whisper-large-v3-turbo",
+        validation_profile="whisper_stt_transformers",
+        sample_rate=16_000,
+        primary_weight="model.safetensors",
+        primary_weight_size_bytes=1_617_824_864,
+        primary_weight_sha256="542566a422ae4f3fd23f1ba11add198fca01bbf82e66e6a2857b3f608b1eb9d1",
+        allow_patterns=(
+            "config.json",
+            "generation_config.json",
+            "preprocessor_config.json",
+            "tokenizer_config.json",
+            "tokenizer.json",
+            "vocab.json",
+            "merges.txt",
+            "normalizer.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "model.safetensors",
         ),
     ),
     LocalModelArtifact(
@@ -618,6 +660,21 @@ def local_artifact_runtime_status(artifact: LocalModelArtifact) -> tuple[bool, s
                 "GEIST_NEMO_SPEECH_HOME or GEIST_NEMO_SPEECH_LIBRARY."
             ),
         )
+    if artifact.runtime == "transformers_whisper":
+        required_modules = ["transformers", "torch"]
+        missing_modules = [
+            module for module in required_modules if importlib.util.find_spec(module) is None
+        ]
+        ready = not missing_modules
+        return (
+            ready,
+            None
+            if ready
+            else (
+                "Local Whisper STT requires transformers and torch; missing: "
+                + ", ".join(missing_modules)
+            ),
+        )
     return True, None
 
 
@@ -933,6 +990,40 @@ class LocalModelManager:
                     )
                 ):
                     raise ValueError("Managed Qwen TTS primary weight failed SHA-256 verification")
+        elif artifact.validation_profile == "whisper_stt_transformers":
+            whisper_required = (
+                "config.json",
+                "preprocessor_config.json",
+                "model.safetensors",
+            )
+            missing = [relative for relative in whisper_required if not (path / relative).is_file()]
+            if missing:
+                raise ValueError(
+                    "Managed local Whisper STT snapshot is incomplete: " + ", ".join(missing)
+                )
+            if not ((path / "tokenizer.json").is_file() or (path / "vocab.json").is_file()):
+                raise ValueError("Managed local Whisper STT snapshot is missing tokenizer files")
+            if artifact.primary_weight:
+                primary_weight = path / _safe_relative_path(artifact.primary_weight)
+                primary_size = primary_weight.stat().st_size
+                if (
+                    artifact.primary_weight_size_bytes is not None
+                    and primary_size != artifact.primary_weight_size_bytes
+                ):
+                    raise ValueError(
+                        "Managed local Whisper STT primary weight has an unexpected size"
+                    )
+                if (
+                    verify_weights
+                    and artifact.primary_weight_sha256
+                    and (
+                        _sha256_file(primary_weight).casefold()
+                        != artifact.primary_weight_sha256.casefold()
+                    )
+                ):
+                    raise ValueError(
+                        "Managed local Whisper STT primary weight failed SHA-256 verification"
+                    )
         else:
             if not (path / "config.json").is_file():
                 raise ValueError("Managed MLX snapshot is missing config.json")
@@ -1507,7 +1598,7 @@ class LocalModelManager:
                     return None
                 return super().update(n)
 
-        token = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+        token = _resolve_hugging_face_token()
         snapshot_download(
             repo_id=component.repo_id,
             revision=component.revision,
@@ -1543,8 +1634,8 @@ class LocalModelManager:
             for marker in ("401", "403", "gated", "unauthorized", "forbidden")
         ):
             return (
-                "This gated model requires accepted Hugging Face access and an HF_TOKEN or "
-                "HUGGING_FACE_HUB_TOKEN. " + message
+                "This gated model requires accepted Hugging Face access and a configured "
+                "Hugging Face token in Settings (or HF_TOKEN / HUGGING_FACE_HUB_TOKEN). " + message
             )
         return message
 
@@ -1782,7 +1873,7 @@ class LocalModelManager:
         from huggingface_hub import snapshot_download
         from tqdm.auto import tqdm
 
-        token = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+        token = _resolve_hugging_face_token()
 
         class SnapshotProgress(tqdm):
             def __init__(self, *args, **kwargs):
@@ -1823,7 +1914,7 @@ class LocalModelManager:
             artifact.filename,
             revision=artifact.revision or "main",
         )
-        token = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+        token = _resolve_hugging_face_token()
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         offset = destination.stat().st_size if destination.exists() else 0
         if offset:

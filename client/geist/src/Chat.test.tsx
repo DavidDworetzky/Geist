@@ -83,6 +83,17 @@ jest.mock('./Hooks/useUserSettings', () => ({
   default: () => ({ settings: mockUserSettings })
 }));
 
+jest.mock('./Hooks/useChatWorkspace', () => ({
+  __esModule: true,
+  default: () => ({
+    workspaceRoot: null,
+    workspaceFiles: [],
+    changeWorkspaceRoot: jest.fn(),
+    searchWorkspaceFiles: jest.fn(),
+    refreshWorkspaceFiles: jest.fn(),
+  })
+}));
+
 jest.mock('./Hooks/useLocalRuntimeReadiness', () => ({
   __esModule: true,
   default: () => ({

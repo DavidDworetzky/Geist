@@ -48,6 +48,7 @@ def _definition(
 
 
 def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.delenv("GEIST_ENABLED_CHAT_TOOLS", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -67,6 +68,8 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
         "workspace.search",
         "workspace.write_file",
         "workspace.edit_file",
+        "workspace.git_status",
+        "workspace.git_diff",
         "adapter.JobStatusAdapter.check_async_tool",
     }
     assert catalog["web.search"].enabled_by_default is True
@@ -94,6 +97,8 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
         "workspace.search",
         "workspace.write_file",
         "workspace.edit_file",
+        "workspace.git_status",
+        "workspace.git_diff",
     }
 
 
@@ -149,6 +154,7 @@ def test_markdown_list_paths_can_be_passed_directly_to_read(monkeypatch, tmp_pat
 
 
 def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv(
         "GEIST_ENABLED_CHAT_TOOLS",
@@ -173,6 +179,8 @@ def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
         "workspace.search",
         "workspace.write_file",
         "workspace.edit_file",
+        "workspace.git_status",
+        "workspace.git_diff",
     }
 
 
@@ -232,6 +240,7 @@ def test_unfinished_side_effect_mappings_are_not_registered(monkeypatch, tmp_pat
 
 
 def test_workspace_write_and_edit_tools_use_existing_approval_flow(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_WORKSPACE_ROOT", str(tmp_path))
     registry = build_default_tool_registry()
 

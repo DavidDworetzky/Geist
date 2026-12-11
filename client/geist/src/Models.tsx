@@ -71,7 +71,7 @@ export default function Models(): JSX.Element {
   const compatibleLocalArtifacts = localArtifacts.filter(artifact => artifact.supported !== false
     && (!artifact.modality || artifact.modality === 'llm'));
   const voiceArtifacts = localArtifacts.filter(artifact => artifact.supported !== false
-    && artifact.modality === 'tts');
+    && (artifact.modality === 'tts' || artifact.modality === 'stt'));
   const installingLocalArtifact = localArtifacts.find(isArtifactInstalling);
 
   useEffect(() => {
@@ -408,7 +408,11 @@ export default function Models(): JSX.Element {
                     <div className="model-table-row" key={artifact.id}>
                       <span>
                         <strong>{artifact.display_name}</strong>
-                        <small>{artifact.default_voice} · {artifact.sample_rate || 0} Hz</small>
+                        <small>
+                          {artifact.modality === 'stt'
+                            ? `Speech-to-text · ${artifact.sample_rate || 16000} Hz`
+                            : `${artifact.default_voice} · ${artifact.sample_rate || 0} Hz`}
+                        </small>
                         {artifact.license_url ? (
                           <small>
                             <a href={artifact.license_url} target="_blank" rel="noreferrer">
@@ -417,7 +421,13 @@ export default function Models(): JSX.Element {
                           </small>
                         ) : artifact.license ? <small>{artifact.license}</small> : null}
                       </span>
-                      <span>{artifact.runtime === 'mlx_audio' ? 'MLX Audio' : 'NeMo-Speech.cpp'}</span>
+                      <span>
+                        {artifact.runtime === 'mlx_audio'
+                          ? 'MLX Audio'
+                          : artifact.runtime === 'transformers_whisper'
+                            ? 'Transformers (Local)'
+                            : 'NeMo-Speech.cpp'}
+                      </span>
                       <span>
                         {artifact.status}
                         {busy && (

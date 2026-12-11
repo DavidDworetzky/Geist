@@ -5,6 +5,7 @@ import httpx
 import numpy as np
 
 from adapters.inert_adapter import InertAdapter
+from adapters.local_whisper_adapter import normalize_whisper_language
 
 
 TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions"
@@ -38,6 +39,7 @@ class WhisperAdapter(InertAdapter):
                 wav.setframerate(16000)
                 wav.writeframes(pcm.tobytes())
             encoded_audio = output.getvalue()
+        normalized_language = normalize_whisper_language(language)
         with io.BytesIO(encoded_audio) as audio_file:
             response = httpx.post(
                 TRANSCRIPTION_URL,
@@ -46,7 +48,7 @@ class WhisperAdapter(InertAdapter):
                 data={
                     "model": "whisper-1",
                     "response_format": "text",
-                    **({"language": language} if language else {}),
+                    **({"language": normalized_language} if normalized_language else {}),
                 },
                 timeout=60.0,
             )

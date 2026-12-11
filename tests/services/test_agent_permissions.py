@@ -152,12 +152,21 @@ def test_normalize_agent_permissions_canonicalizes():
     normalized = normalize_agent_permissions(
         {"mode": "require_approval", "always_allow": [" b.tool", "a.tool", "a.tool"], "junk": 1}
     )
-    assert normalized == {"mode": "require_approval", "always_allow": ["a.tool", "b.tool"]}
+    assert normalized == {
+        "mode": "require_approval",
+        "always_allow": ["a.tool", "b.tool"],
+    }
 
 
 def test_normalize_agent_permissions_defaults_and_errors():
-    assert normalize_agent_permissions(None) == {"mode": "default", "always_allow": []}
-    assert normalize_agent_permissions({}) == {"mode": "default", "always_allow": []}
+    assert normalize_agent_permissions(None) == {
+        "mode": "default",
+        "always_allow": [],
+    }
+    assert normalize_agent_permissions({}) == {
+        "mode": "default",
+        "always_allow": [],
+    }
     with pytest.raises(ValueError):
         normalize_agent_permissions({"mode": "yolo"})
     with pytest.raises(ValueError):
@@ -199,7 +208,16 @@ def test_normalizer_bounds_stored_and_submitted_allowlists(names):
 
 
 @pytest.mark.parametrize(
-    "raw", [None, {"mode": "unknown"}, {"always_allow": [" "]}, {"always_allow": ["x" * 257]}]
+    "raw",
+    [
+        None,
+        {"mode": "unknown"},
+        {"always_allow": [" "]},
+        {"always_allow": ["x" * 257]},
+        {"disabled_tools": "terminal.run"},
+        {"disabled_tools": [" "]},
+        {"disabled_tools": ["x" * 257]},
+    ],
 )
 def test_settings_response_permissions_fall_back_safely(raw):
     from app.services.user_settings_service import _permissions_from_stored
@@ -207,13 +225,56 @@ def test_settings_response_permissions_fall_back_safely(raw):
     result = _permissions_from_stored(raw)
     assert result.mode == "default"
     assert result.always_allow == []
+    assert result.disabled_tools == []
 
 
 def test_settings_response_canonicalizes_saved_grants():
     from app.services.user_settings_service import _permissions_from_stored
 
-    result = _permissions_from_stored({"always_allow": [" web.search ", "web.search"]})
+    result = _permissions_from_stored(
+        {
+            "always_allow": [" web.search ", "web.search"],
+            "disabled_tools": [" terminal.run ", "terminal.run"],
+        }
+    )
     assert result.always_allow == ["web.search"]
+    assert result.disabled_tools == ["terminal.run"]
+
+
+def test_normalizer_preserves_and_validates_disabled_tools():
+    normalized = normalize_agent_permissions(
+        {
+            "mode": "default",
+            "always_allow": ["web.search"],
+            "disabled_tools": ["terminal.run", " terminal.run "],
+        }
+    )
+    assert normalized == {
+        "mode": "default",
+        "always_allow": ["web.search"],
+        "disabled_tools": ["terminal.run"],
+    }
+    with pytest.raises(ValueError, match="disabled_tools"):
+        normalize_agent_permissions({"disabled_tools": "terminal.run"})
+    with pytest.raises(ValueError, match="disabled_tools"):
+        normalize_agent_permissions({"disabled_tools": [" "]})
+
+
+def test_disabled_tool_is_excluded_and_blocked_at_execution():
+    handler = Mock(return_value=ToolExecutionOutput(content="ran"))
+    registry = ToolRegistry()
+    registry.register(_definition("terminal.run", handler, requires_approval=False))
+    context = ToolContext(
+        workspace_id=1,
+        chat_id=1,
+        run_id="run-disabled",
+        disabled_tools=frozenset({"terminal.run"}),
+    )
+    assert registry.definitions_for_context(context) == []
+    result = registry.execute(ToolCall.create("terminal.run", {"query": "ls"}), context)
+    assert result.status == "failed"
+    assert result.error == "tool_disabled"
+    handler.assert_not_called()
 
 
 def test_unknown_runtime_mode_cannot_auto_approve_side_effects():

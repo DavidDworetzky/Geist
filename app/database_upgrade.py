@@ -191,6 +191,7 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
         ("mcp_server", name)
         for name in (
             "working_directory",
+            "managed_email",
             "connector_kind",
             "account_label",
             "trusted",
@@ -199,6 +200,7 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
             "max_writes_per_hour",
         )
     )
+    missing_tables.discard("mcp_security_policy")
     oauth_missing = OAUTH_TABLE in missing_tables
     missing_tables.discard(OAUTH_TABLE)
     missing_tables.discard("provider_credential")

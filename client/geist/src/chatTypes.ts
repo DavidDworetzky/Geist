@@ -6,6 +6,17 @@ export type ToolCallStatus =
   | 'failed'
   | 'cancelled';
 
+export interface ToolCallPreview {
+  path?: string | null;
+  diff?: string;
+  diff_truncated?: boolean;
+  before_sha256?: string | null;
+  after_sha256?: string | null;
+  existed_before?: boolean;
+  revertible?: boolean;
+  error?: string;
+}
+
 export interface ToolCallResult {
   id: string;
   name: string;
@@ -17,6 +28,8 @@ export interface ToolCallResult {
   result_summary?: string;
   artifact_ids?: string[];
   error?: string;
+  preview?: ToolCallPreview | null;
+  blocked_content_id?: string;
 }
 
 export interface WorkArtifact {
