@@ -216,6 +216,8 @@ class TestOnlineAgentInitialization:
             "anthropic/claude-haiku-5.5",
             "openai/gpt-6.1-terra",
             "openai/gpt-6.1-terra-20261026",
+            "openai/gpt-6.3-astra",
+            "openai/gpt-6.3-astra-20261211",
             "particle-ai/particle-1",
             "z-ai/glm-5.4",
             "z-ai/glm-5.4-20261202",
@@ -340,6 +342,8 @@ class TestOnlineAgentAPIRequests:
         [
             ("x-ai/grok-4.6", "high"),
             ("x-ai/grok-4.7", "high"),
+            ("openai/gpt-6.3-astra", "medium"),
+            ("openai/gpt-6.3-astra-20261211", "medium"),
             ("meta/muse-spark-1.2-contributor", "medium"),
             ("meta/muse-wonder", "medium"),
             ("meta/muse-spark-1.3-contributor", "medium"),
@@ -376,6 +380,8 @@ class TestOnlineAgentAPIRequests:
                 payload = mock_post.call_args.kwargs["json"]
                 if model_id in {
                     "x-ai/grok-4.7",
+                    "openai/gpt-6.3-astra",
+                    "openai/gpt-6.3-astra-20261211",
                     "meta/muse-wonder",
                     "meta/muse-spark-1.3-contributor",
                 }:
@@ -387,6 +393,51 @@ class TestOnlineAgentAPIRequests:
                 assert "stop" not in payload
                 assert payload["tools"][0]["function"]["name"] == "lookup"
                 assert payload["reasoning"] == {"effort": reasoning_effort}
+
+    def test_gpt63_astra_removes_sampling_defaults_and_keeps_native_tools(self):
+        context = create_mock_agent_context()
+        agent = OnlineAgent(
+            agent_context=context,
+            base_url="https://openrouter.ai/api/v1",
+            model="openai/gpt-6.3-astra",
+            api_key="test-openrouter-key",
+        )
+
+        with patch.object(agent.client, "post") as mock_post:
+            mock_response = Mock(status_code=200)
+            mock_response.json.return_value = OPENAI_RESPONSE
+            mock_post.return_value = mock_response
+
+            agent._make_request(
+                {
+                    "model": "openai/gpt-6.3-astra",
+                    "messages": [{"role": "user", "content": "Test prompt"}],
+                    "n": 2,
+                    "temperature": 0.7,
+                    "top_p": 0.9,
+                    "frequency_penalty": 0.5,
+                    "presence_penalty": 0.5,
+                    "stop": "END",
+                    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                    "tool_choice": "auto",
+                    "response_format": {"type": "json_object"},
+                }
+            )
+
+            payload = mock_post.call_args.kwargs["json"]
+            for parameter in (
+                "n",
+                "temperature",
+                "top_p",
+                "frequency_penalty",
+                "presence_penalty",
+                "stop",
+            ):
+                assert parameter not in payload
+            assert payload["tools"][0]["function"]["name"] == "lookup"
+            assert payload["tool_choice"] == "auto"
+            assert payload["response_format"] == {"type": "json_object"}
+            assert payload["reasoning"] == {"effort": "medium"}
 
     def test_muse_spark_13_contributor_omits_unsupported_n_and_keeps_tools(self):
         context = create_mock_agent_context()

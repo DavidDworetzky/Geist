@@ -493,6 +493,36 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "openai/gpt-6.3-astra",
+        "GPT-6.3 Astra",
+        "gpt",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1050000,
+        max_output_tokens=128000,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=(
+            "n",
+            "temperature",
+            "top_p",
+            "frequency_penalty",
+            "presence_penalty",
+            "stop",
+        ),
+        mandatory_reasoning_effort="medium",
+        aliases=("openai/gpt-6.3-astra-20261211",),
+        local=False,
+        performance_note=(
+            "Frontier OpenRouter route with mandatory reasoning, native tools, and "
+            "structured output. OpenAI routes retain prompts; enforce OpenRouter ZDR "
+            "to select the Amazon Bedrock route before sending confidential workloads."
+        ),
+    ),
+    ModelSpec(
         "openai/gpt-6.1-terra",
         "GPT-6.1 Terra",
         "gpt",
