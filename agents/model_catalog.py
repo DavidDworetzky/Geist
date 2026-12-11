@@ -696,6 +696,21 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note="Server-only baseline; the official repository is hundreds of GB.",
     ),
     ModelSpec(
+        "k3",
+        "Kimi K3",
+        "kimi",
+        provider="moonshot",
+        backend="openai_compatible",
+        context_window=1048576,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        local=False,
+        performance_note="Hosted through Moonshot AI's OpenAI-compatible API.",
+    ),
+    ModelSpec(
         "glm-5.2",
         "GLM 5.2",
         "glm",
@@ -1183,6 +1198,8 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
     # trillion-parameter load.
     if "qwen3.8-max" in value:
         return get_model_spec("qwen/qwen3.8-max")
+    if "moonshotai/kimi-k3" in value:
+        return get_model_spec("k3")
     if "moonshotai/kimi-k2" in value:
         return get_model_spec("kimi-k2.5")
     if "zai-org/glm-5" in value:
