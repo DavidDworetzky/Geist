@@ -13,7 +13,7 @@ Gemini 3.8 Flash is available only as a hosted API model. Kimi K2.5, GLM 4.7
 Flash/5.2, full DeepSeek R1, Llama 70B, Qwen 72B, Mixtral 8x7B, gpt-oss 120B,
 and OpenRouter's GPT-6.1 Terra, Ling 3.1 Flash, Inception Mercury 3, Fireworks
 Ember-1, Claude Opus 5.5, Claude Sonnet 5.5, Claude Haiku 5.5, GLM 5.4, GLM 5.3 Flash,
-Grok 4.6/4.7, Qwen 3.8 Flash, and DeepSeek V4.1 Flash routes are also
+Grok 4.6/4.7, Muse Ember 1.1, Qwen 3.8 Flash, and DeepSeek V4.1 Flash routes are also
 intentionally server-backed. OpenRouter's IBM Granite 4.2 8B route is also
 hosted-only even though IBM publishes separate open weights. For models with
 published weights, their total resident weights make an in-process laptop load
@@ -67,6 +67,49 @@ unpaid and paid usage. Unpaid-service prompts and responses may be used to
 improve Google products and may be processed by human reviewers; do not send
 confidential data through unpaid quota. Paid-service prompts and responses are
 not used for product improvement, though limited safety logging still applies.
+
+## OpenRouter-hosted Muse Ember 1.1
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`meta/muse-ember-1.1:free`. OpenRouter added this versioned route on December
+8, 2026. It accepts text, images, video, files such as PDFs, and audio, and
+returns text. The route advertises a 1,048,576-token context window, 524,288-
+token routed output limit, mandatory reasoning, streaming, native tools with
+automatic tool choice, and JSON-schema structured output. Geist's generic
+message contract currently uses text, images, and native tools; it does not yet
+expose provider-native audio, video, or file input.
+
+The live contract accepts temperature and `top_p`, but omits `n`, frequency
+penalty, presence penalty, and stop. Meta documents reasoning effort from
+`minimal` through `max`, defaulting to `max`; Geist supplies `max` when a caller
+does not select an effort. It removes the four unsupported generic defaults
+while preserving tools, tool choice, structured output, and caller-selected
+reasoning. The route is currently free and rate-limited. Meta says its direct
+free period ends December 15, 2026, so re-check OpenRouter availability and
+pricing before depending on the `:free` route in production.
+
+Independent evidence reported through Meta's documented methodology includes
+an Artificial Analysis Intelligence Index of 41, Terminal-Bench 4.1-AA of
+54.0, Coding Agent Index-AA of 46, and FrontierCode 2.0.1-AA of 29.7. Vals
+Index v2.2 reports 61.7. Meta's provider-run results and its
+[December 8 release](https://research.meta.ai/blog/muse-ember-1-1) position the
+model as an efficient execution model for high-volume coding, tool use, and
+document work rather than a frontier planner. The
+[evaluation methodology](https://research.meta.ai/static/muse-ember-1-1-evaluation-methodology)
+identifies independent result sources and limitations. A December 10
+[OpenCode coding test](https://honestaireview.hashnode.dev/muse-ember-1-1-tested-is-it-better-than-deepseek-v4-1-flash-and-claude-for-coding)
+reported strong speed and task completion, while a December 10
+[game-logic run](https://www.youtube.com/watch?v=g1QFRDDClqw) reported repeated
+early stopping. These are community reports, not controlled evidence, so
+qualify the model on Geist workflows before broad default use.
+
+The [live OpenRouter page](https://openrouter.ai/meta/muse-ember-1.1:free)
+lists Google Vertex and Meta routes. OpenRouter's
+[provider registry](https://openrouter.ai/providers) lists Google Vertex as
+no-training and zero retention, while Meta retains requests for 30 days. The
+Google route is ZDR-eligible; default routing can use the retaining Meta route.
+Enforce Geist's strict OpenRouter ZDR policy before sending confidential data.
+The model is not currently available through EU in-region routing.
 
 ## OpenRouter-hosted GPT-6.1 Terra
 

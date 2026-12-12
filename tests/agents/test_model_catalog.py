@@ -374,6 +374,46 @@ def test_openrouter_gpt61_terra_metadata_is_explicit_and_server_backed():
     assert get_provider_endpoint(terra.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_muse_ember_11_metadata_is_explicit_and_server_backed():
+    from agents.architectures.registry import get_models_for_provider
+
+    ember = get_model_spec("meta/muse-ember-1.1:free")
+
+    assert ember is not None
+    assert ember.provider == "openrouter"
+    assert ember.backend == "openai_compatible"
+    assert ember.local is False
+    assert ember.family == "muse"
+    assert ember.context_window == 1048576
+    assert ember.max_output_tokens == 524288
+    assert ember.parameter_count is None
+    assert ember.activated_parameters is None
+    assert ember.supports_vision is True
+    assert ember.supports_function_calling is True
+    assert ember.supports_reasoning is True
+    assert ember.supports_streaming is True
+    assert ember.recommended is True
+    assert ember.mandatory_reasoning_effort == "max"
+    assert ember.unsupported_parameters == (
+        "n",
+        "frequency_penalty",
+        "presence_penalty",
+        "stop",
+    )
+    assert ember.performance_note is not None
+    assert "Google Vertex is zero retention" in ember.performance_note
+    assert "enforce OpenRouter ZDR" in ember.performance_note
+    assert get_provider_endpoint(ember.provider) == "https://openrouter.ai/api/v1"
+
+    api_model = next(
+        model
+        for model in get_models_for_provider("openrouter")
+        if model.id == "meta/muse-ember-1.1:free"
+    )
+    assert api_model.to_dict()["backend"] == "openai_compatible"
+    assert api_model.to_dict()["supports_function_calling"] is True
+
+
 def test_openrouter_glm54_metadata_is_explicit_and_server_backed():
     glm = get_model_spec("z-ai/glm-5.4")
 
@@ -977,6 +1017,7 @@ def test_existing_llama_id_preserves_optimized_runner():
         "tencent/hy4-preview",
         "z-ai/glm-5.3-flash",
         "meta/muse-spark-1.2-contributor",
+        "meta/muse-ember-1.1:free",
         "meta/muse-wonder",
         "meta/muse-spark-open",
         "meta/muse-spark-1.3-contributor",
@@ -1067,6 +1108,7 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "tencent/hy4-preview",
         "z-ai/glm-5.3-flash",
         "meta/muse-spark-1.2-contributor",
+        "meta/muse-ember-1.1:free",
         "meta/muse-wonder",
         "meta/muse-spark-open",
         "meta/muse-spark-1.3-contributor",
