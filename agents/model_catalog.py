@@ -996,6 +996,30 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "meta/muse-ember-1.1:free",
+        "Muse Ember 1.1 (Free)",
+        "muse",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=524288,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n", "frequency_penalty", "presence_penalty", "stop"),
+        mandatory_reasoning_effort="max",
+        local=False,
+        performance_note=(
+            "Versioned promotional OpenRouter route for fast, high-volume agent work "
+            "with mandatory reasoning, native tools, and structured output. Google "
+            "Vertex is zero retention while Meta retains requests for 30 days; enforce "
+            "OpenRouter ZDR before confidential workloads and re-check availability "
+            "after the December 15, 2026 free period."
+        ),
+    ),
+    ModelSpec(
         "meta/muse-spark-1.2-contributor",
         "Muse Spark 1.2 Contributor",
         "muse",
