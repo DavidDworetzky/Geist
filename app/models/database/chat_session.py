@@ -1,9 +1,9 @@
 import json
 import logging
-import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
 
@@ -158,7 +158,12 @@ def update_chat_history(
 
         # Add new message pair. Extra fields are optional so older chat history
         # records and clients that only read user/ai remain compatible.
-        history_entry = {"user": new_user_message, "ai": new_ai_message}
+        history_entry: dict[str, Any] = {
+            "user": new_user_message,
+            "ai": new_ai_message,
+            "turn_id": uuid4().hex,
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
         if instructions:
             history_entry["instructions"] = _serialize_chat_extension(instructions)
         if tool_calls:
@@ -307,59 +312,6 @@ def get_all_chat_history() -> list[ChatHistory]:
             )
             for chat_session in chat_sessions
         ]
-
-
-def search_chat_messages(
-    workspace_id: int, query: str, folder_id: int | None, before_chat_id: int | None
-) -> dict:
-    pattern = re.compile(re.escape(query), re.IGNORECASE)
-    matches = []
-    with SessionLocal() as session:
-        rows = session.query(ChatSession).filter_by(user_id=workspace_id)
-        if folder_id is not None:
-            rows = rows.filter_by(folder_id=folder_id)
-        if before_chat_id is not None:
-            rows = rows.filter(ChatSession.chat_session_id < before_chat_id)
-        ordered = rows.order_by(ChatSession.chat_session_id.desc()).limit(32)
-        count = 0
-        last_id = None
-        for row in ordered.yield_per(4):
-            count += 1
-            last_id = row.chat_session_id
-            try:
-                history = json.loads(row.chat_history or "[]")
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(history, list) or not history:
-                continue
-            first = history[0]
-            prompt = first.get("user") if isinstance(first, dict) else None
-            title = " ".join(prompt.split()[:6]) if isinstance(prompt, str) else ""
-            for index in reversed(range(len(history))):
-                if not isinstance(history[index], dict):
-                    continue
-                for role in ("user", "ai"):
-                    message = history[index].get(role)
-                    if not isinstance(message, str):
-                        continue
-                    match = pattern.search(message)
-                    if match:
-                        start = max(0, match.start() - 40)
-                        end = min(len(message), match.end() + 60)
-                        matches.append(
-                            {
-                                "chat_id": row.chat_session_id,
-                                "turn_index": index,
-                                "role": role,
-                                "title": title,
-                                "snippet": ("…" if start else "")
-                                + message[start:end]
-                                + ("…" if end < len(message) else ""),
-                            }
-                        )
-                        if len(matches) == 50:
-                            return {"matches": matches, "before_chat_id": None}
-    return {"matches": matches, "before_chat_id": last_id if count == 32 else None}
 
 
 def get_paginated_chat_sessions(page: int = 1, page_size: int = 20) -> list[ChatHistory]:

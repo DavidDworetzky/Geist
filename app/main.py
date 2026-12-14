@@ -49,7 +49,6 @@ from app.environment import load_environment_dictionary
 from app.logging_redaction import install_log_redaction
 from app.loopback_security import install_loopback_security
 from app.models.completion import (
-    ChatSearchParams,
     CompleteTextParams,
     FileRevertParams,
     InitializeAgentParams,
@@ -63,7 +62,6 @@ from app.models.database.chat_session import (
     get_chat_history,
     get_paginated_chat_history,
     get_paginated_chat_sessions,
-    search_chat_messages,
 )
 from app.models.database.database import SessionLocal
 from app.models.database.geist_user import get_default_workspace
@@ -71,6 +69,7 @@ from app.models.database.mcp_security_policy import get_or_create_mcp_security_p
 from app.models.database.memory import MemoryFolder
 from app.models.user_settings import AgentConfigRequest, AgentFactoryConfig
 from app.runtime_config import application_version
+from app.schemas.conversation_search import ChatSearchParams, SearchPage
 from app.security.middleware import OperatorAuthenticationMiddleware
 from app.security.operator import (
     OperatorCapability,
@@ -79,6 +78,7 @@ from app.security.operator import (
     require_operator_capability,
 )
 from app.services.chat_orchestrator import ChatOrchestrator, ChatStreamEvent, RunControlRegistry
+from app.services.conversation_search import search_chat_messages
 from app.services.goal_runtime import DatabaseGoalStore, GoalRuntimeRegistry
 from app.services.job_queue import start_worker, stop_worker
 from app.services.mcp_tool_source import get_mcp_tool_source
@@ -954,10 +954,8 @@ def create_app(
         operator: OperatorPrincipal = Depends(
             require_operator_capability(OperatorCapability.WORKSPACE_READ)
         ),
-    ):
-        return search_chat_messages(
-            operator.workspace_id, params.query, params.folder_id, params.before_chat_id
-        )
+    ) -> SearchPage:
+        return search_chat_messages(operator.workspace_id, params)
 
     @agent_router.get("/chat_sessions/paginated")
     async def get_paginated_sessions_endpoint(page: int = 1, page_size: int = 20):

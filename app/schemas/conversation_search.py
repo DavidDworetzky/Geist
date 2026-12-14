@@ -1,0 +1,49 @@
+from datetime import date, datetime
+from typing import Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class SearchParams(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    query: str = Field(min_length=1, max_length=200)
+    before_chat_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    date_from: date | None = None
+    date_to: date | None = None
+
+    @model_validator(mode="after")
+    def check_range(self) -> Self:
+        if self.date_from and self.date_to and self.date_from > self.date_to:
+            raise ValueError("date_from must not exceed date_to")
+        return self
+
+
+class ChatSearchParams(SearchParams):
+    folder_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+
+
+class RecallParams(SearchParams):
+    limit: int = Field(default=5, ge=1, le=10)
+    match: Literal["keywords", "phrase"] = "keywords"
+
+
+class SourceLocation(BaseModel):
+    chat_id: int
+    turn_index: int
+    role: Literal["user", "ai"]
+    local_only: bool
+
+
+class MessageMatch(SourceLocation):
+    title: str
+    snippet: str
+    source_id: str
+    timestamp: datetime | None
+
+
+class SearchPage(BaseModel):
+    matches: list[MessageMatch]
+    before_chat_id: int | None
+    scanned_chats: int
+    truncated: bool
