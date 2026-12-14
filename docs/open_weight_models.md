@@ -511,17 +511,47 @@ behavior may change. OpenRouter identifies the Tencent endpoint as zero
 retention and not used for training. Enforce ZDR routing and re-check the
 endpoint policy before sending confidential workloads.
 
-## OpenRouter-hosted DeepSeek V4.1 Flash 1017
+## OpenRouter-hosted DeepSeek V4.1 Flash 1214 and 1017
 
 Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
-`deepseek/deepseek-v4.1-flash-1017`. The previous
-`deepseek/deepseek-v4.1-flash` ID remains a routing/request alias. OpenRouter
-added the stable snapshot on October 17, 2026. It accepts text and image input,
-has a 1,048,576-token context window and advertised 393,216-token maximum
-output, and supports optional reasoning, streaming, native function calling,
-and response-format JSON. JSON-schema enforcement varies by upstream. Geist
-omits the unsupported `n` parameter and otherwise preserves supported sampling
-and tool parameters.
+`deepseek/deepseek-v4.1-flash-1214` for the current dated snapshot or
+`deepseek/deepseek-v4.1-flash-1017` for the prior snapshot. The mutable
+`deepseek/deepseek-v4.1-flash` request alias resolves to 1214. Both accept text
+and image input, have a 1,048,576-token context window and a conservative
+393,216-token model-level maximum output, and support optional reasoning,
+streaming, native function calling, and response-format JSON. The 1214 routes
+also advertise parallel tool calls and strict JSON-schema output. Geist omits
+the unsupported `n` parameter and otherwise preserves supported sampling and
+tool parameters.
+
+OpenRouter added the 1214 snapshot on December 14, 2026 with four routes:
+Relace FP4, Inferact vLLM, Cloudflare, and DeepSeek. Relace, Cloudflare, and
+DeepSeek reported 100% one-day endpoint uptime at review time; Inferact was too
+new to have a one-day figure. Relace listed $0.10 per million input tokens and
+$0.40 per million output tokens. The other routes listed $0.15/$0.60, with the
+DeepSeek route doubling those rates during weekday peak windows. Three
+third-party routes advertise a larger 943,718-token ceiling, but Geist keeps
+the conservative model-level 393,216-token limit.
+
+DeepSeek reports 61.1 on Terminal-Bench 4.1, 46.5 on Terminal-Bench Science
+0.1, 13.1 on SWE-sweep, 83.3 on OSWorld V2.1, and 65.7 on the private
+THU-ResearchMath set. The coding-agent runs used the Claude Code harness.
+DeepSeek attributes lower end-to-end time at similar output length to parallel
+tool calls, and says 1214 is trained for computer use while 1017 is not.
+These are provider-run results; no established evaluator had independently
+rerun the exact 1214 snapshot on release day, so qualify it before replacing a
+frontier reviewer.
+
+Relace, Inferact, and Cloudflare are listed as no-training/zero-retention. The
+first-party DeepSeek route retains prompts and may train on them. The exact
+1214 model appears in OpenRouter's ZDR inventory. Enforce Geist Strict-ZDR mode
+before sending confidential or regulated workloads; default routing does not
+make that guarantee.
+
+### Prior 1017 snapshot
+
+OpenRouter added the 1017 stable snapshot on October 17, 2026. It remains
+available by its dated ID for regression comparison.
 
 OpenRouter listed six routes at review time: InferenceNet, Cloudflare, three
 DeepInfra service tiers, and DeepSeek. Active routes reported 100% 30-minute
@@ -541,9 +571,8 @@ day, so qualify it on your own workload before changing defaults.
 OpenRouter itself does not retain prompt or response content unless logging is
 explicitly enabled. The first-party DeepSeek endpoint, however, retains prompts
 and may train on them. InferenceNet, Cloudflare, and DeepInfra routes are listed
-as no-training/zero-retention, and the exact model appears in OpenRouter's ZDR
-inventory. Enforce OpenRouter ZDR routing before sending confidential or
-regulated workloads; default routing does not make that guarantee.
+as no-training/zero-retention, and the exact 1017 model appears in OpenRouter's
+ZDR inventory.
 
 ## OpenRouter-hosted GLM 5.3 Flash
 
