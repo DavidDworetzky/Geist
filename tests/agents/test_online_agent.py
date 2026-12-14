@@ -229,6 +229,7 @@ class TestOnlineAgentInitialization:
             "qwen/qwen3.8-flash",
             "ibm-granite/granite-4.2-8b",
             "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "deepseek/deepseek-v4.1-flash",
             "tencent/hy4",
             "tencent/hy4-preview",
@@ -1104,7 +1105,11 @@ class TestOnlineAgentAPIRequests:
 
     @pytest.mark.parametrize(
         "model_id",
-        ["deepseek/deepseek-v4.1-flash-1017", "deepseek/deepseek-v4.1-flash"],
+        [
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
+            "deepseek/deepseek-v4.1-flash",
+        ],
     )
     def test_deepseek_v41_flash_preserves_tools_and_optional_reasoning(self, model_id):
         context = create_mock_agent_context()

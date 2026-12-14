@@ -862,6 +862,28 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "retaining/training endpoint; enforce OpenRouter ZDR for confidential "
             "workloads."
         ),
+    ),
+    ModelSpec(
+        "deepseek/deepseek-v4.1-flash-1214",
+        "DeepSeek V4.1 Flash 1214",
+        "deepseek",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=393216,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n",),
+        local=False,
+        performance_note=(
+            "December 2026 stable snapshot with optional reasoning, parallel native "
+            "tools, structured outputs, and computer-use training. Default routing "
+            "can use DeepSeek's retaining/training endpoint; enforce OpenRouter ZDR "
+            "for confidential workloads."
+        ),
         aliases=("deepseek/deepseek-v4.1-flash",),
     ),
     ModelSpec(
