@@ -43,7 +43,7 @@ class PostgreSQLProvider:
         return f"postgresql://{db_user}:{db_password}@{db_host}:{db_port}/{db_name}"
 
     def create_engine(self, config: DatabaseConfig) -> SqlAlchemyEngine:
-        return create_engine(config.database_url)
+        return create_engine(config.database_url, hide_parameters=True)
 
     def initialize_database(self, config: DatabaseConfig) -> None:
         from psycopg2 import connect, sql
@@ -89,7 +89,9 @@ class SQLiteProvider:
 
     def create_engine(self, config: DatabaseConfig) -> SqlAlchemyEngine:
         self._ensure_parent_directory(config)
-        engine = create_engine(config.database_url, connect_args={"check_same_thread": False})
+        engine = create_engine(
+            config.database_url, connect_args={"check_same_thread": False}, hide_parameters=True
+        )
 
         @event.listens_for(engine, "connect")
         def set_sqlite_pragma(dbapi_connection, _connection_record):
