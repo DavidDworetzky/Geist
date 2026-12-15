@@ -1,7 +1,7 @@
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
@@ -15,8 +15,11 @@ from app.services.memory_sync_service import (
     MemorySyncConflictError,
     MemorySyncStorageKeyError,
     apply_memory_sync_batch,
-    export_memory_sync_snapshot,
+    export_memory_sync_snapshot_with_etag,
 )
+
+
+_BROWSER_ORIGIN_HEADERS = ("origin", "referer", "sec-fetch-site")
 
 
 class MemorySyncRoute(APIRoute):
@@ -45,8 +48,9 @@ router = APIRouter(route_class=MemorySyncRoute)
 
 def _local_operator(
     capability: OperatorCapability,
-) -> Callable[[OperatorPrincipal], OperatorPrincipal]:
+) -> Callable[[Request, OperatorPrincipal], OperatorPrincipal]:
     def dependency(
+        request: Request,
         principal: OperatorPrincipal = Depends(get_operator_principal),
     ) -> OperatorPrincipal:
         if (
@@ -54,6 +58,7 @@ def _local_operator(
             or not principal.is_loopback
             or principal.controller_node_id is not None
             or not principal.has_capability(capability)
+            or any(header in request.headers for header in _BROWSER_ORIGIN_HEADERS)
         ):
             raise HTTPException(403, "Local workspace operator required")
         return principal
@@ -61,13 +66,23 @@ def _local_operator(
     return dependency
 
 
-@router.get("/snapshot")
+@router.get("/snapshot", response_model=MemorySyncSnapshotResponse)
 def snapshot(
     response: Response,
+    if_none_match: str | None = Header(default=None, alias="If-None-Match"),
     principal: OperatorPrincipal = Depends(_local_operator(OperatorCapability.WORKSPACE_READ)),
-) -> MemorySyncSnapshotResponse:
+) -> MemorySyncSnapshotResponse | Response:
+    result, etag = export_memory_sync_snapshot_with_etag(
+        principal.workspace_id, if_none_match=if_none_match
+    )
+    if result is None:
+        return Response(
+            status_code=status.HTTP_304_NOT_MODIFIED,
+            headers={"Cache-Control": "no-store", "ETag": etag},
+        )
     response.headers["Cache-Control"] = "no-store"
-    return export_memory_sync_snapshot(principal.workspace_id)
+    response.headers["ETag"] = etag
+    return result
 
 
 @router.post("/apply")

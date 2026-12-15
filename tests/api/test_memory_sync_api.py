@@ -131,7 +131,7 @@ def test_sync_conflict_and_envelope_rejection(client: TestClient) -> None:
     assert stale.json()["detail"]["code"] == "sync_conflict"
 
 
-FOLDER = {"entity_id": "a", "name": "Work", "color": "custom color"}
+FOLDER = {"entity_id": "a", "name": "Work", "color": "violet"}
 
 
 @pytest.mark.parametrize(
@@ -152,6 +152,8 @@ FOLDER = {"entity_id": "a", "name": "Work", "color": "custom color"}
                 {"name": "n" * 121},
                 {"color": ""},
                 {"color": "c" * 21},
+                {"color": "#zzz"},
+                {"color": "<script>"},
                 {"local_folder_id": 0},
             )
         ],
@@ -184,10 +186,54 @@ def test_invalid_batch(payload: dict) -> None:
 def test_valid_limits() -> None:
     MemorySyncApplyRequest.model_validate(
         {
-            "folders": [FOLDER | {"name": "n" * 120, "color": "!" * 20}],
+            "folders": [FOLDER | {"name": "n" * 120, "color": "slate"}],
             "memories": [
                 memory("b", "é" * 32768, record_type="t" * 40, importance=0, confidence=1)
             ],
             "bound_local_memory_ids": list(range(1, 6001)),
         }
     )
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        {"Origin": "http://127.0.0.1:8000"},
+        {"Referer": "http://127.0.0.1:8000/"},
+        {"Sec-Fetch-Site": "same-origin"},
+    ],
+)
+def test_browser_origin_headers_forbidden(client: TestClient, header: dict[str, str]) -> None:
+    assert client.get(BASE + "/snapshot", headers=header).status_code == 403
+    assert client.post(BASE + "/apply", json={}, headers=header).status_code == 403
+
+
+def test_snapshot_etag_not_modified_and_key_probe(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_key(monkeypatch, "a" * 32)
+    assert client.post(BASE + "/apply", json={"memories": [memory("a")]}).status_code == 200
+    first = client.get(BASE + "/snapshot")
+    assert first.status_code == 200
+    etag = first.headers["ETag"]
+    assert etag
+
+    cached = client.get(BASE + "/snapshot", headers={"If-None-Match": etag})
+    assert cached.status_code == 304
+    assert cached.headers["ETag"] == etag
+    assert cached.headers["Cache-Control"] == "no-store"
+
+    # Key loss must still fail closed even when ETag matches.
+    set_key(monkeypatch, None)
+    locked = client.get(BASE + "/snapshot", headers={"If-None-Match": etag})
+    assert locked.status_code == 409
+    assert locked.json()["detail"]["code"] == "storage_key_unavailable"
+
+    # Restoring key and mutating invalidates the ETag.
+    set_key(monkeypatch, "a" * 32)
+    assert (
+        client.post(BASE + "/apply", json={"memories": [memory("b", "second")]}).status_code == 200
+    )
+    refreshed = client.get(BASE + "/snapshot", headers={"If-None-Match": etag})
+    assert refreshed.status_code == 200
+    assert refreshed.headers["ETag"] != etag

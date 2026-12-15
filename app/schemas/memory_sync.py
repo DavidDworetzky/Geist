@@ -4,6 +4,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.security.crypto import is_encrypted_text
+from app.services.memory_service import FOLDER_COLORS
 
 
 LocalId = Annotated[int, Field(gt=0, le=2**63 - 1)]
@@ -49,6 +50,12 @@ class MemorySyncFolderUpsert(BaseModel):
     local_folder_id: LocalId | None = None
     name: str = Field(max_length=120, pattern=r"\S")
     color: str = Field(min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def validate_color(self) -> Self:
+        if self.color not in FOLDER_COLORS:
+            raise ValueError("Unknown folder color")
+        return self
 
 
 class MemorySyncRecordUpsert(BaseModel):

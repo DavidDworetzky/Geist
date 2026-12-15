@@ -26,7 +26,7 @@ from tests.fixtures.memory_sync import sync_database as sync_database
 
 
 pytestmark = pytest.mark.usefixtures("sync_db")
-FOLDER = {"entity_id": "abcdef12-3456", "name": " Study  notes ", "color": "custom#345"}
+FOLDER = {"entity_id": "abcdef12-3456", "name": " Study  notes ", "color": "violet"}
 
 
 def apply(**fields: object) -> MemorySyncApplyResponse:
@@ -221,3 +221,45 @@ def test_malformed_envelope_key_id(sync_db: Engine, monkeypatch: pytest.MonkeyPa
         export_memory_sync_snapshot(7)
     with pytest.raises(MemorySyncStorageKeyError):
         apply(delete_memory_ids=[1])
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_replaying_identical_batch_is_a_noop(
+    sync_db: Engine, monkeypatch: pytest.MonkeyPatch, encrypted: bool
+) -> None:
+    if encrypted:
+        set_key(monkeypatch, "a" * 32)
+    initial = apply(
+        folders=[FOLDER],
+        memories=[
+            memory("profile"),
+            memory("child", scope="folder", folder_entity_id=FOLDER["entity_id"]),
+        ],
+    )
+    folder_id = initial.folder_bindings[0].local_id
+    profile_id, child_id = [b.local_id for b in initial.memory_bindings]
+    before_snap = export_memory_sync_snapshot(7)
+    with sync_db.connect() as connection:
+        raw_before = list(
+            connection.execute(
+                text("SELECT content FROM memory_record ORDER BY memory_id")
+            ).scalars()
+        )
+
+    replay = apply(
+        folders=[FOLDER | {"local_folder_id": folder_id}],
+        memories=[
+            memory("profile", local_memory_id=profile_id),
+            memory("child", scope="folder", local_folder_id=folder_id, local_memory_id=child_id),
+        ],
+    )
+    assert replay.updated_folders == 0
+    assert replay.updated_memories == 0
+    assert export_memory_sync_snapshot(7) == before_snap
+    with sync_db.connect() as connection:
+        raw_after = list(
+            connection.execute(
+                text("SELECT content FROM memory_record ORDER BY memory_id")
+            ).scalars()
+        )
+    assert raw_after == raw_before
