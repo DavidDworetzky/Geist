@@ -102,6 +102,7 @@ const mergeToolCall = (
     update.requires_per_call_approval ?? current?.requires_per_call_approval,
   can_grant: update.can_grant ?? current?.can_grant,
   result_summary: update.result_summary ?? current?.result_summary,
+  preview: update.preview === undefined ? current?.preview : update.preview,
   artifact_ids: update.artifact_ids ?? current?.artifact_ids,
   error: update.error ?? current?.error,
 });

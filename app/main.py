@@ -69,7 +69,13 @@ from app.models.database.mcp_security_policy import get_or_create_mcp_security_p
 from app.models.database.memory import MemoryFolder
 from app.models.user_settings import AgentConfigRequest, AgentFactoryConfig
 from app.runtime_config import application_version
-from app.schemas.conversation_search import ChatSearchParams, SearchPage
+from app.schemas.conversation_search import (
+    ChatSearchParams,
+    CitationPreview,
+    CitationRequest,
+    SearchPage,
+)
+from app.security.crypto import DecryptionError
 from app.security.middleware import OperatorAuthenticationMiddleware
 from app.security.operator import (
     OperatorCapability,
@@ -78,7 +84,7 @@ from app.security.operator import (
     require_operator_capability,
 )
 from app.services.chat_orchestrator import ChatOrchestrator, ChatStreamEvent, RunControlRegistry
-from app.services.conversation_search import search_chat_messages
+from app.services.conversation_search import resolve_citation, search_chat_messages
 from app.services.goal_runtime import DatabaseGoalStore, GoalRuntimeRegistry
 from app.services.job_queue import start_worker, stop_worker
 from app.services.mcp_tool_source import get_mcp_tool_source
@@ -956,6 +962,22 @@ def create_app(
         ),
     ) -> SearchPage:
         return search_chat_messages(operator.workspace_id, params)
+
+    @agent_router.post("/chat_sessions/citations/resolve", response_model=CitationPreview)
+    def citation_preview(
+        params: CitationRequest,
+        operator: OperatorPrincipal = Depends(
+            require_operator_capability(OperatorCapability.WORKSPACE_READ)
+        ),
+    ) -> JSONResponse:
+        try:
+            match = resolve_citation(operator.workspace_id, params)
+        except DecryptionError:
+            match = None
+        headers = {"Cache-Control": "no-store"}
+        if match is None:
+            raise HTTPException(status_code=404, detail="Source unavailable", headers=headers)
+        return JSONResponse(match.model_dump(mode="json"), headers=headers)
 
     @agent_router.get("/chat_sessions/paginated")
     async def get_paginated_sessions_endpoint(page: int = 1, page_size: int = 20):

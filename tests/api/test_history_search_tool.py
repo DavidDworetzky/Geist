@@ -11,7 +11,8 @@ from agents.models.tool_calling import (
     ToolCall,
     ToolContext,
 )
-from app.models.database.chat_session import get_chat_history, update_chat_history
+from app.models.database.chat_session import ChatSession, get_chat_history, update_chat_history
+from app.models.database.database import SessionLocal
 from app.services.agent_permissions import AgentPermissions
 from app.services.chat_orchestrator import ChatOrchestrator
 from app.services.conversation_search import resolve_recall_source
@@ -195,6 +196,138 @@ def test_approved_recall_has_verifiable_refs_without_replaying_excerpts(registry
     later = Backend(ModelTurn(text="OK"))
     _run(registry, later, dest)
     assert "cerulean" not in json.dumps(later.requests)
+
+
+RESOLVE = "/agent/chat_sessions/citations/resolve"
+
+
+@pytest.fixture
+def citation(registry):
+    source = _chat("Palette discussion")
+    update_chat_history("Which one?", "The color is blue", session_id=source)
+    dest = _chat("Destination")
+    backend = Backend(ModelTurn(tool_calls=[_request()]), ModelTurn(text="Blue [1]"))
+    final = _run(registry, backend, dest)
+    return source, {"destination_chat_id": dest, "run_id": final.run_id, "number": 1}
+
+
+def test_citation_uses_saved_mapping_and_tracks_the_original_turn(workspace_client, citation):
+    source, params = citation
+    preview = workspace_client.post(RESOLVE, json=params)
+    assert preview.status_code == 200
+    assert preview.headers["cache-control"] == "no-store"
+    evidence = preview.json()
+    turn = get_chat_history(source)[1]
+    assert evidence["turn_id"] == turn["turn_id"]
+    assert evidence["title"] == "Palette discussion"
+    assert evidence["role"] == "ai"
+    assert evidence["snippet"] == "The color is blue"
+    assert evidence["timestamp"] and evidence["turn_index"] == 1
+    assert evidence["chat_id"] == source
+    assert "transcript" not in evidence
+    with SessionLocal() as session:
+        row = session.get(ChatSession, source)
+        row.chat_history = json.dumps([turn])
+        session.commit()
+        reopened = workspace_client.post(RESOLVE, json=params).json()
+        assert reopened["turn_index"] == 0 and reopened["source_id"] == evidence["source_id"]
+        row.chat_history = json.dumps([turn, turn])
+        session.commit()
+        assert workspace_client.post(RESOLVE, json=params).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "disabled",
+        "private",
+        "local_only",
+        "destination_disabled",
+        "foreign",
+        "deleted",
+        "edited",
+        "failed",
+        "duplicate_run",
+        "invalid_ref",
+        "denied",
+    ],
+)
+def test_citation_rechecks_access_and_content_on_open(workspace_client, citation, change):
+    source, params = citation
+    assert workspace_client.post(RESOLVE, json=params).status_code == 200
+    with SessionLocal() as session:
+        row = session.get(ChatSession, source)
+        dest = session.get(ChatSession, params["destination_chat_id"])
+        if change == "disabled":
+            row.memory_enabled = False
+        elif change == "private":
+            row.memory_mode = "private"
+        elif change == "local_only":
+            row.local_only_taint = True
+        elif change == "destination_disabled":
+            dest.memory_enabled = False
+        elif change == "foreign":
+            dest.user_id = 2
+        elif change == "deleted":
+            session.delete(row)
+        elif change == "edited":
+            row.chat_history = row.chat_history.replace("blue", "red")
+        else:
+            history = json.loads(dest.chat_history)
+            answer = history[-1]
+            if change == "failed":
+                answer["status"] = "failed"
+            elif change == "duplicate_run":
+                history.append(answer)
+            elif change == "invalid_ref":
+                answer["tool_calls"][0]["preview"]["sources"][0]["source_id"] = "invalid"
+            elif change == "denied":
+                answer["tool_calls"][0]["status"] = "failed"
+            dest.chat_history = json.dumps(history)
+        session.commit()
+    response = workspace_client.post(RESOLVE, json=params)
+    assert response.status_code == 404
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"detail": "Source unavailable"}
+
+
+def test_locked_evidence_is_indistinguishable_from_missing(workspace_client, citation, monkeypatch):
+    from app.security.crypto import DecryptionError
+
+    def locked(*args):
+        raise DecryptionError("key is locked")
+
+    monkeypatch.setattr("app.main.resolve_citation", locked)
+    _, params = citation
+    response = workspace_client.post(RESOLVE, json=params)
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Source unavailable"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_citation_resolves_legacy_messages_inside_the_answer_chat(workspace_client, registry):
+    dest = _chat("saved")
+    with SessionLocal() as session:
+        session.get(ChatSession, dest).chat_history = json.dumps([{"user": "Use color swatches"}])
+        session.commit()
+    backend = Backend(ModelTurn(tool_calls=[_request()]), ModelTurn(text="Swatches [1]"))
+    final = _run(registry, backend, dest)
+    response = workspace_client.post(
+        RESOLVE, json={"destination_chat_id": dest, "run_id": final.run_id, "number": 1}
+    )
+    assert response.status_code == 200
+    match = response.json()
+    assert match["role"] == "user" and match["turn_index"] == 0
+    assert match["timestamp"] is None and match["turn_id"] is None
+    assert match["snippet"] == "Use color swatches"
+
+
+def test_citation_rejects_invented_numbers_and_caller_selected_sources(workspace_client, citation):
+    source, params = citation
+    for overrides in ({"number": 2}, {"run_id": "missing"}, {"destination_chat_id": source}):
+        assert workspace_client.post(RESOLVE, json={**params, **overrides}).status_code == 404
+    for overrides in ({"number": True}, {"number": 11}, {"chat_id": source}, {"source_id": "fake"}):
+        assert workspace_client.post(RESOLVE, json={**params, **overrides}).status_code == 422
 
 
 def test_denied_recall_does_not_search_or_allow_follow_up_tools(registry, monkeypatch):

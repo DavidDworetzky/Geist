@@ -1,4 +1,6 @@
 import React, { forwardRef, memo, useState } from 'react';
+import CitedAnswer from './CitedAnswer';
+import type { MessageMatch } from './ChatMessageSearch';
 import { useBranding } from '../branding';
 import { ChatHistory, ChatPair, ToolApprovalDecision, ToolCallStatus } from '../chatTypes';
 
@@ -35,6 +37,8 @@ function shouldShowAgenticPlan(orchestration: ChatPair['orchestration']): boolea
 }
 
 interface ChatTextAreaProps extends ChatHistory {
+  chatId?: number | null;
+  onOpenSource?: (match: MessageMatch) => void;
   isLoading?: boolean;
   onToolApproval?: (
     runId: string,
@@ -59,7 +63,9 @@ const diffLineClassName = (line: string): string => {
   return 'tool-diff-line tool-diff-ctx';
 };
 
-const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
+const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOpenSource }: {
+  chatId: ChatTextAreaProps['chatId'];
+  onOpenSource: ChatTextAreaProps['onOpenSource'];
   element: ChatPair;
   onToolApproval: ChatTextAreaProps['onToolApproval'];
   onRevertToolCall: ChatTextAreaProps['onRevertToolCall'];
@@ -153,7 +159,7 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
           </div>
           <div className="chat-message chat-message-ai">
             <span className="chat-speaker">Geist</span>
-            {element.ai}
+            <CitedAnswer turn={element} chatId={chatId} onOpen={onOpenSource} />
           </div>
 
           {element.model_load
@@ -451,6 +457,8 @@ const ChatTextArea = forwardRef<HTMLDivElement, ChatTextAreaProps>((props, ref) 
         <ChatTurn
           key={element.run_id ?? index}
           element={element}
+          chatId={props.chatId}
+          onOpenSource={props.onOpenSource}
           onToolApproval={props.onToolApproval}
           onRevertToolCall={props.onRevertToolCall}
         />

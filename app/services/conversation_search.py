@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from threading import Event
 from typing import Literal
 
+from pydantic import ValidationError
 from sqlalchemy import false
 from sqlalchemy.orm import Query, Session
 
@@ -20,6 +21,9 @@ from app.models.database.database import SessionLocal
 from app.models.database.memory import MemoryFolder
 from app.schemas.conversation_search import (
     ChatSearchParams,
+    CitationPreview,
+    CitationReference,
+    CitationRequest,
     MessageMatch,
     RecallParams,
     SearchPage,
@@ -100,8 +104,20 @@ def _check_cancelled(cancellation: Event | None) -> None:
         raise CancelledError()
 
 
+def _patterns(params: SearchParams) -> tuple[re.Pattern[str], list[re.Pattern[str]]]:
+    phrase = re.compile(re.escape(params.query), re.IGNORECASE)
+    terms: list[re.Pattern[str]] = []
+    if isinstance(params, RecallParams) and params.match == "keywords":
+        terms = [
+            re.compile(re.escape(term), re.IGNORECASE)
+            for term in dict.fromkeys(params.query.split())
+        ]
+    return phrase, terms
+
+
 def _message_hits(
     row: ChatSession,
+    history: list,
     params: SearchParams,
     phrase: re.Pattern[str],
     terms: list[re.Pattern[str]],
@@ -110,7 +126,6 @@ def _message_hits(
     chat_id = row.chat_session_id
     if chat_id is None:
         return
-    history = _history(row)
     first = history[0] if history and isinstance(history[0], dict) else {}
     prompt = first.get("user")
     title = " ".join(prompt[:200].split()[:6]) if isinstance(prompt, str) else ""
@@ -162,13 +177,7 @@ def _scan(
     if params.before_chat_id is not None:
         rows = rows.filter(ChatSession.chat_session_id < params.before_chat_id)
     ordered = rows.order_by(ChatSession.chat_session_id.desc()).limit(PAGE_SIZE)
-    phrase = re.compile(re.escape(params.query), re.IGNORECASE)
-    terms: list[re.Pattern[str]] = []
-    if isinstance(params, RecallParams) and params.match == "keywords":
-        terms = [
-            re.compile(re.escape(term), re.IGNORECASE)
-            for term in dict.fromkeys(params.query.split())
-        ]
+    phrase, terms = _patterns(params)
     scanned = 0
     last_id = None
 
@@ -178,7 +187,7 @@ def _scan(
             _check_cancelled(cancellation)
             scanned += 1
             last_id = row.chat_session_id
-            yield from _message_hits(row, params, phrase, terms, cancellation)
+            yield from _message_hits(row, _history(row), params, phrase, terms, cancellation)
 
     if isinstance(params, RecallParams):
         ranked = heapq.nlargest(
@@ -259,3 +268,65 @@ def resolve_recall_source(
                         local_only=bool(row.local_only_taint),
                     )
         return location
+
+
+def _saved_citation(
+    destination: ChatSession, request: CitationRequest
+) -> tuple[CitationReference, RecallParams] | None:
+    turns = [
+        turn
+        for turn in _history(destination)
+        if isinstance(turn, dict) and turn.get("run_id") == request.run_id
+    ]
+    if len(turns) != 1 or turns[0].get("status") != "completed":
+        return None
+    calls = turns[0].get("tool_calls")
+    if not isinstance(calls, list):
+        return None
+    searches = [
+        call for call in calls if isinstance(call, dict) and call.get("name") == "history.search"
+    ]
+    if len(searches) != 1 or searches[0].get("status") != "succeeded":
+        return None
+    call = searches[0]
+    preview = call.get("preview")
+    sources = preview.get("sources") if isinstance(preview, dict) else None
+    if not isinstance(sources, list) or not request.number <= len(sources) <= 10:
+        return None
+    try:
+        refs = [CitationReference.model_validate(source) for source in sources]
+        query = RecallParams.model_validate(call.get("arguments"))
+    except ValidationError:
+        return None
+    if any(ref.number != number for number, ref in enumerate(refs, 1)):
+        return None
+    return refs[request.number - 1], query
+
+
+def resolve_citation(workspace_id: int, request: CitationRequest) -> CitationPreview | None:
+    """Only the persisted tool record can associate an answer number with a source."""
+    with SessionLocal() as session:
+        rows = _recall_rows(session, workspace_id, request.destination_chat_id)
+        destination = rows.filter_by(chat_session_id=request.destination_chat_id).one_or_none()
+        if destination is None:
+            return None
+        saved = _saved_citation(destination, request)
+        if saved is None:
+            return None
+        ref, query = saved
+        source = rows.filter_by(chat_session_id=ref.chat_id, local_only_taint=False).one_or_none()
+        if source is None:
+            return None
+        history = _history(source)
+        phrase, terms = _patterns(query)
+        result = None
+        for _, hit in _message_hits(source, history, query, phrase, terms, None):
+            if hit.source_id != ref.source_id:
+                continue
+            if result is not None:
+                return None
+            turn_id = history[hit.turn_index].get("turn_id")
+            result = CitationPreview(
+                **hit.model_dump(), turn_id=turn_id if isinstance(turn_id, str) else None
+            )
+        return result

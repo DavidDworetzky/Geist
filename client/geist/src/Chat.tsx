@@ -330,6 +330,7 @@ const Chat = () => {
       const data = await res.json();
       if (generation !== historyGeneration.current) return;
       const newMessages = data.chat_history.map((h: any) => ({
+        turn_id: h.turn_id,
         run_id: h.run_id,
         user: h.user,
         ai: h.ai,
@@ -549,7 +550,7 @@ const Chat = () => {
     }
   };
 
-  const setDrawerState = (nextState: ChatDrawerState) => {
+  const setDrawerState = useCallback((nextState: ChatDrawerState) => {
     setChatDrawerState(nextState);
     window.localStorage.setItem(CHAT_DRAWER_STORAGE_KEY, nextState);
     if (nextState === 'minimized') {
@@ -558,7 +559,19 @@ const Chat = () => {
       setChatTitleError('');
       setOpenChatMenuId(null);
     }
-  };
+  }, []);
+
+  const openSource = useCallback((target: MessageMatch) => {
+    setMissingSearchMessage(false);
+    setSearchTarget(target);
+    setDrawerState('minimized');
+    if (String(target.chat_id) !== chatId) {
+      navigate(`/chat/${target.chat_id}`);
+    } else if (target.turn_id !== undefined) {
+      // Live completions get their persisted turn IDs on the first history read.
+      void fetchHistory(1, chatId);
+    }
+  }, [chatId, fetchHistory, navigate, setDrawerState]);
 
   const handleNewChat = () => {
     jumpToLatest();
@@ -790,6 +803,16 @@ const Chat = () => {
       void fetchHistory(page + 1, chatId);
       return;
     }
+    // A chat may have changed between resolving a citation and loading its page.
+    const pair = chatHistory.chatHistory[offset];
+    if (searchTarget.turn_id !== undefined && (
+      (searchTarget.turn_id && pair?.turn_id !== searchTarget.turn_id)
+      || !pair?.[searchTarget.role]?.includes(searchTarget.snippet.replace(/^…|…$/g, ''))
+    )) {
+      setMissingSearchMessage(true);
+      setSearchTarget(null);
+      return;
+    }
     const turn = chatContainerRef.current?.querySelectorAll('.chat-turn')[offset];
     const message = turn?.querySelector<HTMLElement>(`.chat-message-${searchTarget.role}`);
     if (message) {
@@ -895,6 +918,8 @@ const Chat = () => {
             <div className="chat-history-scroll" ref={chatContainerRef} role="region" aria-label="Conversation history">
               <ChatTextArea
                 chatHistory={displayedHistory}
+                chatId={selectedChatId}
+                onOpenSource={openSource}
                 isLoading={isLoading}
                 onToolApproval={handleToolApproval}
                 onRevertToolCall={handleRevertToolCall}
@@ -1132,12 +1157,7 @@ const Chat = () => {
                     />
 
                     {searchQuery && <ChatMessageSearch key={JSON.stringify([chatSearch.trim(), folderFilter])}
-                      query={chatSearch.trim()} folder={folderFilter} titles={chatTitles} onOpen={match => {
-                        setMissingSearchMessage(false);
-                        setSearchTarget(match);
-                        setDrawerState('minimized');
-                        navigate(`/chat/${match.chat_id}`);
-                      }} />}
+                      query={chatSearch.trim()} folder={folderFilter} titles={chatTitles} onOpen={openSource} />}
                     <div className="chat-drawer-section-title">
                       <span>{searchQuery ? 'Matching chat titles' : 'Recent chats'}</span>
                     </div>
