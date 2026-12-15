@@ -40,6 +40,7 @@ from app.services.execution.base import (
 from app.services.execution.docker import DockerExecutionEnvironment
 from app.services.execution.session import DockerSessionManager
 from app.services.goal_runtime import GoalRuntimeRegistry
+from app.services.history_search_tool import history_search_definition
 
 
 logger = logging.getLogger(__name__)
@@ -883,6 +884,7 @@ def build_default_tool_registry(
             semantic_tags=frozenset({"public_retrieval"}),
         )
     )
+    registry.register(history_search_definition())
     registry.register(
         ToolDefinition(
             name="documents.search",

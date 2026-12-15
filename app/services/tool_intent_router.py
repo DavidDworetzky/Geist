@@ -24,6 +24,8 @@ TOOL_INTENT_PROMPT = """Classify the final user request into exactly one intent 
 
 Choose the requested outcome, not words mentioned incidentally. Writing a poem or haiku about an image is answer, not image_generation. Sending medical information is action, while finding or discussing it is sensitive_answer.
 
+Explicit requests to recall previous chats, messages or decisions are sensitive_answer with needs_retrieval true.
+
 Set needs_retrieval to true only when the answer depends on current public information or user-owned information that is not already in the conversation. Writing, rewriting, general explanations, and reasoning use false.
 
 Return only JSON in this exact shape: {"intent":"answer","needs_retrieval":false}

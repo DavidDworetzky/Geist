@@ -60,6 +60,7 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
     assert set(catalog) == {
         "web.search",
         "documents.search",
+        "history.search",
         "image.generate",
         "workspace.list_markdown",
         "workspace.read_markdown",
@@ -90,6 +91,7 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
     assert available_names == {
         "web.search",
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
         "workspace.list_files",
@@ -171,6 +173,7 @@ def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
     assert available_names == {
         "web.search",
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
         "adapter.JobStatusAdapter.check_async_tool",
@@ -208,11 +211,13 @@ def test_intent_filtering_uses_retrieval_scope_and_keeps_answer_as_superset(monk
     assert answer == {
         "web.search",
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
     }
     assert sensitive == {
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
     }
