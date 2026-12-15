@@ -24,6 +24,7 @@ let mockCompletedTurn: {
   chat_id: number;
 } | null = null;
 let mockActiveTurn: any = null;
+let mockUseRealTranscript = false;
 
 jest.mock('./Hooks/useGetChatSessions', () => ({
   __esModule: true,
@@ -161,12 +162,17 @@ jest.mock('./Components/ChatTextArea', () => {
   const React = require('react');
   return {
     __esModule: true,
-    default: React.forwardRef(({ chatHistory }: { chatHistory: unknown[] }, ref: React.Ref<HTMLDivElement>) => (
-      <div ref={ref}>
+    default: React.forwardRef((props: { chatHistory: unknown[] }, ref: React.Ref<HTMLDivElement>) => {
+      if (mockUseRealTranscript) {
+        const Transcript = jest.requireActual('./Components/ChatTextArea').default;
+        return <Transcript {...props} ref={ref} />;
+      }
+      const { chatHistory } = props;
+      return <div ref={ref}>
         <span data-message-count={chatHistory.length}>Chat transcript</span>
         {chatHistory.map((_, index) => <div key={index} className="chat-turn" data-index={index}><div className="chat-message-ai" /></div>)}
-      </div>
-    ))
+      </div>;
+    })
   };
 });
 
@@ -213,6 +219,50 @@ describe('Chat history panel', () => {
     mockLocalRuntimeStatus = null;
     mockLocalArtifact = null;
     mockLocalArtifactsError = null;
+  });
+
+  const originalFetch = global.fetch;
+  const originalScroll = HTMLElement.prototype.scrollIntoView;
+  afterEach(() => {
+    mockUseRealTranscript = false;
+    global.fetch = originalFetch;
+    HTMLElement.prototype.scrollIntoView = originalScroll;
+  });
+
+  async function openCitation(changed: boolean) {
+    HTMLElement.prototype.scrollIntoView = jest.fn();
+    mockUseRealTranscript = true;
+    const ref = { number: 1, chat_id: 77, source_id: 'a'.repeat(64) };
+    const target = { ...ref, role: 'user', title: 'Earlier chat', timestamp: null,
+      turn_id: 'original', turn_index: 1, snippet: 'A blue cover' };
+    const history = Array.from({ length: 23 }, (_, i) => ({
+      turn_id: i === 1 && !changed ? 'original' : String(i),
+      user: i === 1 ? 'A blue cover' : String(i), ai: 'Answer',
+    }));
+    const answer = { user: 'What color?', ai: 'Blue [1]', run_id: 'answer', status: 'completed',
+      tool_calls: [{ id: 'call', name: 'history.search', status: 'succeeded', preview: { sources: [ref] } }] };
+    global.fetch = jest.fn(async url => {
+      const body = String(url).endsWith('/resolve') ? target
+        : String(url).includes('/42/') ? { total_messages: 1, chat_history: [answer] }
+        : { total_messages: 23, chat_history: String(url).includes('page=2') ? history.slice(0, 3) : history.slice(3) };
+      return { ok: true, json: async () => body } as Response;
+    });
+    render(<MemoryRouter initialEntries={['/chat/42']}><Routes>
+      <Route path="/chat/:chatId" element={<Chat />} />
+    </Routes></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Preview source 1' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open original message' }));
+  }
+
+  it('focuses the cited user message on an older page', async () => {
+    await openCitation(false);
+    expect(await screen.findByText('A blue cover')).toHaveFocus();
+  });
+
+  it('does not focus a replacement turn at the same offset', async () => {
+    await openCitation(true);
+    expect(await screen.findByText('The matching message is no longer available.')).toBeInTheDocument();
+    expect(screen.getByText('A blue cover')).not.toHaveFocus();
   });
 
   it('opens a matching assistant message on an older page from a new chat', async () => {

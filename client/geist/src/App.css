@@ -1998,6 +1998,79 @@ textarea:focus-visible {
   border-color: color-mix(in srgb, var(--geist-color-accent) 45%, var(--geist-color-border));
 }
 
+.chat-message:focus {
+  outline: 2px solid var(--geist-color-accent);
+  outline-offset: 3px;
+  background: color-mix(in srgb, var(--geist-color-accent) 10%, var(--geist-color-surface-strong));
+}
+
+.citation-marker,
+.citation-options button,
+.citation-toggle {
+  cursor: pointer;
+  font: inherit;
+  color: var(--geist-color-accent-strong);
+  border: 0;
+  background: transparent;
+}
+
+.citation-marker,
+.citation-options button {
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--geist-color-accent) 12%, transparent);
+  padding: 2px 5px;
+}
+
+.citation-marker {
+  font-size: 0.8em;
+  vertical-align: 0.15em;
+  font-weight: 600;
+}
+
+.citation-marker:hover,
+.citation-marker[aria-expanded="true"],
+.citation-options button[aria-pressed="true"],
+.citation-options button:hover {
+  background: color-mix(in srgb, var(--geist-color-accent) 24%, transparent);
+  color: var(--geist-color-text);
+}
+
+.citation-sources {
+  margin-top: 12px;
+  border-top: 1px solid var(--geist-color-border);
+  font-size: 0.9rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.citation-toggle,
+.citation-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 0 0;
+}
+
+.citation-options button {
+  padding: 5px 9px;
+}
+
+.citation-preview {
+  margin-top: 12px;
+}
+
+.citation-meta {
+  color: var(--geist-color-text-muted);
+  font-size: 0.85em;
+}
+
+.citation-preview blockquote {
+  margin: 10px 0;
+  padding: 2px 12px;
+  border-left: 2px solid var(--geist-color-accent);
+  white-space: pre-wrap;
+}
+
 .agentic-progress {
   max-width: min(820px, 92%);
   padding: 10px 12px;

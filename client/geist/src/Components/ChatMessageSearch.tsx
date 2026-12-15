@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 
 export interface MessageMatch {
+  turn_id?: string | null;
   chat_id: number;
   turn_index: number;
   role: 'user' | 'ai';

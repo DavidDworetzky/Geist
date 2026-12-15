@@ -51,3 +51,23 @@ class SearchPage(BaseModel):
     before_chat_id: int | None
     scanned_chats: int
     truncated: bool
+
+
+class CitationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    destination_chat_id: int = Field(gt=0, le=2**63 - 1)
+    run_id: str = Field(min_length=1, max_length=128)
+    number: int = Field(ge=1, le=10)
+
+
+class CitationReference(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    number: int = Field(ge=1, le=10)
+    chat_id: int = Field(gt=0, le=2**63 - 1)
+    source_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CitationPreview(MessageMatch):
+    turn_id: str | None

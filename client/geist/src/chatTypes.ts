@@ -6,7 +6,14 @@ export type ToolCallStatus =
   | 'failed'
   | 'cancelled';
 
+export interface HistoryReference {
+  number: number;
+  chat_id: number;
+  source_id: string;
+}
+
 export interface ToolCallPreview {
+  sources?: HistoryReference[];
   path?: string | null;
   diff?: string;
   diff_truncated?: boolean;
@@ -133,6 +140,7 @@ export interface ActiveChatTurn extends ChatTurnResult {
 }
 
 export interface ChatPair {
+  turn_id?: string;
   instructions?: UserInstruction[];
   run_id?: string | null;
   user: string;
