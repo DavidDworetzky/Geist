@@ -155,7 +155,9 @@ def _message_hits(
             )
 
 
-def _scan(rows: Query[ChatSession], params: SearchParams, cancellation: Event | None) -> SearchPage:
+def _scan(
+    rows: Query[ChatSession], params: ChatSearchParams | RecallParams, cancellation: Event | None
+) -> SearchPage:
     _check_cancelled(cancellation)
     if params.before_chat_id is not None:
         rows = rows.filter(ChatSession.chat_session_id < params.before_chat_id)
@@ -220,9 +222,13 @@ def search_for_recall(
     destination_chat_id: int,
     params: RecallParams,
     cancellation: Event | None = None,
+    *,
+    include_local_only: bool = True,
 ) -> SearchPage:
     with SessionLocal() as session:
         rows = _recall_rows(session, workspace_id, destination_chat_id)
+        if not include_local_only:
+            rows = rows.filter_by(local_only_taint=False)
         return _scan(rows, params, cancellation)
 
 

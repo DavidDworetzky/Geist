@@ -8,7 +8,6 @@ class SearchParams(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     query: str = Field(min_length=1, max_length=200)
-    before_chat_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
     date_from: date | None = None
     date_to: date | None = None
 
@@ -20,12 +19,17 @@ class SearchParams(BaseModel):
 
 
 class ChatSearchParams(SearchParams):
+    before_chat_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
     folder_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
-class RecallParams(SearchParams):
+class RecallQuery(SearchParams):
     limit: int = Field(default=5, ge=1, le=10)
     match: Literal["keywords", "phrase"] = "keywords"
+
+
+class RecallParams(RecallQuery):
+    before_chat_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
 class SourceLocation(BaseModel):
