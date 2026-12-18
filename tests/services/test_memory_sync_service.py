@@ -149,14 +149,6 @@ def test_conflicts_remain_distinct_and_recover_only_unbound_rows() -> None:
     assert apply(memories=[copy]).memory_bindings[0].local_id not in (first, second)
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        {"local_memory_id": 1},
-        {"local_memory_id": 999},
-        {"scope": "folder", "folder_entity_id": "missing"},
-    ],
-)
 def test_new_mappings_skip_rows_deleted_in_same_batch() -> None:
     folder_id = apply(folders=[FOLDER]).folder_bindings[0].local_id
     stale = apply(memories=[memory("a")]).memory_bindings[0].local_id
@@ -199,6 +191,14 @@ def test_sqlite_lock_contention_is_a_conflict(sync_db: Engine) -> None:
     assert apply(memories=[memory("a")]).inserted_memories == 1
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"local_memory_id": 1},
+        {"local_memory_id": 999},
+        {"scope": "folder", "folder_entity_id": "missing"},
+    ],
+)
 def test_late_conflict_rolls_back_all_writes(bad: dict) -> None:
     with pytest.raises(MemorySyncConflictError):
         apply(folders=[FOLDER], memories=[memory("a"), memory("b", **bad)])
