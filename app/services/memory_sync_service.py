@@ -399,7 +399,7 @@ def _save_record(
         row.record_type = item.record_type
         row.folder_id = folder_id
         row.content = prepared.content
-        if needs_reencrypt:
+        if needs_reencrypt and row.memory_id is not None:
             flag_modified(row, "content")
             legacy_plaintext_ids.discard(row.memory_id)
         row.content_hash = prepared.content_hash
@@ -438,7 +438,7 @@ def _candidate_index(
     folder_id: int | None,
     pending_delete_ids: list[int],
 ) -> dict[str, list[MemoryRecord]]:
-    candidates = session.query(MemoryRecord).filter_by(
+    query = session.query(MemoryRecord).filter_by(
         user_id=workspace_id,
         scope=item.scope,
         record_type=item.record_type,
@@ -446,10 +446,9 @@ def _candidate_index(
     )
     if pending_delete_ids:
         # A new mapping must not bind to a row this batch deactivates afterwards.
-        candidates = candidates.filter(MemoryRecord.memory_id.not_in(pending_delete_ids))
-    candidates = candidates.order_by(MemoryRecord.memory_id).all()
+        query = query.filter(MemoryRecord.memory_id.not_in(pending_delete_ids))
     index: dict[str, list[MemoryRecord]] = {}
-    for candidate in candidates:
+    for candidate in query.order_by(MemoryRecord.memory_id):
         normalized = _normalize(_plaintext(candidate.content))
         index.setdefault(normalized, []).append(candidate)
     return index
