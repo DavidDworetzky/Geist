@@ -48,8 +48,9 @@ Access control:
 ### Files in Geist
 
 - `app/schemas/memory_sync.py` — Pydantic v2 request/response models with strict
-  bounds (`content` <= 64 KiB, `name` <= 120 chars, `color` <= 20 chars,
-  `record_type` <= 40 chars, `importance` and `confidence` in `[0.0, 1.0]`,
+  bounds (`content` <= 64 KiB, `name` <= 120 chars, `color` in `FOLDER_COLORS`,
+  `record_type` <= 40 chars, `entity_id` / `folder_entity_id` / `conflict_of`
+  <= 256 chars, `importance` and `confidence` in `[0.0, 1.0]`,
   duplicate `entity_id` rejection, and `enc:v1:` prefix rejection on incoming
   memory text).
 - `app/services/memory_sync_service.py` — `export_memory_sync_snapshot()` and
@@ -108,9 +109,15 @@ Transactional semantics (all-or-nothing in one `SessionLocal()` transaction):
    and `conflict_of` handling), compute `sha256(clean_content)`, upsert
    `MemoryEmbedding` via `app.services.embedding_service`, and let
    `EncryptedText` encrypt `MemoryRecord.content` transparently on commit.
+   Hashes and embeddings are computed before the write lock is taken; rows
+   whose fields and embedding are unchanged are not rewritten. Dedup never
+   binds a new entity to a row listed in `delete_memory_ids`, and folder
+   recovery never binds to a folder listed in `delete_folder_ids`.
 3. Deactivate memories in `delete_memory_ids` (only `scope IN ('user', 'folder')`).
 4. Delete folders in `delete_folder_ids`, recording removed child `memory_id`s.
-5. Commit atomically; roll back completely on any error.
+5. Commit atomically; roll back completely on any error. SQLite lock
+   contention (`SQLITE_BUSY` / `SQLITE_LOCKED`) returns HTTP `409`
+   `sync_conflict` so the caller can retry.
 
 Response:
 

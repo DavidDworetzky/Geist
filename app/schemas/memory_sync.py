@@ -10,7 +10,8 @@ from app.services.memory_service import FOLDER_COLORS
 LocalId = Annotated[int, Field(gt=0, le=2**63 - 1)]
 Scope = Literal["user", "folder"]
 Score = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
-EntityId = Annotated[str, Field(pattern=r"\S")]
+EntityId = Annotated[str, Field(max_length=256, pattern=r"\S")]
+MAX_CONTENT_BYTES = 64 * 1024
 
 
 class MemorySyncFolderSnapshot(BaseModel):
@@ -65,7 +66,8 @@ class MemorySyncRecordUpsert(BaseModel):
     local_memory_id: LocalId | None = None
     scope: Scope
     record_type: str = Field(min_length=1, max_length=40)
-    content: str
+    # The character bound rejects oversized text before the UTF-8 byte check below.
+    content: str = Field(max_length=MAX_CONTENT_BYTES)
     folder_entity_id: EntityId | None = None
     local_folder_id: LocalId | None = None
     importance: Score
@@ -75,7 +77,7 @@ class MemorySyncRecordUpsert(BaseModel):
 
     @model_validator(mode="after")
     def validate_record(self) -> Self:
-        if not self.content.strip() or len(self.content.encode("utf-8")) > 64 * 1024:
+        if not self.content.strip() or len(self.content.encode("utf-8")) > MAX_CONTENT_BYTES:
             raise ValueError("Memory text must be nonblank and at most 64 KiB")
         if is_encrypted_text(self.content.lstrip()):
             raise ValueError("Expected plaintext memory")

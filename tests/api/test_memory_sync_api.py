@@ -155,6 +155,7 @@ FOLDER = {"entity_id": "a", "name": "Work", "color": "violet"}
                 {"color": "#zzz"},
                 {"color": "<script>"},
                 {"local_folder_id": 0},
+                {"entity_id": "e" * 257},
             )
         ],
         *[
@@ -162,6 +163,10 @@ FOLDER = {"entity_id": "a", "name": "Work", "color": "violet"}
             for fields in (
                 {"content": " "},
                 {"content": "é" * 32769},
+                {"content": "a" * 65537},
+                {"entity_id": "e" * 257},
+                {"conflict_of": "e" * 257},
+                {"scope": "folder", "folder_entity_id": "e" * 257},
                 {"record_type": ""},
                 {"record_type": "t" * 41},
                 {"confidence": float("inf")},
@@ -186,9 +191,11 @@ def test_invalid_batch(payload: dict) -> None:
 def test_valid_limits() -> None:
     MemorySyncApplyRequest.model_validate(
         {
-            "folders": [FOLDER | {"name": "n" * 120, "color": "slate"}],
+            "folders": [FOLDER | {"name": "n" * 120, "color": "slate", "entity_id": "f" * 256}],
             "memories": [
-                memory("b", "é" * 32768, record_type="t" * 40, importance=0, confidence=1)
+                memory("b", "é" * 32768, record_type="t" * 40, importance=0, confidence=1),
+                memory("m" * 256, "a" * 65536, conflict_of="c" * 256),
+                memory("d", scope="folder", folder_entity_id="f" * 256),
             ],
             "bound_local_memory_ids": list(range(1, 6001)),
         }

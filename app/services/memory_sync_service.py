@@ -1,4 +1,5 @@
 import hashlib
+import sqlite3
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -6,8 +7,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import func, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.orm.exc import StaleDataError
@@ -64,6 +65,18 @@ def _transaction(*, write: bool) -> Iterator[Session]:
         raise MemorySyncStorageKeyError("Unable to decrypt workspace memories") from error
     except (IntegrityError, StaleDataError) as error:
         raise MemorySyncConflictError("Workspace changed during sync") from error
+    except OperationalError as error:
+        if _is_sqlite_lock_contention(error):
+            raise MemorySyncConflictError("Workspace is busy; retry the sync") from error
+        raise
+
+
+def _is_sqlite_lock_contention(error: OperationalError) -> bool:
+    code = getattr(error.orig, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        # Extended result codes keep the primary code in the low byte.
+        return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return isinstance(error.orig, sqlite3.OperationalError) and "locked" in str(error.orig)
 
 
 def _next_updated_at(previous: datetime | None) -> datetime:
@@ -255,6 +268,8 @@ def _upsert_folders(
     by_name = {row.name: row for row in by_id.values()}
     bound = set(batch.bound_local_folder_ids)
     bound.update(item.local_folder_id for item in batch.folders if item.local_folder_id is not None)
+    # Folders deleted later in this batch must not be recovered as live bindings.
+    bound.update(batch.delete_folder_ids)
     bindings: dict[str, int] = {}
     for item in batch.folders:
         row = by_id.get(item.local_folder_id) if item.local_folder_id is not None else None
@@ -288,7 +303,6 @@ def _upsert_folders(
                 and existing.color == item.color
             ):
                 row = existing
-                result.updated_folders += 1
                 break
         if row is None or row.folder_id is None:
             raise MemorySyncConflictError("Unable to resolve folder")
@@ -338,12 +352,14 @@ def _prepare_memories(memories: list[MemorySyncRecordUpsert]) -> list[_PreparedM
     return prepared
 
 
-def _is_raw_plaintext(session: Session, memory_id: int) -> bool:
-    raw = session.execute(
-        text("SELECT substr(content, 1, :prefix_len) FROM memory_record WHERE memory_id = :mid"),
-        {"prefix_len": len(TEXT_ENVELOPE_PREFIX), "mid": memory_id},
-    ).scalar_one_or_none()
-    return isinstance(raw, str) and raw != TEXT_ENVELOPE_PREFIX
+def _legacy_plaintext_ids(session: Session, workspace_id: int) -> set[int]:
+    """Return IDs of rows whose stored content is not yet an encrypted envelope."""
+    rows = session.query(MemoryRecord.memory_id).filter(
+        MemoryRecord.user_id == workspace_id,
+        MemoryRecord.scope.in_(("user", "folder")),
+        func.substr(MemoryRecord.content, 1, len(TEXT_ENVELOPE_PREFIX)) != TEXT_ENVELOPE_PREFIX,
+    )
+    return {row.memory_id for row in rows}
 
 
 def _save_record(
@@ -352,7 +368,7 @@ def _save_record(
     prepared: _PreparedMemory,
     folder_id: int | None,
     embeddings: dict[int, MemoryEmbedding],
-    storage_encrypted: bool,
+    legacy_plaintext_ids: set[int],
 ) -> bool:
     """Persist changes and return True when the DB row or embedding was actually mutated."""
     item = prepared.item
@@ -374,11 +390,7 @@ def _save_record(
         and row.confidence == item.confidence
         and row.active == item.active
     )
-    needs_reencrypt = (
-        storage_encrypted
-        and row.memory_id is not None
-        and _is_raw_plaintext(session, row.memory_id)
-    )
+    needs_reencrypt = row.memory_id is not None and row.memory_id in legacy_plaintext_ids
     if fields_unchanged and embedding_current and not needs_reencrypt:
         return False
 
@@ -389,6 +401,7 @@ def _save_record(
         row.content = prepared.content
         if needs_reencrypt:
             flag_modified(row, "content")
+            legacy_plaintext_ids.discard(row.memory_id)
         row.content_hash = prepared.content_hash
         row.importance = cast(Any, item.importance)
         row.confidence = cast(Any, item.confidence)
@@ -419,19 +432,22 @@ def _save_record(
 
 
 def _candidate_index(
-    session: Session, workspace_id: int, item: MemorySyncRecordUpsert, folder_id: int | None
+    session: Session,
+    workspace_id: int,
+    item: MemorySyncRecordUpsert,
+    folder_id: int | None,
+    pending_delete_ids: list[int],
 ) -> dict[str, list[MemoryRecord]]:
-    candidates = (
-        session.query(MemoryRecord)
-        .filter_by(
-            user_id=workspace_id,
-            scope=item.scope,
-            record_type=item.record_type,
-            folder_id=folder_id,
-        )
-        .order_by(MemoryRecord.memory_id)
-        .all()
+    candidates = session.query(MemoryRecord).filter_by(
+        user_id=workspace_id,
+        scope=item.scope,
+        record_type=item.record_type,
+        folder_id=folder_id,
     )
+    if pending_delete_ids:
+        # A new mapping must not bind to a row this batch deactivates afterwards.
+        candidates = candidates.filter(MemoryRecord.memory_id.not_in(pending_delete_ids))
+    candidates = candidates.order_by(MemoryRecord.memory_id).all()
     index: dict[str, list[MemoryRecord]] = {}
     for candidate in candidates:
         normalized = _normalize(_plaintext(candidate.content))
@@ -447,7 +463,7 @@ def _upsert_memories(
     folders: dict[str, int],
     folders_by_id: dict[int, MemoryFolder],
     result: MemorySyncApplyResponse,
-    storage_encrypted: bool,
+    legacy_plaintext_ids: set[int],
 ) -> None:
     bound = set(batch.bound_local_memory_ids)
     claimed = set(bound)
@@ -481,13 +497,17 @@ def _upsert_memories(
             _plaintext(row.content)
             groups.pop((row.scope, row.record_type, row.folder_id), None)
             groups.pop((item.scope, item.record_type, folder_id), None)
-            mutated = _save_record(session, row, prepared, folder_id, embeddings, storage_encrypted)
+            mutated = _save_record(
+                session, row, prepared, folder_id, embeddings, legacy_plaintext_ids
+            )
             if mutated:
                 result.updated_memories += 1
         else:
             key = (item.scope, item.record_type, folder_id)
             if key not in groups:
-                groups[key] = _candidate_index(session, workspace_id, item, folder_id)
+                groups[key] = _candidate_index(
+                    session, workspace_id, item, folder_id, batch.delete_memory_ids
+                )
                 candidate_ids = [
                     rec.memory_id
                     for recs in groups[key].values()
@@ -518,7 +538,7 @@ def _upsert_memories(
                 if duplicate.memory_id in bound:
                     result.replaced_memory_local_ids.append(duplicate.memory_id)
                     bound.remove(duplicate.memory_id)
-            _save_record(session, row, prepared, folder_id, embeddings, storage_encrypted)
+            _save_record(session, row, prepared, folder_id, embeddings, legacy_plaintext_ids)
             # Pitchblend counts a new mapping as an insert even when it reuses a row.
             result.inserted_memories += 1
         if row.memory_id is None:
@@ -588,6 +608,11 @@ def apply_memory_sync_batch(
         records = session.query(MemoryRecord).filter(
             MemoryRecord.user_id == workspace_id, MemoryRecord.scope.in_(("user", "folder"))
         )
+        legacy_plaintext_ids = (
+            _legacy_plaintext_ids(session, workspace_id)
+            if storage_encrypted and batch.memories
+            else set()
+        )
         folders, folders_by_id = _upsert_folders(session, workspace_id, batch, result)
         _upsert_memories(
             session,
@@ -597,7 +622,7 @@ def apply_memory_sync_batch(
             folders,
             folders_by_id,
             result,
-            storage_encrypted,
+            legacy_plaintext_ids,
         )
         if batch.delete_memory_ids:
             result.deactivated_memories = records.filter(

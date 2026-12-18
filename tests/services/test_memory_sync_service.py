@@ -1,8 +1,9 @@
 import hashlib
+import sqlite3
 from datetime import datetime
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 
 from app.models.database.chat_session import ChatSession
@@ -99,8 +100,9 @@ def test_folder_collision_replay_and_revision() -> None:
         name[:107] + " (abcdef12-2)",
     ]
     recovered = apply(folders=[last], bound_local_folder_ids=ids[:2], recover_unbound_mappings=True)
-    assert recovered.updated_folders == 1
+    assert recovered.updated_folders == recovered.inserted_folders == 0
     assert recovered.folder_bindings[0].local_id == ids[2]
+    assert export_memory_sync_snapshot(7).folders[-1].revision == 0
     apply(folders=[last | {"local_folder_id": ids[2], "color": "blue"}])
     folder = export_memory_sync_snapshot(7).folders[-1]
     assert folder.revision == 1 and folder.color == "blue"
@@ -155,6 +157,48 @@ def test_conflicts_remain_distinct_and_recover_only_unbound_rows() -> None:
         {"scope": "folder", "folder_entity_id": "missing"},
     ],
 )
+def test_new_mappings_skip_rows_deleted_in_same_batch() -> None:
+    folder_id = apply(folders=[FOLDER]).folder_bindings[0].local_id
+    stale = apply(memories=[memory("a")]).memory_bindings[0].local_id
+    result = apply(
+        folders=[FOLDER | {"entity_id": "replacement"}],
+        memories=[memory("b")],
+        delete_memory_ids=[stale],
+        delete_folder_ids=[folder_id],
+        recover_unbound_mappings=True,
+    )
+    fresh = result.memory_bindings[0].local_id
+    assert fresh != stale and result.inserted_memories == 1
+    assert result.deactivated_memories == 1
+    assert result.folder_bindings[0].local_id != folder_id
+    assert result.deleted_folder_local_ids == [folder_id]
+    snapshot = export_memory_sync_snapshot(7)
+    assert [(f.local_folder_id, f.name) for f in snapshot.folders] == [
+        (result.folder_bindings[0].local_id, "Study notes (replacem)")
+    ]
+    assert [(m.local_memory_id, m.active) for m in snapshot.memories] == [
+        (stale, False),
+        (fresh, True),
+    ]
+
+
+def test_sqlite_lock_contention_is_a_conflict(sync_db: Engine) -> None:
+    @event.listens_for(sync_db, "connect")
+    def fail_fast(dbapi_connection: sqlite3.Connection, _record: object) -> None:
+        dbapi_connection.execute("PRAGMA busy_timeout = 0")
+
+    sync_db.dispose()
+    blocker = sqlite3.connect(str(sync_db.url.database), isolation_level=None)
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        with pytest.raises(MemorySyncConflictError, match="busy"):
+            apply(memories=[memory("a")])
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+    assert apply(memories=[memory("a")]).inserted_memories == 1
+
+
 def test_late_conflict_rolls_back_all_writes(bad: dict) -> None:
     with pytest.raises(MemorySyncConflictError):
         apply(folders=[FOLDER], memories=[memory("a"), memory("b", **bad)])
