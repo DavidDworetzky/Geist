@@ -6,7 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import Field
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.models.database.database import SessionLocal
 from app.models.database.media import MediaJob
@@ -128,7 +128,11 @@ def gallery(
     operator: OperatorPrincipal = Depends(_read),
 ):
     with SessionLocal() as db:
-        query = db.query(MediaJob).filter_by(user_id=operator.workspace_id)
+        query = (
+            db.query(MediaJob)
+            .options(defer(MediaJob.recipe))
+            .filter_by(user_id=operator.workspace_id)
+        )
         if kind:
             query = query.filter(
                 MediaJob.model.in_([k for k, v in native.MODELS.items() if v[0] == kind])
@@ -140,7 +144,12 @@ def gallery(
 
 
 def owned(db: Session, operator: OperatorPrincipal, job_id: str) -> MediaJob:
-    row = db.query(MediaJob).filter_by(user_id=operator.workspace_id, id=job_id).first()
+    row = (
+        db.query(MediaJob)
+        .options(defer(MediaJob.recipe))
+        .filter_by(user_id=operator.workspace_id, id=job_id)
+        .first()
+    )
     if not row:
         raise HTTPException(404, "Media not found")
     return row

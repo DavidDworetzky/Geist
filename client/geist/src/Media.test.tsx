@@ -71,6 +71,17 @@ test('sends a local one-time video request without changing the default or calli
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
+test('recovers after a transient generation poll error', async () => {
+  const fetcher = jest.fn()
+    .mockRejectedValueOnce(new Error('temporarily offline'))
+    .mockImplementationOnce(() => response({ kind: 'image', status: 'succeeded', bytes: 100, recipe: { prompt: 'Lake' } }));
+  global.fetch = fetcher;
+  render(<MemoryRouter><MediaCard id="retry" /></MemoryRouter>);
+  expect(await screen.findByText(/temporarily offline/)).toBeInTheDocument();
+  expect(await screen.findByText('Download PNG', {}, {timeout: 4500})).toBeInTheDocument();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
 test('video controls only change the video default', async () => {
   global.fetch = jest.fn(() => response([profile]));
   const change = jest.fn();
@@ -96,7 +107,10 @@ test('a completed card links both exports on the current origin', async () => {
       <MediaCard id="sample" />
     </MemoryRouter>,
   );
-  expect(await screen.findByText('Download MP4')).toHaveAttribute(
+  await screen.findByText('Download MP4');
+  expect(Array.from(document.querySelectorAll('video source'), s => s.getAttribute('type')))
+    .toEqual(['video/mp4', 'video/webm']);
+  expect(screen.getByText('Download MP4')).toHaveAttribute(
     'href',
     '/api/v1/media/jobs/sample/file/mp4?download=true',
   );
