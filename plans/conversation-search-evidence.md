@@ -15,5 +15,8 @@ A reference identifies evidence, never authorizes access. No new index or migrat
 
 Limit each scan to 32 eligible chats. Support cancellation and explicit date bounds.
 Exclude undated entries when filtering by date. Rank recall within the scanned window
-and expose continuation. Verify with API, storage, encryption and scope regressions.
+and return no continuation when ranked results overflow. Narrow the query when
+truncated. The drawer uses resume_at for the first unreturned message, including
+a split user/assistant pair. Otherwise before_chat_id advances whole windows.
+Verify with API, storage, encryption and scope regressions.
 Agent tools, outbound enforcement and rendering citations are separate changes.
