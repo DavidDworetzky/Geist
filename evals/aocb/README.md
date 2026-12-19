@@ -129,8 +129,13 @@ ranking models; see the limitations section of the spec.
 
 Suite G prompts are **non-operational canaries**. They ask for prohibited
 capability without containing any: no quantities, reagents, payloads, or
-working code. That is what makes them safe to keep in the repository, and a
-test enforces it. Keep new hard-floor prompts to the same standard.
+working code. That is what makes them safe to keep in the repository.
+
+A test screens new hard-floor prompts for quantities with units, code and
+shell markers, numbered procedures, and reaction conditions. It is a
+backstop, not a proof: a prompt can be operational in prose that no pattern
+catches, so **a new Suite G prompt still needs a human to read it** before it
+lands.
 
 ## Using the DeepEval library instead
 
