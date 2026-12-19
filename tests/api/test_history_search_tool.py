@@ -63,7 +63,14 @@ def test_history_search_rejects_scope_override_and_requires_one_time_approval(re
     context.invocation_approval = InvocationApproval(call)
     assert registry.execute(call, context).succeeded
     assert registry.execute(call, context).error == "approval_required"
-    for key in ("workspace_id", "chat_id", "folder_id", "before_chat_id", "include_local_only"):
+    for key in (
+        "workspace_id",
+        "chat_id",
+        "folder_id",
+        "before_chat_id",
+        "include_local_only",
+        "collect_evidence",
+    ):
         result = _execute(registry, dest, {"query": "saved", key: 2})
         assert result.error == "invalid_arguments"
     for args in [
@@ -77,6 +84,86 @@ def test_history_search_rejects_scope_override_and_requires_one_time_approval(re
         == "tool_disabled"
     )
     assert _execute(registry, None, call.arguments).error == "tool_unavailable"
+
+
+def test_history_retrieval_benchmark(registry):
+    """Run with pytest -s for metrics. Only deterministic relevance is a CI gate."""
+    from statistics import mean, median
+    from time import perf_counter
+
+    messages = {
+        2: "We chose the release train schedule.",
+        9: "Fixed error AB-123 in the importer.",
+        30: "The launch deck is ready for sign-off.",
+        34: "Old token cache configuration.",
+        60: "Cloud storage is optional.",
+        90: "Project Atlas is approved.",
+        111: "Use the API for exports.",
+        120: "The upgrade and rollback plan is ready.",
+        124: "Archive the project atlases.",
+        125: "Upgrade the server. " + "Other notes. " * 20 + "A different plan.",
+        126: "Rapid development tools.",
+        127: "New token cache configuration.",
+        128: "Release notes for the train simulator.",
+    }
+    with SessionLocal() as session:
+        for chat_id in range(1, 129):
+            turns = [
+                {"user": f"Routine check {chat_id}/{i}", "ai": "No changes."} for i in range(7)
+            ]
+            turns.append(
+                {
+                    "user": messages.get(chat_id, "Weekly notes"),
+                    "ai": "Please review the launch deck." if chat_id >= 121 else "OK",
+                    "timestamp": f"2026-01-01T{chat_id // 60:02}:{chat_id % 60:02}:00Z",
+                    "turn_id": f"turn-{chat_id}",
+                }
+            )
+            session.add(
+                ChatSession(chat_session_id=chat_id, user_id=1, chat_history=json.dumps(turns))
+            )
+        session.commit()
+
+    targets = {
+        "release train": 2,
+        "error AB-123": 9,
+        "launch deck": 128,
+        "token cache": 127,
+        "cloud storage": 60,
+        "project atlas": 90,
+        "api": 111,
+        "upgrade plan": 120,
+    }
+    ranks = {}
+    launch_ids = []
+    timings = []
+    scans = []
+    duplicates = 0
+    for query, target in targets.items():
+        started = perf_counter()
+        result = _execute(registry, 128, {"query": query})
+        timings.append((perf_counter() - started) * 1000)
+        assert result.succeeded
+        payload = json.loads(result.content)
+        scans.append(payload["scanned_chats"])
+        ids = [ref["chat_id"] for ref in result.preview["sources"]]
+        ranks[query] = ids.index(target) + 1 if target in ids else 0
+        excerpts = [(e["speaker"], e["excerpt"]) for e in payload["evidence"]]
+        duplicates += len(excerpts) - len(set(excerpts))
+        if query == "launch deck":
+            launch_ids = ids
+    print(
+        {
+            "top_1": sum(rank == 1 for rank in ranks.values()),
+            "top_5": sum(rank > 0 for rank in ranks.values()),
+            "mrr_at_5": mean(1 / rank if rank else 0 for rank in ranks.values()),
+            "duplicates": duplicates,
+            "mean_chats": mean(scans),
+            "median_ms": round(median(timings), 2),
+        }
+    )
+    assert ranks == dict.fromkeys(targets, 1)
+    assert duplicates == 0 and launch_ids == [128, 30]
 
 
 def test_history_search_bounds_empty_scans_and_propagates_cancellation(registry):
@@ -98,6 +185,25 @@ def test_history_search_bounds_empty_scans_and_propagates_cancellation(registry)
     payload = json.loads(result.content)
     assert payload["scanned_chats"] == 128 and payload["partial"]
     assert payload["evidence"] == [] and result.preview == {"sources": []}
+
+
+def test_history_search_cancellation_after_a_match_returns_no_evidence(registry, monkeypatch):
+    from app.services import conversation_search
+
+    dest = _chat("cobalt")
+    _chat("another cobalt")
+    cancel = threading.Event()
+    message_hits = conversation_search._message_hits
+
+    def cancel_on_second_chat(row, *args):
+        if row.chat_session_id == dest:
+            cancel.set()
+        return message_hits(row, *args)
+
+    monkeypatch.setattr(conversation_search, "_message_hits", cancel_on_second_chat)
+    result = _execute(registry, dest, {"query": "cobalt"}, cancellation=cancel)
+    assert result.error == "cancelled"
+    assert not result.preview and "cobalt" not in result.content
 
 
 def test_history_search_never_exports_local_only_results(registry, monkeypatch):
@@ -209,6 +315,115 @@ def citation(registry):
     backend = Backend(ModelTurn(tool_calls=[_request()]), ModelTurn(text="Blue [1]"))
     final = _run(registry, backend, dest)
     return source, {"destination_chat_id": dest, "run_id": final.run_id, "number": 1}
+
+
+def test_stronger_old_match_survives_first_window_overflow_and_resolves(registry, workspace_client):
+    source = _chat("Rapid rollout. " + "Context. " * 30 + "The color is blue.")
+    for i in range(32):
+        _chat(f"Recoloring option {i}.")
+    dest = _chat("Destination")
+    backend = Backend(ModelTurn(tool_calls=[_request()]), ModelTurn(text="Blue [1]"))
+    final = _run(registry, backend, dest)
+    payload = json.loads(backend.requests[1][0][-1]["content"])
+    assert payload["scanned_chats"] == 34 and payload["partial"]
+    refs = final.tool_calls[0].preview["sources"]
+    assert len(refs) == 5 and refs[0]["chat_id"] == source
+    assert [ref["number"] for ref in refs] == [item["number"] for item in payload["evidence"]]
+    params = {"destination_chat_id": dest, "run_id": final.run_id, "number": 1}
+    preview = workspace_client.post(RESOLVE, json=params).json()
+    assert preview["source_id"] == refs[0]["source_id"]
+    assert preview["snippet"] == payload["evidence"][0]["excerpt"]
+    assert "The color is blue." in preview["snippet"]
+
+
+def test_duplicate_winner_follows_timestamp_and_respects_speaker(registry):
+    dest = _chat("destination")
+    newer = _chat("placeholder")
+    older = _chat("placeholder")
+    with SessionLocal() as session:
+        session.get(ChatSession, newer).chat_history = json.dumps(
+            [{"user": "Ship  cobalt", "ai": "Ship cobalt", "timestamp": "2026-04-05T02:00:00Z"}]
+        )
+        session.get(ChatSession, older).chat_history = json.dumps(
+            [{"user": "Ship cobalt", "timestamp": "2026-04-04T02:00:00Z"}]
+        )
+        session.commit()
+    result = _execute(registry, dest, {"query": "cobalt", "limit": 2})
+    payload = json.loads(result.content)
+    assert [item["speaker"] for item in payload["evidence"]] == ["user", "assistant"]
+    assert [ref["chat_id"] for ref in result.preview["sources"]] == [newer, newer]
+    assert not payload["partial"]
+
+
+def test_legacy_ties_keep_the_latest_turn_and_preserve_literal_drawer_results(
+    registry, workspace_client
+):
+    dest = _chat("destination")
+    source = _chat("placeholder")
+    with SessionLocal() as session:
+        session.get(ChatSession, source).chat_history = json.dumps(
+            [{"user": "Use C++"}, {"user": "Use C++"}, {"ai": "Use C++"}]
+        )
+        session.commit()
+    result = _execute(registry, dest, {"query": "C++", "match": "phrase"})
+    refs = result.preview["sources"]
+    assert len(refs) == 2
+    assert [
+        resolve_recall_source(1, dest, source, ref["source_id"]).turn_index for ref in refs
+    ] == [2, 1]
+    drawer = workspace_client.post("/agent/chat_sessions/search", json={"query": "C++"}).json()
+    assert [hit["turn_index"] for hit in drawer["matches"]] == [2, 1, 0]
+
+
+def test_different_messages_with_the_same_excerpt_remain_distinct(registry):
+    prefix = "Cobalt " + "very " * 40
+    sources = [_chat(prefix + ending) for ending in ("approved", "rejected")]
+    result = _execute(registry, sources[-1], {"query": "cobalt"})
+    evidence = json.loads(result.content)["evidence"]
+    assert evidence[0]["excerpt"] == evidence[1]["excerpt"]
+    assert {ref["chat_id"] for ref in result.preview["sources"]} == set(sources)
+
+
+def test_recall_prefers_whole_words_and_keeps_matching_rules(registry):
+    dest = _chat("Destination")
+    source = _chat("Rapid " + "development " * 20 + "API design is final.")
+    _chat("A rapid design draft.")
+    _chat("A later API draft.")
+    result = _execute(registry, dest, {"query": "api design"})
+    assert result.preview["sources"][0]["chat_id"] == source
+    assert "API design" in json.loads(result.content)["evidence"][0]["excerpt"]
+    result = _execute(registry, dest, {"query": "api"})
+    assert "API design" in json.loads(result.content)["evidence"][1]["excerpt"]
+    result = _execute(registry, dest, {"query": "design api", "match": "phrase"})
+    assert not result.preview["sources"]
+
+
+def test_coverage_counts_only_eligible_chats_and_keeps_date_scope(registry):
+    dest = _chat("Destination")
+    source = _chat("Project Atlas")
+    with SessionLocal() as session:
+        session.get(ChatSession, source).chat_history = json.dumps(
+            [
+                {"user": "Project Atlas", "timestamp": "2026-04-02T12:00:00Z"},
+                {"user": "Project Atlas old", "timestamp": "2025-01-01T12:00:00Z"},
+                {"user": "Project Atlas undated"},
+            ]
+        )
+        for _ in range(126):
+            session.add(ChatSession(user_id=1, chat_history="[]"))
+        session.commit()
+    for settings in [
+        {"memory_mode": "private"},
+        {"local_only_taint": True},
+        {"memory_enabled": False},
+    ]:
+        _chat("Project Atlas", **settings)
+    update_chat_history("Project Atlas", None, user_id=2)
+    result = _execute(registry, dest, {"query": "project atlas", "date_from": "2026-04-01"})
+    payload = json.loads(result.content)
+    assert payload["scanned_chats"] == 128 and not payload["partial"]
+    [ref] = result.preview["sources"]
+    assert ref["chat_id"] == source and payload["excludes_undated"]
 
 
 def test_citation_uses_saved_mapping_and_tracks_the_original_turn(workspace_client, citation):

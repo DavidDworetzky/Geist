@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import heapq
 import json
 import re
 from collections.abc import Iterator
@@ -32,9 +31,16 @@ from app.schemas.conversation_search import (
     SourceLocation,
 )
 from app.services.privacy_policy import get_workspace_privacy_mode
+from app.services.recall_ranking import (
+    Candidate,
+    preferred_occurrence,
+    ranked_evidence,
+    whole_match,
+)
 
 
 PAGE_SIZE = 32
+EVIDENCE_CHAT_LIMIT = 4 * PAGE_SIZE
 ROLES: tuple[Literal["user", "ai"], ...] = ("user", "ai")
 
 
@@ -122,7 +128,7 @@ def _message_hits(
     phrase: re.Pattern[str],
     terms: list[re.Pattern[str]],
     cancellation: Event | None,
-) -> Iterator[tuple[bool, MessageMatch]]:
+) -> Iterator[Candidate]:
     chat_id = row.chat_session_id
     if chat_id is None:
         return
@@ -151,16 +157,22 @@ def _message_hits(
                 continue
             match = phrase.search(message)
             exact = match is not None
-            if not match and terms:
-                hits = [term.search(message) for term in terms]
-                if all(hits):
-                    match = min((hit for hit in hits if hit), key=lambda hit: hit.start())
-            if not match:
+            if match:
+                hits = [match]
+            elif terms:
+                hits = [hit for term in terms if (hit := term.search(message))]
+                if len(hits) != len(terms):
+                    continue
+            else:
                 continue
-            start = max(0, match.start() - 40)
-            end = min(len(message), match.end() + 60)
-            yield (
-                exact,
+            if isinstance(params, RecallParams):
+                hits = [preferred_occurrence(hit) for hit in hits]
+            first_hit = min(hits, key=lambda hit: hit.start())
+            last_end = max(hit.end() for hit in hits)
+            span = last_end - first_hit.start()
+            start = max(0, first_hit.start() - 40)
+            end = min(len(message), last_end + 60, start + 300)
+            yield Candidate(
                 MessageMatch(
                     chat_id=chat_id,
                     turn_index=index,
@@ -173,23 +185,32 @@ def _message_hits(
                     timestamp=timestamp,
                     local_only=bool(row.local_only_taint),
                 ),
+                message,
+                exact,
+                all(whole_match(hit) for hit in hits),
+                span,
             )
 
 
 def _scan(
-    rows: Query[ChatSession], params: ChatSearchParams | RecallParams, cancellation: Event | None
+    rows: Query[ChatSession],
+    params: ChatSearchParams | RecallParams,
+    cancellation: Event | None,
+    *,
+    collect_evidence: bool = False,
 ) -> SearchPage:
     _check_cancelled(cancellation)
     if params.before_chat_id is not None:
         rows = rows.filter(ChatSession.chat_session_id < params.before_chat_id)
     if isinstance(params, ChatSearchParams) and params.resume_at:
         rows = rows.filter(ChatSession.chat_session_id <= params.resume_at.chat_id)
-    ordered = rows.order_by(ChatSession.chat_session_id.desc()).limit(PAGE_SIZE)
+    chat_limit = EVIDENCE_CHAT_LIMIT if collect_evidence else PAGE_SIZE
+    ordered = rows.order_by(ChatSession.chat_session_id.desc()).limit(chat_limit)
     phrase, terms = _patterns(params)
     scanned = 0
     last_id = None
 
-    def candidates() -> Iterator[tuple[bool, MessageMatch]]:
+    def candidates() -> Iterator[Candidate]:
         nonlocal scanned, last_id
         for row in ordered.yield_per(4):
             _check_cancelled(cancellation)
@@ -199,16 +220,13 @@ def _scan(
 
     resume_at = None
     if isinstance(params, RecallParams):
-        ranked = heapq.nlargest(
-            params.limit + 1,
-            candidates(),
-            key=lambda item: (item[0], item[1].timestamp or datetime.min.replace(tzinfo=UTC)),
-        )
-        matches = [hit for _, hit in ranked[: params.limit]]
+        ranked = ranked_evidence(candidates(), params.limit, deduplicate=collect_evidence)
+        matches = ranked[: params.limit]
         truncated = len(ranked) > params.limit
     else:
         matches = []
-        for _, hit in candidates():
+        for candidate in candidates():
+            hit = candidate.hit
             if len(matches) == params.page_size:
                 resume_at = DrawerCursor(
                     chat_id=hit.chat_id, turn_index=hit.turn_index, role=hit.role
@@ -217,9 +235,16 @@ def _scan(
             matches.append(hit)
         truncated = resume_at is not None
     _check_cancelled(cancellation)
+    cursor = last_id if scanned == chat_limit and not truncated else None
+    if collect_evidence and cursor is not None:
+        # Check for another eligible row without decrypting a 129th history.
+        older = rows.filter(ChatSession.chat_session_id < cursor)
+        if older.with_entities(ChatSession.chat_session_id).first() is None:
+            cursor = None
+        _check_cancelled(cancellation)
     return SearchPage(
         matches=matches,
-        before_chat_id=last_id if scanned == PAGE_SIZE and not truncated else None,
+        before_chat_id=cursor,
         resume_at=resume_at,
         scanned_chats=scanned,
         truncated=truncated,
@@ -244,12 +269,14 @@ def search_for_recall(
     cancellation: Event | None = None,
     *,
     include_local_only: bool = True,
+    collect_evidence: bool = False,
 ) -> SearchPage:
+    """Collect distinct model evidence across the budget or browse one ranked page."""
     with SessionLocal() as session:
         rows = _recall_rows(session, workspace_id, destination_chat_id)
-        if not include_local_only:
+        if collect_evidence or not include_local_only:
             rows = rows.filter_by(local_only_taint=False)
-        return _scan(rows, params, cancellation)
+        return _scan(rows, params, cancellation, collect_evidence=collect_evidence)
 
 
 def resolve_recall_source(
@@ -331,7 +358,8 @@ def resolve_citation(workspace_id: int, request: CitationRequest) -> CitationPre
         history = _history(source)
         phrase, terms = _patterns(query)
         result = None
-        for _, hit in _message_hits(source, history, query, phrase, terms, None):
+        for candidate in _message_hits(source, history, query, phrase, terms, None):
+            hit = candidate.hit
             if hit.source_id != ref.source_id:
                 continue
             if result is not None:

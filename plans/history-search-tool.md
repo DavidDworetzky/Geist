@@ -10,7 +10,7 @@ folder and pagination come from the server.
 
 Reuse the scoped scanner from #455. Exclude local-only sources from model calls
 until derived answers and subsequent provider requests can inherit the restriction.
-Bound work to four 32-chat windows, continuing past empty windows only. Report
+Rank across the full 128-chat budget as described in history-retrieval-quality.md. Report
 partial coverage and undated exclusions. Send numbered, untrusted evidence to the
 active model. Keep verified references on the tool record for the citation UI.
 Do not replay excerpts from saved transcripts or allow further tool actions

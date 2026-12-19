@@ -13,7 +13,8 @@ entries without rewriting them. Use a content-bound reference per speaker and tu
 with the original position for legacy entries. Recheck scope and content on resolution.
 A reference identifies evidence, never authorizes access. No new index or migration.
 
-Limit each scan to 32 eligible chats. Support cancellation and explicit date bounds.
+Limit each ordinary page to 32 eligible chats. The agent can rank across four pages.
+Support cancellation and explicit date bounds.
 Exclude undated entries when filtering by date. Rank recall within the scanned window
 and return no continuation when ranked results overflow. Narrow the query when
 truncated. The drawer uses resume_at for the first unreturned message, including
