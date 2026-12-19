@@ -332,6 +332,25 @@ def test_parse_review_response_rejects_truncated_errors_and_invalid_json() -> No
         raise AssertionError(f"expected ReviewError for {response}")
 
 
+def test_parse_review_response_keeps_billed_usage_on_failure() -> None:
+    try:
+        deepseek.parse_review_response(
+            completion('{"summary": "', finish_reason="length", usage={"cost": 0.05})
+        )
+    except deepseek.ReviewError as error:
+        assert error.usage == {"cost": 0.05}
+        assert "output-token limit" in str(error)
+    else:
+        raise AssertionError("expected ReviewError")
+
+
+def test_output_token_cap_fits_the_request_timeout() -> None:
+    observed_tokens_per_second = 220
+    seconds_at_cap = deepseek.MAX_OUTPUT_TOKENS / observed_tokens_per_second
+
+    assert seconds_at_cap < deepseek.OPENROUTER_TIMEOUT_SECONDS
+
+
 def test_post_with_retries_retries_transient_failures_only() -> None:
     sleep = mock.Mock()
     transient = deepseek.ReviewError("HTTP 429", retryable=True)
@@ -468,6 +487,8 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
         reviewed_paths=["app/a.py"],
         skipped=[("uv.lock", "lock, generated, or binary file")],
         unreviewed=["docs/big.md"],
+        failed=["app/b.py"],
+        truncated=["app/a.py"],
         usage=usage,
     )
 
@@ -488,6 +509,8 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
     assert "completion 3,000 tokens (2,000 reasoning); cost $0.0420" in body
     assert "`uv.lock` (lock, generated, or binary file)" in body
     assert "Not reviewed (over the size budget): `docs/big.md`" in body
+    assert "Not reviewed (review request failed): `app/b.py`" in body
+    assert "Partially reviewed (diff cut at 12,000 characters): `app/a.py`" in body
 
 
 def test_run_review_chunks_requests_and_aggregates_results() -> None:
@@ -584,9 +607,49 @@ def test_run_review_preserves_completed_chunks_when_a_later_chunk_fails() -> Non
         )
 
     assert outcome.reviewed_paths == ["app/m0.py"]
-    assert outcome.unreviewed == ["app/m1.py"]
-    assert "Review unavailable" in outcome.summary
+    assert outcome.unreviewed == []
+    assert outcome.failed == ["app/m1.py"]
+    assert "**Part 2/2:** Review unavailable (timed out)" in outcome.summary
     assert [item.title for item in outcome.findings] == ["a"]
+
+
+def test_run_review_counts_billed_usage_from_failed_parts() -> None:
+    files = [changed_file(f"app/m{index}.py", status="added") for index in range(2)]
+    complete = mock.Mock(
+        side_effect=[
+            deepseek.ReviewError("the model hit its output-token limit", usage={"cost": 0.04}),
+            ({"summary": "second", "findings": []}, {"cost": 0.01}),
+        ]
+    )
+
+    small_chunks = functools.partial(deepseek.pack_chunks, limit=400, max_chunks=2)
+    with mock.patch.object(deepseek, "pack_chunks", small_chunks):
+        outcome = deepseek.run_review(
+            {"number": 1, "title": "t"},
+            files,
+            fetch_source=lambda _: None,
+            complete=complete,
+            conventions="",
+        )
+
+    assert outcome.failed == ["app/m0.py"]
+    assert outcome.usage.requests == 2
+    assert round(outcome.usage.cost, 4) == 0.05
+
+
+def test_run_review_reports_truncated_files() -> None:
+    huge_patch = "@@ -1,1 +1,5000 @@\n" + "\n".join(f"+{'y' * 20}" for _ in range(5000))
+    files = [changed_file("app/big.py", huge_patch, "added"), changed_file("app/a.py")]
+
+    outcome = deepseek.run_review(
+        {"number": 1, "title": "t"},
+        files,
+        fetch_source=lambda _: None,
+        complete=mock.Mock(return_value=({"summary": "ok", "findings": []}, {})),
+        conventions="",
+    )
+
+    assert outcome.truncated == ["app/big.py"]
 
 
 def test_run_review_raises_when_every_chunk_fails() -> None:
