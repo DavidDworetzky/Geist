@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 
 from app.inference_pairing import atomic_write, ensure_private_dir
-from app.inference_tailscale import TailnetError, network
+from app.inference_tailscale import Tailnet, TailnetError, network
 from app.runtime_config import default_data_dir
 
 
@@ -53,11 +53,13 @@ def devices():
         raise HTTPException(503, str(error)) from None
 
 
-def verified_target(target: Target) -> tuple[Target, str | None]:
+def verified_target(
+    target: Target, *, snapshot: Tailnet | None = None
+) -> tuple[Target, str | None]:
     if not target.tailscale:
         return target, None
     try:
-        net = network()
+        net = snapshot if snapshot is not None else network()
         peer = net.resolve(target.host)
     except TailnetError as error:
         raise HTTPException(503, str(error)) from None
@@ -102,6 +104,31 @@ def probe(target):
     return hashlib.sha256(cert).hexdigest(), ssl.DER_cert_to_PEM_cert(cert)
 
 
+class _TailnetConnectionError(httpx.ConnectError):
+    pass
+
+
+class _TransportNetwork:
+    """Share a short-lived status lookup only within one pinned client."""
+
+    TTL_SECONDS = 2
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._snapshot: Tailnet | None = None
+        self._expires = 0.0
+
+    def current(self) -> Tailnet:
+        with self._lock:
+            if self._snapshot is None or time.monotonic() >= self._expires:
+                try:
+                    self._snapshot = network()
+                except TailnetError as error:
+                    raise _TailnetConnectionError(str(error)) from None
+                self._expires = time.monotonic() + self.TTL_SECONDS
+            return self._snapshot
+
+
 def transport(
     cert: str, *, base_url: str | None = None, identity: str | None = None
 ) -> httpx.Client:
@@ -109,28 +136,27 @@ def transport(
     context.check_hostname = False
     context.load_verify_locations(cadata=cert)
 
-    local_address = None
-    if identity is not None:
-        try:
-            local_address = network().local.host
-        except TailnetError as error:
-            raise httpx.ConnectError(str(error)) from None
+    tailnet = _TransportNetwork() if identity is not None else None
+    local_address = tailnet.current().local.host if tailnet else None
 
     class PinnedTransport(httpx.HTTPTransport):
         def handle_request(self, request):
-            if identity is not None:
+            if tailnet is not None:
                 try:
                     resolved, current = verified_target(
-                        Target(host=request.url.host, port=request.url.port or 443, tailscale=True)
+                        Target(host=request.url.host, port=request.url.port or 443, tailscale=True),
+                        snapshot=tailnet.current(),
                     )
                 except HTTPException as error:
-                    raise httpx.ConnectError(str(error.detail)) from None
+                    raise _TailnetConnectionError(str(error.detail)) from None
                 if (
                     current != identity
                     or request.url.scheme != "https"
                     or resolved.host != request.url.host
                 ):
-                    raise httpx.ConnectError("Tailscale device changed. Inspect the host again.")
+                    raise _TailnetConnectionError(
+                        "Tailscale device changed. Inspect the host again."
+                    )
             try:
                 return super().handle_request(request)
             except httpx.ConnectError as error:
@@ -283,6 +309,8 @@ def pair(target: Confirm):
                 )
                 response.raise_for_status()
                 model = response.json()["data"][0]
+    except _TailnetConnectionError as error:
+        raise HTTPException(503, str(error)) from None
     except (httpx.HTTPError, ValueError, KeyError, IndexError):
         raise HTTPException(503, "Could not verify the inference server") from None
     ensure_private_dir(path.parent)

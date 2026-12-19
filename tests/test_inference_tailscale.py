@@ -1,18 +1,24 @@
+import asyncio
+import ipaddress
 import json
 import socket
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 
 from app import inference_client as client
+from app import inference_console as console
 from app import inference_tailscale as ts
 from app.inference_console import TailnetAccess
 
 
 def test_pinned_transport_revalidates_on_every_request(status, monkeypatch):
     calls = []
+    now = 0.0
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: now))
 
     def send(self, request):
         calls.append(request.url.host)
@@ -22,14 +28,27 @@ def test_pinned_transport_revalidates_on_every_request(status, monkeypatch):
     monkeypatch.setattr(client.ssl.SSLContext, "load_verify_locations", lambda *a, **kw: None)
     target, identity = client.verified_target(client.Target(host="home", tailscale=True))
     base = client.address(target)
+    lookup = Mock(wraps=ts._status)
+    monkeypatch.setattr(ts, "_status", lookup)
     with client.transport("test", identity=identity) as session:
         session.get(base + "/v1/models")
+        now = 1.9
+        session.post(base + "/v1/chat/completions")
         with pytest.raises(httpx.ConnectError):
             session.get("https://100.64.1.2:9000/v1/models")
-        status["Peer"]["p"]["ID"] = "replacement"
         with pytest.raises(httpx.ConnectError):
+            session.get("http://100.64.1.2:8443/v1/models")
+        assert lookup.call_count == 1
+        now = 2.0
+        status["BackendState"] = "Stopped"
+        with pytest.raises(httpx.ConnectError, match="Connect to Tailscale"):
+            session.get(base + "/v1/models")
+        status["BackendState"] = "Running"
+        status["Peer"]["p"]["ID"] = "replacement"
+        with pytest.raises(httpx.ConnectError, match="device changed"):
             session.post(base + "/v1/chat/completions")
-    assert calls == ["100.64.1.2"]
+        assert lookup.call_count == 3
+    assert calls == ["100.64.1.2", "100.64.1.2"]
 
 
 @pytest.fixture
@@ -120,5 +139,62 @@ async def test_tailnet_socket_and_disconnect(status):
     status["BackendState"] = "Stopped"
     server = SimpleNamespace(should_exit=False)
     await gate.monitor(server)
-    assert server.should_exit
+    assert server.should_exit and gate.lost
     assert (await request("100.64.1.2")).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_slow_refresh_has_headroom_and_stale_peers_expire(status, monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(console, "time", SimpleNamespace(monotonic=lambda: now))
+    gate = TailnetAccess(FastAPI(), ts.network())
+    server = SimpleNamespace(should_exit=False)
+    remaining = []
+
+    async def slow_lookup(fn):
+        nonlocal now
+        now += 5.2
+        remaining.append(gate.expires - now)
+        return fn()
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+        server.should_exit = len(remaining) == 2
+
+    monkeypatch.setattr(console, "asyncio", SimpleNamespace(to_thread=slow_lookup, sleep=sleep))
+    await gate.monitor(server)
+    assert min(remaining) >= 2
+    assert gate.expires == pytest.approx(now - gate.REFRESH_SECONDS + 10)
+    now = gate.expires
+    transport = httpx.ASGITransport(app=gate, client=("100.64.1.2", 10000))
+    async with httpx.AsyncClient(transport=transport, base_url="https://test") as session:
+        assert (await session.get("/")).status_code == 403
+
+
+@pytest.mark.parametrize(("disconnect", "expected"), [(False, 0), (True, 1)])
+def test_host_exit_status(tmp_path, monkeypatch, disconnect, expected):
+    address = ipaddress.ip_address("127.0.0.1")
+    net = ts.Tailnet(ts.Device("self", str(address), "home"), ())
+    monkeypatch.setattr(console, "network", Mock(side_effect=[net, ts.TailnetError("offline")]))
+    monkeypatch.setattr(console, "ensure_identity", lambda path: (path / "test.pem", "test"))
+    monkeypatch.setattr(console, "InferenceModel", Mock())
+
+    async def serve_until_exit(server, listener, ready):
+        if not disconnect:
+            server.should_exit = True
+        async with asyncio.timeout(5):
+            while not server.should_exit:
+                await asyncio.sleep(0.01)
+        return True
+
+    monkeypatch.setattr(console, "_serve_until_exit", serve_until_exit)
+    args = SimpleNamespace(
+        tailscale=True,
+        port=0,
+        model="test",
+        llama_backend=None,
+        llama_device=None,
+        allow_system_ram=False,
+    )
+    assert console.serve(args, address, tmp_path) == expected

@@ -37,9 +37,12 @@ the fingerprint and approval steps above before leaving. The saved model is
 marked **Tailscale**. Try a prompt from a hotspot. Leave the host awake and
 running. Local-Only and Strict ZDR restrictions still apply on the client.
 
-If Tailscale disconnects on the host, reconnect and restart hosting. If the
-device or address changes, inspect it again before use. Check the port and
-grants if inspection times out. Interrupted turns require a new request.
+The client checks the destination on every request and reuses Tailscale
+status for up to two seconds per connection pool. If the host detects a
+disconnect or a change of local device, it exits with status 1. Reconnect
+and restart hosting. If the device or address changes, inspect it again
+before use. Check the port and grants if inspection times out. Interrupted
+turns require a new request.
 To return to LAN, stop hosting and explicitly choose the LAN interface,
 then inspect and confirm that destination on the client.
 
