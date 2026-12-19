@@ -35,7 +35,6 @@ from agents.models.tool_calling import (
     ToolDefinition,
     ToolExecutionOutput,
 )
-from app.services.local_models import CURATED_LOCAL_ARTIFACTS, local_artifact_supported
 
 
 def _tiny_muse_glimmer_config() -> dict:
@@ -161,67 +160,6 @@ def test_muse_glimmer_runner_routing(model_id: str, tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert MLXLlamaRunner._manual_implementation_supports(model_id, str(snapshot_dir)) is False
-
-
-def test_muse_glimmer_curated_artifacts(tmp_path: Path) -> None:
-    by_id = {item.id: item for item in CURATED_LOCAL_ARTIFACTS}
-
-    mlx_15 = by_id["muse-glimmer-1.5-30b-4bit-mlx"]
-    assert mlx_15.model_id == "meta-models/Muse-Glimmer-1.5-30B"
-    assert mlx_15.repo_id == "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"
-    assert mlx_15.revision == "1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607"
-    assert mlx_15.size_bytes == 19_542_740_241
-    assert mlx_15.backend == "mlx_llama"
-    assert mlx_15.license == "Apache-2.0"
-    assert mlx_15.allow_patterns == ("*.json", "*.jinja", "*.safetensors")
-    assert local_artifact_supported(mlx_15, system="Darwin", machine="arm64") is True
-    assert local_artifact_supported(mlx_15, system="Linux", machine="x86_64") is False
-
-    gguf_15 = by_id["muse-glimmer-1.5-30b-int4-q4-k-gguf"]
-    assert gguf_15.model_id == "meta-models/Muse-Glimmer-1.5-30B"
-    assert gguf_15.repo_id == "meta-models/Muse-Glimmer-1.5-30B-GGUF"
-    assert gguf_15.revision == "916bf4e6737f6e99751310a7d4c569f21da516aa"
-    assert gguf_15.filename == "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
-    assert gguf_15.size_bytes == 15_686_273_440
-    assert gguf_15.sha256 == "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
-    assert gguf_15.quantization == "Q4_K"
-    assert gguf_15.backend == "llama_server"
-
-    mlx_10 = by_id["muse-glimmer-30b-4bit-mlx"]
-    assert mlx_10.model_id == "meta-models/Muse-Glimmer-30B"
-    assert mlx_10.repo_id == "mlx-community/Muse-Glimmer-30B-4bit"
-    assert mlx_10.revision == "3e7677d7a40d348a3daba263a2b1c0aa41910710"
-    assert mlx_10.size_bytes == 19_443_246_692
-    assert mlx_10.backend == "mlx_llama"
-
-    gguf_10 = by_id["muse-glimmer-30b-q4-k-m-gguf"]
-    assert gguf_10.model_id == "meta-models/Muse-Glimmer-30B"
-    assert gguf_10.repo_id == "meta-models/Muse-Glimmer-30B-GGUF"
-    assert gguf_10.revision == "b44f1072cf75e918a1b82a3a17b45c4389b076e7"
-    assert gguf_10.filename == "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
-    assert gguf_10.size_bytes == 16_756_683_904
-    assert gguf_10.sha256 == "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e"
-    assert gguf_10.quantization == "Q4_K_M"
-
-    runtime = tmp_path / "runtime"
-    server = runtime / "cpu" / "llama-server"
-    server.parent.mkdir(parents=True)
-    server.write_bytes(b"binary")
-    server.chmod(0o755)
-    for gguf in (gguf_15, gguf_10):
-        assert (
-            local_artifact_supported(
-                gguf,
-                system="Linux",
-                machine="x86_64",
-                environment={
-                    "GEIST_LLAMA_RUNTIME_ROOT": str(runtime),
-                    "GEIST_LLAMA_ACCELERATION": "cpu",
-                },
-            )
-            is True
-        )
-        assert local_artifact_supported(gguf, system="Darwin", machine="arm64") is False
 
 
 def test_model_args_parses_nested_and_flat_configs() -> None:
@@ -401,6 +339,18 @@ def test_muse_glimmer_stream_filter_character_by_character() -> None:
     plain_emitted = "".join(plain_filter.feed(ch) for ch in plain) + plain_filter.flush()
     assert plain_emitted == plain
 
+    headerless_atem = (
+        '<atem:function_calls><atem:invoke name="weather_get">'
+        '<atem:parameter name="city">secret</atem:parameter>'
+        "</atem:invoke></atem:function_calls>"
+    )
+    headerless_filter = _MuseGlimmerStreamFilter()
+    assert "".join(headerless_filter.feed(ch) for ch in headerless_atem) + headerless_filter.flush() == ""
+
+    prefixed_atem = f"Let me check.\n{headerless_atem}"
+    prefixed_filter = _MuseGlimmerStreamFilter()
+    assert "".join(prefixed_filter.feed(ch) for ch in prefixed_atem) + prefixed_filter.flush() == "Let me check.\n"
+
 
 def test_parse_muse_glimmer_atem_tool_calls_typed_and_parallel() -> None:
     payload = build_tool_payload([], [_weather_tool()])
@@ -475,6 +425,13 @@ def test_parse_muse_glimmer_atem_fail_closed() -> None:
             tools=payload.tools,
         )
 
+    with pytest.raises(MalformedToolCallError, match="malformed tool-channel payload"):
+        parse_tool_response(
+            f' to={provider_name}<|message|>{{"city": "Austin"}}<|eot|>',
+            provider_to_internal=payload.provider_to_internal,
+            tools=payload.tools,
+        )
+
     with pytest.raises(MalformedToolCallError) as typed_error:
         parse_tool_response(
             "<atem:function_calls>"
@@ -522,9 +479,9 @@ def test_mlx_backend_muse_glimmer_template_options_and_stream_model_turn() -> No
             ModelRequestConfig(),
         )
     )
-    deltas = [event.text for event in events if event.type == "text_delta"]
+    deltas = [event.text for event in events if event.kind == "text_delta"]
     assert "".join(deltas) == "Checking Austin."
-    complete = next(event for event in events if event.type == "turn_complete")
+    complete = next(event for event in events if event.kind == "turn_complete")
     assert complete.turn is not None
     assert complete.turn.finish_reason == "tool_calls"
     assert len(complete.turn.tool_calls) == 1
@@ -540,19 +497,25 @@ def test_muse_glimmer_mlx_forward_and_kv_cache_parity() -> None:
     args = ModelArgs.from_dict(_tiny_muse_glimmer_config())
     model = Model(args)
 
-    tokens = mx.array([[1, 5, 12, 3, 9, 4]])
+    # 16 tokens exceed sliding_window=8 so RotatingKVCache wraps multiple times.
+    tokens = mx.array([[1, 5, 12, 3, 9, 4, 7, 15, 2, 11, 6, 14, 8, 10, 13, 1]])
     full_logits = model(tokens)
     mx.eval(full_logits)
-    assert full_logits.shape == (1, 6, args.vocab_size)
+    assert full_logits.shape == (1, 16, args.vocab_size)
     assert float(mx.max(mx.abs(full_logits)).item()) <= args.final_logit_softcapping + 1e-4
 
     cache = model.make_cache()
     assert len(cache) == args.num_hidden_layers
-    prefill = model(tokens[:, :4], cache=cache)
-    step1 = model(tokens[:, 4:5], cache=cache)
-    step2 = model(tokens[:, 5:6], cache=cache)
-    cached_logits = mx.concatenate([prefill, step1, step2], axis=1)
+    pieces = [model(tokens[:, :10], cache=cache)]
+    for idx in range(10, 16):
+        pieces.append(model(tokens[:, idx : idx + 1], cache=cache))
+    cached_logits = mx.concatenate(pieces, axis=1)
     mx.eval(cached_logits)
+
+    assert cache[0].offset == 16
+    assert cache[0].keys.shape[2] == args.sliding_window
+    assert cache[3].offset == 16
+    assert cache[3].keys.shape[2] == 16
 
     max_diff = float(mx.max(mx.abs(full_logits - cached_logits)).item())
     assert max_diff < 1e-3

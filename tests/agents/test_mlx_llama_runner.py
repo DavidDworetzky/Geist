@@ -1057,3 +1057,59 @@ def test_mlx_lm_discards_cache_when_the_prefix_changes(monkeypatch, cache_offset
     assert backend.last_stats["cached_prompt_tokens"] == 0
     assert backend._prompt_cache is (fresh_cache if retained else None)
     cache_module.make_prompt_cache.assert_called_once_with(backend.model)
+
+
+def test_muse_glimmer_mlx_sliding_window_kv_cache_parity():
+    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx_lm")
+    from agents.architectures.muse_glimmer.config import ModelArgs
+    from agents.architectures.muse_glimmer.model import Model
+
+    args = ModelArgs.from_dict(
+        {
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "hidden_size": 64,
+                "num_hidden_layers": 4,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "vocab_size": 128,
+                "rms_norm_eps": 1e-5,
+                "post_norm_eps": 1e-8,
+                "qk_scale_factor": 3.87,
+                "output_multiplier": 0.19611613513818404,
+                "final_logit_softcapping": 20.0,
+                "sliding_window": 8,
+                "layer_types": [
+                    "sliding_attention",
+                    "sliding_attention",
+                    "sliding_attention",
+                    "full_attention",
+                ],
+                "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0.0],
+                "tie_word_embeddings": False,
+            },
+        }
+    )
+    model = Model(args)
+
+    tokens = mx.array([[1, 5, 12, 3, 9, 4, 7, 15, 2, 11, 6, 14, 8, 10, 13, 1]])
+    full_logits = model(tokens)
+    mx.eval(full_logits)
+    assert full_logits.shape == (1, 16, args.vocab_size)
+    assert float(mx.max(mx.abs(full_logits)).item()) <= args.final_logit_softcapping + 1e-4
+
+    cache = model.make_cache()
+    pieces = [model(tokens[:, :10], cache=cache)]
+    for idx in range(10, 16):
+        pieces.append(model(tokens[:, idx : idx + 1], cache=cache))
+    cached_logits = mx.concatenate(pieces, axis=1)
+    mx.eval(cached_logits)
+
+    assert cache[0].offset == 16
+    assert cache[0].keys.shape[2] == args.sliding_window
+    assert cache[3].offset == 16
+    assert cache[3].keys.shape[2] == 16
+    assert float(mx.max(mx.abs(full_logits - cached_logits)).item()) < 1e-3

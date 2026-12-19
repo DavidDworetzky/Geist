@@ -271,12 +271,14 @@ class _MuseGlimmerStreamFilter:
 
     _VISIBLE_RECIPIENTS = frozenset({"user", "commentary"})
     _HEADER_PATTERN = re.compile(r"(?:<\|start\|>\s*assistant\b)?\s*to=([^\s<]+)<\|message\|>")
+    _ATEM_OPEN = "<atem:function_calls>"
+    _ATEM_CLOSE = "</atem:function_calls>"
     _END_MARKERS = (
         "<|eom|>",
         "<|eot|>",
         "<|end_of_text|>",
         "<|start|>",
-        "<atem:function_calls>",
+        _ATEM_OPEN,
     )
     _HEADER_ANCHORS = ("<|start|>", "to=")
     _MAX_HEADER_BUFFER = 160
@@ -284,6 +286,7 @@ class _MuseGlimmerStreamFilter:
     def __init__(self) -> None:
         self._buffer = ""
         self._in_visible = False
+        self._in_atem = False
         self._saw_markup = False
         self._emitted_any = False
         self._need_separator = False
@@ -310,6 +313,7 @@ class _MuseGlimmerStreamFilter:
                 "<|start|>".startswith(stripped)
                 or stripped.startswith("<|start|>")
                 or "<|message|>".startswith(stripped)
+                or cls._ATEM_OPEN.startswith(stripped)
             )
         if stripped in ("t", "to"):
             return True
@@ -336,8 +340,25 @@ class _MuseGlimmerStreamFilter:
         self._buffer += chunk
         output: list[str] = []
         while self._buffer:
+            if self._in_atem:
+                close_pos = self._buffer.find(self._ATEM_CLOSE)
+                if close_pos != -1:
+                    self._buffer = self._buffer[close_pos + len(self._ATEM_CLOSE) :]
+                    self._in_atem = False
+                    continue
+                retained = _stop_prefix_length(self._buffer, (self._ATEM_CLOSE,))
+                self._buffer = self._buffer[len(self._buffer) - retained :] if retained else ""
+                break
+
             if not self._in_visible:
                 match = self._HEADER_PATTERN.search(self._buffer)
+                atem_pos = self._buffer.find(self._ATEM_OPEN) if not self._saw_markup else -1
+                if atem_pos != -1 and (match is None or atem_pos < match.start()):
+                    if atem_pos:
+                        self._emit_visible(output, self._buffer[:atem_pos])
+                    self._in_atem = True
+                    self._buffer = self._buffer[atem_pos + len(self._ATEM_OPEN) :]
+                    continue
                 if match is not None:
                     if match.start() and not self._saw_markup:
                         self._emit_visible(output, self._buffer[: match.start()])
@@ -374,6 +395,9 @@ class _MuseGlimmerStreamFilter:
                     self._need_separator = True
                 if end_marker == "<|start|>":
                     self._buffer = self._buffer[end_pos:]
+                elif end_marker == self._ATEM_OPEN:
+                    self._in_atem = True
+                    self._buffer = self._buffer[end_pos + len(end_marker) :]
                 else:
                     self._buffer = self._buffer[end_pos + len(end_marker) :]
                 continue
@@ -387,6 +411,9 @@ class _MuseGlimmerStreamFilter:
 
     def flush(self) -> str:
         if not self._buffer:
+            return ""
+        if self._in_atem:
+            self._buffer = ""
             return ""
         if self._in_visible or not self._saw_markup:
             rest = strip_muse_glimmer_response_markup(self._buffer)

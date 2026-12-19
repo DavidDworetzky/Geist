@@ -279,7 +279,7 @@ def parse_tool_response(
         payloads = [match.group(1) for match in inkling_tool_matches]
         text = strip_inkling_response_markup(raw_response)
     elif _has_muse_glimmer_markup(raw_response) or _has_atem_markup(raw_response):
-        atem_blocks, payloads, text = _split_muse_glimmer_response(raw_response)
+        atem_blocks, text = _split_muse_glimmer_response(raw_response)
         for block in atem_blocks:
             parsed_values.extend(_parse_atem_block(block, tools or []))
     else:
@@ -455,15 +455,14 @@ def _parse_function_call(payload: str, tools: list[dict[str, Any]]) -> dict[str,
     return {"name": name, "arguments": arguments}
 
 
-def _split_muse_glimmer_response(raw_response: str) -> tuple[list[str], list[str], str]:
-    """Partition Muse Glimmer channel messages into ATEM blocks, JSON payloads, and visible text."""
+def _split_muse_glimmer_response(raw_response: str) -> tuple[list[str], str]:
+    """Partition Muse Glimmer channel messages into ATEM blocks and visible text."""
     atem_blocks: list[str] = []
-    json_payloads: list[str] = []
     segments = list(_MUSE_GLIMMER_SEGMENT_PATTERN.finditer(raw_response))
     if not segments:
         cleaned = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", raw_response).strip()
         blocks, visible_text = _extract_atem_blocks(cleaned)
-        return blocks, json_payloads, visible_text
+        return blocks, visible_text
 
     visible_parts: list[str] = []
     for match in segments:
@@ -486,12 +485,10 @@ def _split_muse_glimmer_response(raw_response: str) -> tuple[list[str], list[str
             if remainder:
                 raise MalformedToolCallError("Model returned unexpected text in ATEM tool channel")
             atem_blocks.extend(blocks)
-        elif stripped_body.startswith("{"):
-            json_payloads.append(stripped_body)
         else:
             raise MalformedToolCallError("Model returned malformed tool-channel payload")
 
-    return atem_blocks, json_payloads, "\n\n".join(visible_parts)
+    return atem_blocks, "\n\n".join(visible_parts)
 
 
 def _parse_atem_block(block_body: str, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
