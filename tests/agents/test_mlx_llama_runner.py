@@ -1109,7 +1109,7 @@ def test_muse_glimmer_mlx_sliding_window_kv_cache_parity():
     mx.eval(cached_logits)
 
     assert cache[0].offset == 16
-    assert cache[0].keys.shape[2] == args.sliding_window
+    assert cache[0].state[0].shape[2] == args.sliding_window
     assert cache[3].offset == 16
-    assert cache[3].keys.shape[2] == 16
+    assert cache[3].state[0].shape[2] == 16
     assert float(mx.max(mx.abs(full_logits - cached_logits)).item()) < 1e-3

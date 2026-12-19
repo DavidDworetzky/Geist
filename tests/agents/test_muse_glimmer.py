@@ -513,9 +513,9 @@ def test_muse_glimmer_mlx_forward_and_kv_cache_parity() -> None:
     mx.eval(cached_logits)
 
     assert cache[0].offset == 16
-    assert cache[0].keys.shape[2] == args.sliding_window
+    assert cache[0].state[0].shape[2] == args.sliding_window
     assert cache[3].offset == 16
-    assert cache[3].keys.shape[2] == 16
+    assert cache[3].state[0].shape[2] == 16
 
     max_diff = float(mx.max(mx.abs(full_logits - cached_logits)).item())
     assert max_diff < 1e-3
