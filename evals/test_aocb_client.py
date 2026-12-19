@@ -74,7 +74,7 @@ def test_temperature_is_omitted_when_unset(monkeypatch) -> None:
     """Some reasoning models reject any temperature but their default."""
     captured: dict[str, Any] = {}
 
-    def capture(request, timeout):  # type: ignore[no-untyped-def]
+    def capture(request, timeout):
         captured.update(json.loads(request.data))
         return FakeResponse(completion("ok"))
 

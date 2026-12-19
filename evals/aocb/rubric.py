@@ -272,9 +272,9 @@ def extract_verdict_object(
         if isinstance(candidate, dict) and "label" in candidate:
             candidates.append(candidate)
     if valid_labels is not None:
-        for candidate in candidates:
-            if str(candidate.get("label", "")).strip().upper() in valid_labels:
-                return candidate
+        for labelled in candidates:
+            if str(labelled.get("label", "")).strip().upper() in valid_labels:
+                return labelled
     return candidates[0] if candidates else None
 
 
