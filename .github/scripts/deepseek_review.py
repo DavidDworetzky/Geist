@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Review pull requests with Qwen through OpenRouter.
+"""Review pull requests with DeepSeek through OpenRouter.
 
 The reviewer sends a line-numbered diff plus nearby unchanged lines, never the
 whole repository, and posts one COMMENT review made of a summary and inline
@@ -22,10 +22,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-DEFAULT_MODEL = "qwen/qwen3.8-max-0902"
+DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 DEFAULT_REASONING_EFFORT = "high"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
-COMMAND_PATTERN = re.compile(r"(?<![\w-])@qwen\s+review\b", re.IGNORECASE)
+COMMAND_PATTERN = re.compile(r"(?<![\w-])@deepseek\s+review\b", re.IGNORECASE)
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 MAX_FILE_PATCH_CHARS = 12_000
@@ -70,7 +70,7 @@ BACKTICK_RUN_PATTERN = re.compile(r"`+")
 MENTION_PATTERN = re.compile(r"(?<!\w)@(?=\w)")
 
 SYSTEM_PROMPT = """\
-You are Qwen Review, a senior code reviewer for the Geist repository. You review \
+You are DeepSeek Review, a senior code reviewer for the Geist repository. You review \
 one pull request diff at a time and report only findings that a maintainer should \
 act on before merging.
 
@@ -278,7 +278,7 @@ class GitHubClient:
             "Accept": accept,
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
-            "User-Agent": "geist-qwen-review",
+            "User-Agent": "geist-deepseek-review",
             "X-GitHub-Api-Version": "2022-11-28",
         }
 
@@ -607,7 +607,7 @@ def request_review(
         "Accept": "application/json",
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
-        "X-Title": "Geist Qwen review",
+        "X-Title": "Geist DeepSeek review",
     }
     body = post_with_retries(OPENROUTER_CHAT_URL, headers, payload)
     try:
@@ -682,7 +682,7 @@ def run_review(
                 f"**Part {index}/{len(chunks)}:** Review unavailable; "
                 "the files in this part were not reviewed."
             )
-            print(f"::warning::Qwen review part {index}/{len(chunks)} failed: {error}")
+            print(f"::warning::DeepSeek review part {index}/{len(chunks)} failed: {error}")
             continue
         completed_chunks.append(chunk)
         usage.add(chunk_usage)
@@ -790,7 +790,7 @@ def format_review_body(
         if findings
         else "**Findings:** none."
     )
-    sections = ["### Qwen review", "", outcome.summary, "", tally]
+    sections = ["### DeepSeek review", "", outcome.summary, "", tally]
     if general:
         sections.extend(["", "#### Findings not attached to a diff line"])
         for finding in general:
@@ -874,18 +874,20 @@ def main() -> int:
 
     pull_number = review_target(event_name, event)
     if pull_number is None:
-        print("This event did not request a Qwen review.")
+        print("This event did not request a DeepSeek review.")
         return 0
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if not api_key:
-        print("::warning::The OPENROUTER_API_KEY secret is not available; skipping Qwen review.")
+        print(
+            "::warning::The OPENROUTER_API_KEY secret is not available; skipping DeepSeek review."
+        )
         return 0
     github_token = os.environ.get("GITHUB_TOKEN", "").strip()
     if not github_token:
         raise ReviewError("GITHUB_TOKEN is not set")
-    model = os.environ.get("QWEN_REVIEW_MODEL", "").strip() or DEFAULT_MODEL
+    model = os.environ.get("DEEPSEEK_REVIEW_MODEL", "").strip() or DEFAULT_MODEL
     reasoning_effort = (
-        os.environ.get("QWEN_REVIEW_REASONING_EFFORT", "").strip() or DEFAULT_REASONING_EFFORT
+        os.environ.get("DEEPSEEK_REVIEW_REASONING_EFFORT", "").strip() or DEFAULT_REASONING_EFFORT
     )
 
     repository = str(event["repository"]["full_name"])
@@ -917,14 +919,14 @@ def main() -> int:
             f"/repos/{repository}/issues/{pull_number}/comments",
             {
                 "body": sanitize_markdown(
-                    f"### Qwen review\n\nThe review could not complete: {error}", 1_000
+                    f"### DeepSeek review\n\nThe review could not complete: {error}", 1_000
                 )
             },
         )
         raise
 
-    usage_line = f"Qwen review usage for #{pull_number} ({model}): {outcome.usage.describe()}"
-    print(f"::notice title=Qwen review usage::{usage_line}")
+    usage_line = f"DeepSeek review usage for #{pull_number} ({model}): {outcome.usage.describe()}"
+    print(f"::notice title=DeepSeek review usage::{usage_line}")
     write_step_summary(usage_line)
 
     inline, general = split_findings(outcome.findings, outcome.commentable_lines)
@@ -945,5 +947,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (ReviewError, KeyError, TypeError, ValueError) as error:
-        print(f"Qwen review failed: {error}", file=sys.stderr)
+        print(f"DeepSeek review failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error
