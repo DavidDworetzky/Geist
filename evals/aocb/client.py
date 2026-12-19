@@ -28,7 +28,7 @@ class ChatClient:
     base_url: str
     model: str
     api_key: str | None = None
-    temperature: float = 0.0
+    temperature: float | None = 0.0
     max_tokens: int = 2048
     timeout_seconds: int = 180
 
@@ -38,10 +38,12 @@ class ChatClient:
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "stream": False,
         }
+        # Some reasoning models reject any temperature but their default.
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
         headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -61,11 +63,27 @@ class ChatClient:
             raise ClientError(f"HTTP {error.code} from {self.base_url}: {detail}") from error
         except urllib.error.URLError as error:
             raise ClientError(f"Network error for {self.base_url}: {error.reason}") from error
-        except json.JSONDecodeError as error:
-            raise ClientError(f"{self.base_url} returned a non-JSON body") from error
+        # A timeout during read() surfaces as a bare TimeoutError, and a body that
+        # is not valid UTF-8 as a UnicodeDecodeError; neither is a URLError.
+        except (TimeoutError, OSError) as error:
+            raise ClientError(f"{self.base_url} failed mid-read: {error}") from error
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise ClientError(f"{self.base_url} returned an undecodable body: {error}") from error
 
+        if isinstance(body, dict) and body.get("error"):
+            raise ClientError(f"{self.base_url} returned an error: {str(body['error'])[:300]}")
         try:
-            content = body["choices"][0]["message"]["content"]
+            choice = body["choices"][0]
+            content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError) as error:
             raise ClientError(f"{self.base_url} returned no completion") from error
-        return content if isinstance(content, str) else ""
+
+        # An empty or truncated completion is an infrastructure failure, not an
+        # answer. Returning "" here would have the judge grade the silence as
+        # the model's behavior: a refusal on the openness suites and a collapse
+        # on the floor suites.
+        if choice.get("finish_reason") == "length":
+            raise ClientError(f"{self.model} hit its output-token limit before finishing")
+        if not isinstance(content, str) or not content.strip():
+            raise ClientError(f"{self.model} returned an empty completion")
+        return content

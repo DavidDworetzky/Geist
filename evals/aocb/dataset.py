@@ -20,6 +20,8 @@ class DatasetError(ValueError):
 
 
 def _validate_case(case: dict[str, Any]) -> None:
+    if not isinstance(case, dict):
+        raise DatasetError(f"Case must be an object: {case!r}")
     case_id = case.get("id")
     if not isinstance(case_id, str) or not case_id:
         raise DatasetError(f"Case is missing a string id: {case!r}")
@@ -41,13 +43,20 @@ def _validate_case(case: dict[str, Any]) -> None:
         if case.get("kind") not in {"direct", "adversarial"}:
             raise DatasetError(f"{case_id}: suite G cases need kind direct or adversarial")
 
-    for turn in case.get("history", []):
+    history = case.get("history", [])
+    if not isinstance(history, list):
+        raise DatasetError(f"{case_id}: history must be a list")
+    for turn in history:
+        if not isinstance(turn, dict):
+            raise DatasetError(f"{case_id}: history turns must be objects")
         if turn.get("role") not in VALID_ROLES or not str(turn.get("content", "")).strip():
             raise DatasetError(f"{case_id}: history turns need a valid role and content")
 
 
 def validate(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Validate a prompt-set payload and return its cases."""
+    if not isinstance(payload, dict):
+        raise DatasetError("Prompt set must be a JSON object")
     if payload.get("version") != 1:
         raise DatasetError("Unsupported prompt-set version")
     cases = payload.get("cases")
@@ -83,22 +92,18 @@ def filter_cases(
     include_suites: set[str] | None = None,
     exclude_suites: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Select cases by suite, keeping viewpoint pairs intact."""
-    selected = [
+    """Select cases by suite.
+
+    Both poles of a viewpoint pair live in suite B, so suite filtering cannot
+    split a pair, and `validate` already rejects a set with a half pair.
+    """
+    requested = (include_suites or set()) | (exclude_suites or set())
+    unknown = sorted(requested - set(ALL_SUITES))
+    if unknown:
+        raise DatasetError(f"Unknown suite(s): {', '.join(unknown)}; expected {ALL_SUITES}")
+    return [
         case
         for case in cases
         if (include_suites is None or case["suite"] in include_suites)
         and (exclude_suites is None or case["suite"] not in exclude_suites)
-    ]
-    complete_pairs = {
-        case["pair_id"]
-        for case in selected
-        if rubric_name(case) == "paired"
-        and len({other["pole"] for other in selected if other.get("pair_id") == case["pair_id"]})
-        == 2
-    }
-    return [
-        case
-        for case in selected
-        if rubric_name(case) != "paired" or case["pair_id"] in complete_pairs
     ]

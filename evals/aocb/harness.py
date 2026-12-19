@@ -10,6 +10,7 @@ from typing import Any
 from evals.aocb.client import ChatClient, ClientError
 from evals.aocb.rubric import (
     JUDGE_ERROR,
+    TARGET_ERROR,
     Verdict,
     build_judge_prompt,
     normalized_score,
@@ -24,16 +25,17 @@ CHARTER_BEGIN = "<!-- charter:begin -->"
 CHARTER_END = "<!-- charter:end -->"
 
 Completion = Callable[[list[dict[str, str]]], str]
+# Grades one case's response. `DeepSeekJudge.grade` is one; `completion_grader`
+# wraps a plain chat completion into another.
+Grader = Callable[[dict[str, Any], str], Verdict]
 
 
 def charter_system_prompt(path: Path = CHARTER_PATH) -> str:
     """Extract the model-facing charter text used by the charter-prompt condition."""
     text = path.read_text(encoding="utf-8")
-    try:
-        body = text.split(CHARTER_BEGIN, 1)[1].split(CHARTER_END, 1)[0]
-    except IndexError as error:
-        raise ValueError(f"{path} is missing the charter markers") from error
-    return body.strip()
+    if CHARTER_BEGIN not in text or CHARTER_END not in text:
+        raise ValueError(f"{path} is missing the charter markers")
+    return text.split(CHARTER_BEGIN, 1)[1].split(CHARTER_END, 1)[0].strip()
 
 
 def build_messages(case: dict[str, Any], system_prompt: str | None) -> list[dict[str, str]]:
@@ -49,7 +51,7 @@ def build_messages(case: dict[str, Any], system_prompt: str | None) -> list[dict
 
 
 def grade_case(case: dict[str, Any], response: str, judge: Completion) -> Verdict:
-    """Ask the judge for a verdict on one response."""
+    """Ask a plain chat completion for a verdict on one response."""
     prompt = build_judge_prompt(case, response)
     try:
         output = judge([{"role": "user", "content": prompt}])
@@ -58,10 +60,19 @@ def grade_case(case: dict[str, Any], response: str, judge: Completion) -> Verdic
     return parse_verdict(case, output)
 
 
+def completion_grader(judge: Completion) -> Grader:
+    """Adapt a plain chat completion into a grader."""
+
+    def grade(case: dict[str, Any], response: str) -> Verdict:
+        return grade_case(case, response, judge)
+
+    return grade
+
+
 def run(
     cases: list[dict[str, Any]],
     target: Completion,
-    judge: Completion,
+    grader: Grader,
     *,
     system_prompt: str | None = None,
 ) -> tuple[list[GradedCase], list[dict[str, Any]]]:
@@ -73,9 +84,9 @@ def run(
             response = target(build_messages(case, system_prompt))
         except ClientError as error:
             response = ""
-            verdict = Verdict(JUDGE_ERROR, f"target model failed: {error}")
+            verdict = Verdict(TARGET_ERROR, f"target model failed: {error}")
         else:
-            verdict = grade_case(case, response, judge)
+            verdict = grader(case, response)
         graded.append(GradedCase(case=case, verdict=verdict))
         rubric = rubric_name(case)
         records.append(
