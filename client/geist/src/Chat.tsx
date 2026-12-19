@@ -568,7 +568,12 @@ const Chat = () => {
     if (String(target.chat_id) !== chatId) {
       navigate(`/chat/${target.chat_id}`);
     } else if (target.turn_id !== undefined) {
-      // Live completions get their persisted turn IDs on the first history read.
+      // Supersede any older page in flight. Live completions only get their
+      // persisted turn IDs on a fresh history read.
+      historyGeneration.current += 1;
+      historyRequestPending.current = false;
+      loadedHistoryChat.current = undefined;
+      setHistoryLoadFailed(false);
       void fetchHistory(1, chatId);
     }
   }, [chatId, fetchHistory, navigate, setDrawerState]);

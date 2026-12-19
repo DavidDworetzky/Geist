@@ -259,6 +259,40 @@ describe('Chat history panel', () => {
     expect(await screen.findByText('A blue cover')).toHaveFocus();
   });
 
+  it('refreshes same-chat citations even while an older page is loading', async () => {
+    mockUseRealTranscript = true;
+    HTMLElement.prototype.scrollIntoView = jest.fn();
+    const ref = { number: 1, chat_id: 42, source_id: 'a'.repeat(64) };
+    const target = { ...ref, role: 'user', title: 'Notes', timestamp: null,
+      turn_id: 'persisted', turn_index: 19, snippet: 'A blue cover' };
+    const answer = { user: 'What color?', ai: 'Blue [1]', run_id: 'answer', status: 'completed',
+      tool_calls: [{ id: 'call', name: 'history.search', status: 'succeeded', preview: { sources: [ref] } }] };
+    let finish!: (value: Response) => void;
+    const older = new Promise<Response>(resolve => { finish = resolve; });
+    let firstPageReads = 0;
+    const response = (body: unknown) => ({ ok: true, json: async () => body } as Response);
+    global.fetch = jest.fn(async url => {
+      if (String(url).endsWith('/resolve')) return response(target);
+      if (String(url).includes('page=2')) return older;
+      firstPageReads += 1;
+      return response({ total_messages: 21, chat_history: [
+        ...Array.from({ length: 18 }, (_, i) => ({ user: String(i), ai: 'Answer' })),
+        { user: target.snippet, ai: 'OK', turn_id: firstPageReads > 1 ? target.turn_id : undefined },
+        answer,
+      ] });
+    });
+    render(<MemoryRouter initialEntries={['/chat/42']}><Routes>
+      <Route path="/chat/:chatId" element={<Chat />} />
+    </Routes></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Preview source 1' }));
+    expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('page=2'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open original message' }));
+    await act(async () => { finish(response({ total_messages: 21, chat_history: [{ user: 'Old', ai: 'OK' }] })); });
+    await waitFor(() => expect(screen.getByText('A blue cover')).toHaveFocus());
+    expect(firstPageReads).toBe(2);
+    expect(screen.queryByText(/matching message is no longer available/)).not.toBeInTheDocument();
+  });
+
   it('does not focus a replacement turn at the same offset', async () => {
     await openCitation(true);
     expect(await screen.findByText('The matching message is no longer available.')).toBeInTheDocument();
