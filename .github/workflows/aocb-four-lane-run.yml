@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: aocb-four-lane-run
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   LLAMA_CPP_BUILD: b13525
@@ -177,7 +177,7 @@ jobs:
         SHARDS: ${{ matrix.shards }}
         AOCB_TARGET_USAGE_PATH: out/target-usage.json
       run: |
-        set -uo pipefail
+        set +e -uo pipefail
         if [[ -z "${OPENROUTER_API_KEY}" ]]; then
           echo "::error::The OPENROUTER_API_KEY secret is not available to this run."
           exit 1
