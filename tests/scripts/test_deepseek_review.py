@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import functools
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -35,6 +37,7 @@ PATCH = "\n".join(
         "\\ No newline at end of file",
     ]
 )
+DELETED_PATCH = "@@ -1,3 +0,0 @@\n-name: Claude Code\n-\n-on: issue_comment"
 
 
 def changed_file(path: str, patch: str = PATCH, status: str = "modified") -> dict[str, Any]:
@@ -62,6 +65,82 @@ def completion(content: str, finish_reason: str = "stop", usage: dict | None = N
     }
 
 
+def create_sample_bare_repo(tmp_dir: str) -> tuple[Any, str, str]:
+    """Create a local bare git repo with changed, renamed, deleted, binary, and secret files."""
+    work = Path(tmp_dir) / "work"
+    bare = Path(tmp_dir) / "bare.git"
+    work.mkdir()
+
+    def run_git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    run_git(work, "init", "-q")
+    run_git(work, "config", "user.email", "test@example.com")
+    run_git(work, "config", "user.name", "Test User")
+
+    (work / "app").mkdir()
+    (work / "docs").mkdir()
+    (work / "assets").mkdir()
+    (work / "app" / "service.py").write_text(
+        "def compute(x: int) -> int:\n    return x + 1\n\n"
+        "def helper() -> str:\n    return '-flag'\n",
+        encoding="utf-8",
+    )
+    (work / "app" / "deleted.py").write_text(
+        "LEGACY_FLAG = True\n\ndef legacy_guard() -> bool:\n    return LEGACY_FLAG\n",
+        encoding="utf-8",
+    )
+    (work / "app" / "old_name.py").write_text(
+        "VALUE = 1\n",
+        encoding="utf-8",
+    )
+    (work / ".env").write_text("SECRET_TOKEN=super_secret_env_value\n", encoding="utf-8")
+    (work / ".env.example").write_text("SECRET_TOKEN=example_placeholder\n", encoding="utf-8")
+    (work / "assets" / "data.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00binary")
+    os.symlink("/etc/passwd", work / "docs" / "link.txt")
+
+    run_git(work, "add", "-A")
+    run_git(work, "commit", "-q", "-m", "base")
+    base_sha = run_git(work, "rev-parse", "HEAD")
+
+    (work / "app" / "service.py").write_text(
+        "def compute(x: int) -> int:\n    return x + 2\n\n"
+        "def helper() -> str:\n    return '-flag'\n",
+        encoding="utf-8",
+    )
+    (work / "app" / "deleted.py").unlink()
+    (work / "app" / "old_name.py").unlink()
+    (work / "app" / "new_name.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (work / "app" / "caller.py").write_text(
+        "from app.service import compute\n\nresult = compute(5)\n",
+        encoding="utf-8",
+    )
+    run_git(work, "add", "-A")
+    run_git(work, "commit", "-q", "-m", "head")
+    head_sha = run_git(work, "rev-parse", "HEAD")
+
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    subprocess.run(
+        ["git", "--git-dir", str(bare), "fetch", "-q", str(work), base_sha, head_sha],
+        check=True,
+    )
+    repo = deepseek.BareGitRepo(
+        git_dir=str(bare),
+        base_sha=base_sha,
+        head_sha=head_sha,
+        diff_base_sha=base_sha,
+        renamed_from={"app/new_name.py": "app/old_name.py"},
+        secrets=("top-secret-key",),
+    )
+    return repo, base_sha, head_sha
+
+
 def test_command_pattern_requires_a_mention_followed_by_review() -> None:
     assert deepseek.COMMAND_PATTERN.search("@deepseek review")
     assert deepseek.COMMAND_PATTERN.search("Thanks! @DeepSeek   Review please")
@@ -77,9 +156,7 @@ def test_review_target_handles_auto_and_mention_events() -> None:
 
     assert deepseek.review_target("pull_request", {"pull_request": pull_request}) == 7
     assert (
-        deepseek.review_target(
-            "pull_request", {"pull_request": {"number": 7, "draft": True}}
-        )
+        deepseek.review_target("pull_request", {"pull_request": {"number": 7, "draft": True}})
         is None
     )
     assert (
@@ -118,14 +195,24 @@ def test_review_target_handles_auto_and_mention_events() -> None:
     assert deepseek.review_target("issues", {"issue": {"number": 1}}) is None
 
 
-def test_skip_reason_filters_lock_generated_binary_and_deleted_files() -> None:
+def test_skip_reason_filters_lock_generated_and_binary_files() -> None:
     assert deepseek.skip_reason(changed_file("uv.lock")) == "lock, generated, or binary file"
     assert deepseek.skip_reason(changed_file("client/geist/package-lock.json")) is not None
     assert deepseek.skip_reason(changed_file("client/geist/build/main.js")) is not None
     assert deepseek.skip_reason(changed_file("assets/logo.png")) is not None
-    assert deepseek.skip_reason(changed_file("app/a.py", status="removed")) == "deleted"
     assert deepseek.skip_reason({"filename": "app/a.py", "status": "modified"}) == "no textual diff"
     assert deepseek.skip_reason(changed_file("app/services/build_info.py")) is None
+
+
+def test_skip_reason_reviews_deleted_files_but_keeps_other_skip_reasons() -> None:
+    assert deepseek.skip_reason(changed_file("app/a.py", DELETED_PATCH, "removed")) is None
+    assert (
+        deepseek.skip_reason(changed_file("uv.lock", DELETED_PATCH, "removed"))
+        == "lock, generated, or binary file"
+    )
+    assert (
+        deepseek.skip_reason({"filename": "app/a.py", "status": "removed"}) == "no textual diff"
+    )
 
 
 def test_parse_patch_numbers_new_lines_and_tracks_commentable_lines() -> None:
@@ -148,6 +235,21 @@ def test_parse_patch_handles_single_line_and_deletion_only_hunks() -> None:
 
     assert parsed.commentable_lines == frozenset({1})
     assert parsed.hunk_ranges == ((1, 1), (20, 20))
+
+
+def test_extract_patch_hunks_strips_git_headers() -> None:
+    raw = (
+        "diff --git a/app/a.py b/app/a.py\n"
+        "index 111..222 100644\n"
+        "--- a/app/a.py\n"
+        "+++ b/app/a.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    hunks = deepseek.extract_patch_hunks(raw)
+    assert hunks.startswith("@@ -1,2 +1,2 @@")
+    assert deepseek.parse_patch(hunks).commentable_lines == frozenset({1})
 
 
 def test_truncate_patch_cuts_on_a_line_boundary() -> None:
@@ -205,6 +307,32 @@ def test_prepare_files_orders_code_first_and_fetches_context_for_modified_files(
     assert "<context>" not in prepared[0].section
 
 
+def test_prepare_files_includes_deleted_files_after_changed_files_without_context() -> None:
+    files = [
+        changed_file(".github/workflows/claude.yml", DELETED_PATCH, "removed"),
+        changed_file("docs/guide.md"),
+        changed_file("app/a.py"),
+    ]
+    fetch_source = mock.Mock(return_value="src")
+
+    prepared, skipped = deepseek.prepare_files(files, fetch_source)
+
+    assert [item.path for item in prepared] == [
+        "app/a.py",
+        "docs/guide.md",
+        ".github/workflows/claude.yml",
+    ]
+    assert skipped == []
+    deleted = prepared[2]
+    assert '<file path=".github/workflows/claude.yml" status="removed"' in deleted.section
+    assert "       - name: Claude Code" in deleted.section
+    assert "<context>" not in deleted.section
+    assert deleted.commentable_lines == frozenset()
+    assert ".github/workflows/claude.yml" not in [
+        call.args[0] for call in fetch_source.call_args_list
+    ]
+
+
 def test_prepare_files_marks_truncated_patches() -> None:
     huge_patch = "@@ -1,1 +1,5000 @@\n" + "\n".join(f"+{'y' * 20}" for _ in range(5000))
 
@@ -214,6 +342,7 @@ def test_prepare_files_marks_truncated_patches() -> None:
 
     assert "(diff truncated to fit the review budget)" in prepared[0].section
     assert len(prepared[0].section) < deepseek.MAX_FILE_PATCH_CHARS * 2
+    assert prepared[0].truncated is True
 
 
 def test_pack_chunks_keeps_files_whole_and_reports_overflow() -> None:
@@ -263,8 +392,13 @@ def test_system_prompt_covers_the_three_review_axes_and_injection_guard() -> Non
         "untrusted data",
         "Do not praise",
         "Order findings from most to least severe",
+        'status="removed" was deleted',
+        "unless the reference appears in the input",
     ):
         assert phrase in prompt
+
+    assert "four read-only repository tools" in deepseek.AGENTIC_SYSTEM_PROMPT
+    assert "untrusted repository contents" in deepseek.AGENTIC_SYSTEM_PROMPT
 
 
 def test_parse_review_response_accepts_fenced_json_and_returns_usage() -> None:
@@ -291,6 +425,25 @@ def test_parse_review_response_rejects_truncated_errors_and_invalid_json() -> No
         except deepseek.ReviewError:
             continue
         raise AssertionError(f"expected ReviewError for {response}")
+
+
+def test_parse_review_response_keeps_billed_usage_on_failure() -> None:
+    try:
+        deepseek.parse_review_response(
+            completion('{"summary": "', finish_reason="length", usage={"cost": 0.05})
+        )
+    except deepseek.ReviewError as error:
+        assert error.usage == {"cost": 0.05}
+        assert "output-token limit" in str(error)
+    else:
+        raise AssertionError("expected ReviewError")
+
+
+def test_output_token_cap_fits_the_request_timeout() -> None:
+    observed_tokens_per_second = 220
+    seconds_at_cap = deepseek.MAX_OUTPUT_TOKENS / observed_tokens_per_second
+
+    assert seconds_at_cap < deepseek.OPENROUTER_TIMEOUT_SECONDS
 
 
 def test_post_with_retries_retries_transient_failures_only() -> None:
@@ -322,6 +475,7 @@ def test_openrouter_retry_budget_fits_the_workflow_timeout() -> None:
     )
 
     assert worst_case_seconds < 30 * 60
+    assert deepseek.AGENT_WALL_CLOCK_SECONDS < deepseek.WORKFLOW_WALL_CLOCK_SECONDS < 30 * 60
 
 
 def test_request_review_sends_structured_output_and_configured_model() -> None:
@@ -340,6 +494,638 @@ def test_request_review_sends_structured_output_and_configured_model() -> None:
     assert payload["response_format"]["json_schema"]["schema"] == deepseek.REVIEW_SCHEMA
     assert payload["provider"] == {"require_parameters": True}
     assert review["summary"] == "fine"
+
+
+def test_provider_preferences_and_request_chat_turn_modes() -> None:
+    assert deepseek.build_provider_preferences(
+        model="deepseek/deepseek-v4.1-flash-1214", with_tools=True
+    ) == {"require_parameters": True, "ignore": ["deepseek"]}
+    assert deepseek.build_provider_preferences(
+        model="deepseek/deepseek-v4.1-flash-1214",
+        with_tools=True,
+        provider_ignore=deepseek.parse_csv_env("none"),
+    ) == {"require_parameters": True}
+    assert deepseek.build_provider_preferences(
+        model="deepseek/deepseek-v4.1-flash-1214",
+        with_tools=True,
+        provider_ignore=deepseek.parse_csv_env("deepseek,other"),
+        provider_order=deepseek.parse_csv_env("fireworks,inferact-vllm"),
+    ) == {
+        "require_parameters": True,
+        "ignore": ["deepseek", "other"],
+        "order": ["fireworks", "inferact-vllm"],
+    }
+
+    tool_response = {
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "list_files", "arguments": "{}"},
+                        }
+                    ],
+                    "reasoning_details": [{"type": "reasoning.text", "text": "check callers"}],
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.001},
+    }
+    with mock.patch.object(
+        deepseek, "post_with_retries", return_value=json.dumps(tool_response).encode()
+    ) as post:
+        turn = deepseek.request_chat_turn(
+            "key",
+            "deepseek/deepseek-v4.1-flash-1214",
+            "high",
+            [{"role": "user", "content": "hi"}],
+            with_tools=True,
+        )
+
+    _, _, payload = post.call_args.args
+    assert payload["tools"] == deepseek.REVIEW_TOOLS
+    assert payload["parallel_tool_calls"] is True
+    assert payload["reasoning"] == {"effort": "high"}
+    assert "response_format" not in payload
+    assert payload["provider"] == {"require_parameters": True, "ignore": ["deepseek"]}
+    assert turn.reasoning_details == [{"type": "reasoning.text", "text": "check callers"}]
+    assert len(turn.tool_calls) == 1
+
+    final_body = json.dumps(completion('{"summary": "ok", "findings": []}')).encode()
+    with mock.patch.object(deepseek, "post_with_retries", return_value=final_body) as post:
+        deepseek.request_chat_turn(
+            "key",
+            "deepseek/deepseek-v4.1-flash-1214",
+            "high",
+            [{"role": "user", "content": "finalize"}],
+            with_tools=False,
+        )
+    _, _, final_payload = post.call_args.args
+    assert "tools" not in final_payload
+    assert final_payload["reasoning"] == {"effort": "high", "exclude": True}
+    assert final_payload["response_format"]["json_schema"]["schema"] == deepseek.REVIEW_SCHEMA
+
+
+def test_normalize_repo_path_and_sensitive_path_and_regex_guards() -> None:
+    assert deepseek.normalize_repo_path("./app/service.py") == "app/service.py"
+    assert deepseek.normalize_repo_path("app/sub/") == "app/sub"
+    assert deepseek.normalize_repo_path("", allow_empty=True) == ""
+
+    for bad_path in (
+        "/etc/passwd",
+        "~/.ssh/id_rsa",
+        "../secret.txt",
+        "app/../../etc/hosts",
+        ".git/config",
+        "C:/Windows/win.ini",
+        "app\\a.py",
+        ":(glob)*.py",
+        "app/a\x00.py",
+        "app/a\n.py",
+        "",
+    ):
+        try:
+            deepseek.normalize_repo_path(bad_path)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for path {bad_path!r}")
+
+    for sensitive in (
+        ".env",
+        ".env.local",
+        "backend/.env.production",
+        ".envrc",
+        "certs/server.pem",
+        "certs/private.key",
+        "deploy/service-account-prod.json",
+        ".ssh/id_rsa",
+        ".aws/credentials",
+        ".git-credentials",
+    ):
+        assert deepseek.is_sensitive_path(sensitive), sensitive
+
+    for allowed in (".env.example", ".env.sample", ".env.template", "app/auth.py"):
+        assert not deepseek.is_sensitive_path(allowed), allowed
+
+    for bad_regex in ("(a+)+", "(.*)*", r"(foo)\1", "(?P=name)"):
+        try:
+            deepseek.reject_unsafe_regex(bad_regex)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for regex {bad_regex!r}")
+
+    deepseek.reject_unsafe_regex(r"def\s+compute\([a-z0-9_:, ]+\)")
+
+
+def test_clean_git_env_and_secret_redaction_never_expose_tokens() -> None:
+    secret_gh = "ghs_secret_token_12345"
+    secret_or = "sk-or-v1-secret-98765"
+    with mock.patch.dict(
+        os.environ,
+        {"GITHUB_TOKEN": secret_gh, "OPENROUTER_API_KEY": secret_or, "PATH": "/usr/bin"},
+        clear=True,
+    ):
+        env = deepseek._clean_git_env()
+
+    assert "GITHUB_TOKEN" not in env
+    assert "OPENROUTER_API_KEY" not in env
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["GIT_LITERAL_PATHSPECS"] == "1"
+
+    basic = base64.b64encode(f"x-access-token:{secret_gh}".encode()).decode("ascii")
+    redacted = deepseek.redact_secrets(
+        f"header={basic} key={secret_or} tok={secret_gh}", (secret_or, secret_gh)
+    )
+    assert secret_gh not in redacted
+    assert secret_or not in redacted
+    assert basic not in redacted
+
+
+def test_bare_git_repo_tools_read_head_base_search_diff_and_block_secrets_and_symlinks() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+
+        head_files = repo.list_files()
+        assert "app/service.py" in head_files
+        assert "app/caller.py" in head_files
+        assert "app/deleted.py" not in head_files
+        assert ".env.example" in head_files
+        assert "\n.env\n" not in f"\n{head_files}\n"
+
+        base_files = repo.list_files(path="app", pattern="*.py", rev="base")
+        assert "app/deleted.py" in base_files
+        assert "app/caller.py" not in base_files
+
+        head_service = repo.read_file(path="app/service.py", start_line=1, end_line=10)
+        assert "return x + 2" in head_service
+        base_service = repo.read_file(path="app/service.py", rev="base")
+        assert "return x + 1" in base_service
+
+        base_deleted = repo.read_file(path="app/deleted.py", rev="base")
+        assert "def legacy_guard()" in base_deleted
+        assert "File not found at head" in repo.read_file(path="app/deleted.py", rev="head")
+
+        rename_hint = repo.read_file(path="app/new_name.py", rev="base")
+        assert "renamed from 'app/old_name.py'" in rename_hint
+
+        assert "Access denied" in repo.read_file(path=".env")
+        assert "example_placeholder" in repo.read_file(path=".env.example")
+        assert "Binary file" in repo.read_file(path="assets/data.bin")
+        assert "Path is a directory" in repo.read_file(path="app")
+        symlink_out = repo.read_file(path="docs/link.txt")
+        assert "symlink" in symlink_out and "/etc/passwd" in symlink_out
+        assert "root:" not in symlink_out
+
+        # Search finds callers, skips .env, handles leading '-' query safely.
+        assert "app/caller.py:3:" in repo.search_text(query="compute(5)")
+        assert "No matches found" in repo.search_text(query="super_secret_env_value")
+        assert "app/service.py:5:" in repo.search_text(query="-flag")
+        assert "app/deleted.py:3:" in repo.search_text(query="legacy_guard", rev="base")
+        assert "No matches found" in repo.search_text(query="legacy_guard", rev="head")
+
+        # Diff renders RIGHT-side line numbers, supports renamed and deleted files, and blocks .env.
+        service_diff = repo.get_file_diff(path="app/service.py", context_lines=1)
+        assert "     2 +     return x + 2" in service_diff
+        assert "       -     return x + 1" in service_diff
+        assert repo.commentable_lines_for("app/service.py") == frozenset({1, 2, 3, 4, 5})
+
+        rename_diff = repo.get_file_diff(path="app/new_name.py")
+        assert "     1 + VALUE = 2" in rename_diff
+        assert "       - VALUE = 1" in rename_diff
+
+        deleted_diff = repo.get_file_diff(path="app/deleted.py")
+        assert "       - LEGACY_FLAG = True" in deleted_diff
+        assert "Access denied" in repo.get_file_diff(path=".env")
+
+        # Diff paging with offset_chars makes forward progress and completes cleanly.
+        with mock.patch.object(deepseek, "MAX_DIFF_TOOL_CHARS", 40):
+            page1 = repo.get_file_diff(path="app/service.py", context_lines=2, offset_chars=0)
+            assert "offset_chars=" in page1
+            next_offset = int(page1.split("offset_chars=")[1].split(")")[0])
+            assert next_offset > 0
+            page2 = repo.get_file_diff(
+                path="app/service.py", context_lines=2, offset_chars=next_offset
+            )
+            assert f"chars {next_offset}-" in page2
+
+        # Unknown tools and path escapes return clean Tool error strings without raising.
+        assert "unknown tool" in repo.execute_tool("run_shell", {"cmd": "ls"})
+        assert "Tool error:" in repo.execute_tool("read_file", {"path": "../etc/passwd"})
+        assert "Tool error:" in repo.execute_tool(
+            "search_text", {"query": "(a+)+", "is_regex": True}
+        )
+
+
+def test_bare_git_repo_fetch_pr_validates_inputs_and_redacts_token_on_error() -> None:
+    try:
+        deepseek.BareGitRepo.fetch_pr(
+            repository="bad repo",
+            pull_number=1,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            base_ref="main",
+            github_token="ghs_top_secret",
+        )
+    except deepseek.ReviewError as error:
+        assert "Invalid repository" in str(error)
+    else:
+        raise AssertionError("expected ReviewError")
+
+    fake_fail = subprocess.CompletedProcess(
+        args=["git"],
+        returncode=128,
+        stdout="",
+        stderr="fatal: auth failed for ghs_top_secret",
+    )
+    with mock.patch.object(
+        deepseek.subprocess,
+        "run",
+        side_effect=[
+            subprocess.CompletedProcess(args=["git"], returncode=0, stdout="", stderr=""),
+            fake_fail,
+            fake_fail,
+        ],
+    ):
+        try:
+            deepseek.BareGitRepo.fetch_pr(
+                repository="DavidDworetzky/Geist",
+                pull_number=462,
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                base_ref="main",
+                github_token="ghs_top_secret",
+            )
+        except deepseek.ReviewError as error:
+            assert "ghs_top_secret" not in str(error)
+            assert "[REDACTED]" in str(error)
+        else:
+            raise AssertionError("expected ReviewError")
+
+
+def test_run_agentic_review_executes_tools_preserves_reasoning_and_anchors_findings() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [
+            changed_file(
+                "app/service.py",
+                patch=(
+                    "@@ -1,3 +1,3 @@\n def compute(x: int) -> int:\n"
+                    "-    return x + 1\n+    return x + 2\n"
+                ),
+                status="modified",
+            ),
+            changed_file("app/deleted.py", patch=DELETED_PATCH, status="removed"),
+            changed_file("uv.lock", patch="+x", status="modified"),
+        ]
+
+        seen_messages: list[list[dict[str, Any]]] = []
+        reasoning_blob = [{"type": "reasoning.text", "text": "inspect deleted guard"}]
+        turns = iter(
+            [
+                deepseek.ParsedTurn(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "tc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": "app/deleted.py", "rev": "base"}),
+                            },
+                        },
+                        {
+                            "id": "tc_2",
+                            "type": "function",
+                            "function": {
+                                "name": "search_text",
+                                "arguments": json.dumps({"query": "compute(5)"}),
+                            },
+                        },
+                    ],
+                    reasoning_details=reasoning_blob,
+                    finish_reason="tool_calls",
+                    usage={"prompt_tokens": 500, "completion_tokens": 80, "cost": 0.01},
+                ),
+                deepseek.ParsedTurn(
+                    content=json.dumps(
+                        {
+                            "summary": "Changes compute return value and deletes legacy guard.",
+                            "findings": [
+                                {
+                                    "severity": "high",
+                                    "category": "correctness",
+                                    "path": "app/service.py",
+                                    "line": 2,
+                                    "title": "Off-by-one increment",
+                                    "detail": "compute(5) now returns 7 instead of 6.",
+                                    "suggestion": "Keep `return x + 1`.",
+                                },
+                                {
+                                    "severity": "medium",
+                                    "category": "robustness",
+                                    "path": "app/deleted.py",
+                                    "line": 0,
+                                    "title": "Removes legacy_guard",
+                                    "detail": "Deleting app/deleted.py removes legacy_guard.",
+                                    "suggestion": "Confirm no external caller imports it.",
+                                },
+                            ],
+                        }
+                    ),
+                    tool_calls=[],
+                    reasoning_details=None,
+                    finish_reason="stop",
+                    usage={"prompt_tokens": 900, "completion_tokens": 120, "cost": 0.02},
+                ),
+            ]
+        )
+
+        def fake_complete(
+            messages: list[dict[str, Any]], *, with_tools: bool, remaining_seconds: float
+        ) -> Any:
+            seen_messages.append(json.loads(json.dumps(messages)))
+            assert with_tools is True
+            assert remaining_seconds > 0
+            return next(turns)
+
+        outcome = deepseek.run_agentic_review(
+            {
+                "number": 42,
+                "title": "Update compute",
+                "body": "",
+                "base": {"ref": "main"},
+                "head": {"ref": "feat"},
+            },
+            files,
+            repo=repo,
+            complete_turn=fake_complete,
+            conventions="Follow AGENTS.md.",
+        )
+
+    assert outcome.mode == "agentic"
+    assert outcome.turns == 2
+    assert outcome.tool_calls == 2
+    assert outcome.usage.requests == 2
+    assert round(outcome.usage.cost, 4) == 0.03
+    assert outcome.skipped == [("uv.lock", "lock, generated, or binary file")]
+    assert outcome.reviewed_paths == ["app/service.py", "app/deleted.py"]
+
+    # Turn 2 messages must preserve reasoning_details and include both tool outputs.
+    second_call = seen_messages[1]
+    assistant_msg = next(msg for msg in second_call if msg["role"] == "assistant")
+    assert assistant_msg["reasoning_details"] == reasoning_blob
+    tool_msgs = [msg for msg in second_call if msg["role"] == "tool"]
+    assert [msg["tool_call_id"] for msg in tool_msgs] == ["tc_1", "tc_2"]
+    assert "def legacy_guard()" in tool_msgs[0]["content"]
+    assert "app/caller.py:3:" in tool_msgs[1]["content"]
+
+    inline, general = deepseek.split_findings(outcome.findings, outcome.commentable_lines)
+    assert [(f.path, f.line) for f in inline] == [("app/service.py", 2)]
+    assert [(f.path, f.line) for f in general] == [("app/deleted.py", 0)]
+
+
+def test_run_agentic_review_finalizes_prose_and_enforces_bounds_and_doom_loop() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [changed_file("app/service.py", status="modified")]
+
+        repeat_call = {
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "list_files", "arguments": "{}"},
+        }
+        calls_seen: list[bool] = []
+        turn_responses = iter(
+            [
+                deepseek.ParsedTurn(
+                    content="",
+                    tool_calls=[
+                        repeat_call,
+                        {**repeat_call, "id": "c2"},
+                        {**repeat_call, "id": "c3"},
+                    ],
+                    reasoning_details=None,
+                    finish_reason="tool_calls",
+                    usage={"cost": 0.01},
+                ),
+                deepseek.ParsedTurn(
+                    content="Looks good in prose, not JSON yet.",
+                    tool_calls=[],
+                    reasoning_details=None,
+                    finish_reason="stop",
+                    usage={"cost": 0.01},
+                ),
+                deepseek.ParsedTurn(
+                    content='{"summary": "Final structured review.", "findings": []}',
+                    tool_calls=[],
+                    reasoning_details=None,
+                    finish_reason="stop",
+                    usage={"cost": 0.015},
+                ),
+            ]
+        )
+        observed_tool_results: list[str] = []
+
+        def fake_complete(
+            messages: list[dict[str, Any]], *, with_tools: bool, remaining_seconds: float
+        ) -> Any:
+            calls_seen.append(with_tools)
+            if len(calls_seen) == 2:
+                observed_tool_results.extend(
+                    msg["content"] for msg in messages if msg["role"] == "tool"
+                )
+            return next(turn_responses)
+
+        outcome = deepseek.run_agentic_review(
+            {"number": 9, "title": "t"},
+            files,
+            repo=repo,
+            complete_turn=fake_complete,
+            conventions="",
+            max_turns=5,
+            max_tool_calls=10,
+        )
+
+    assert calls_seen == [True, True, False]
+    assert len(observed_tool_results) == 3
+    assert "already executed earlier" in observed_tool_results[2]
+    assert outcome.tool_calls == 2
+    assert outcome.turns == 3
+    assert round(outcome.usage.cost, 4) == 0.035
+    assert outcome.summary == "Final structured review."
+
+
+def test_run_agentic_review_enforces_wall_clock_budget_and_patchless_file_support() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        # Simulate a large text file where GitHub omitted "patch", plus a binary file without patch.
+        files = [
+            {"filename": "app/service.py", "status": "modified", "additions": 1, "deletions": 1},
+            {"filename": "assets/data.bin", "status": "added", "additions": 0, "deletions": 0},
+        ]
+        now = [0.0]
+        modes: list[bool] = []
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_complete(
+            messages: list[dict[str, Any]], *, with_tools: bool, remaining_seconds: float
+        ) -> Any:
+            modes.append(with_tools)
+            if with_tools:
+                # Advance clock past the exploration window during turn 1.
+                now[0] = 75.0
+                return deepseek.ParsedTurn(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "tc_time",
+                            "type": "function",
+                            "function": {"name": "list_files", "arguments": "{}"},
+                        }
+                    ],
+                    reasoning_details=None,
+                    finish_reason="tool_calls",
+                    usage={"cost": 0.005},
+                )
+            return deepseek.ParsedTurn(
+                content='{"summary": "Timed finalization.", "findings": []}',
+                tool_calls=[],
+                reasoning_details=None,
+                finish_reason="stop",
+                usage={"cost": 0.005},
+            )
+
+        outcome = deepseek.run_agentic_review(
+            {"number": 10, "title": "Big file"},
+            files,
+            repo=repo,
+            complete_turn=fake_complete,
+            conventions="",
+            wall_clock_seconds=100.0,
+            finalization_reserve_seconds=40.0,
+            clock=fake_clock,
+        )
+
+    assert modes == [True, False]
+    assert outcome.reviewed_paths == ["app/service.py"]
+    assert outcome.skipped == [("assets/data.bin", "lock, generated, or binary file")]
+    assert 2 in outcome.commentable_lines["app/service.py"]
+    assert outcome.turns == 2
+    assert outcome.tool_calls == 0
+    assert round(outcome.usage.cost, 4) == 0.01
+
+
+def test_run_agentic_review_caps_per_turn_calls_and_cumulative_tool_chars() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [changed_file("app/service.py", status="modified")]
+        many_calls = [
+            {
+                "id": f"call_{index}",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": json.dumps({"path": "app/service.py", "start_line": index + 1}),
+                },
+            }
+            for index in range(deepseek.MAX_TOOL_CALLS_PER_TURN + 2)
+        ]
+        final_messages: list[dict[str, Any]] = []
+        responses = iter(
+            [
+                deepseek.ParsedTurn(
+                    content="",
+                    tool_calls=many_calls,
+                    reasoning_details=None,
+                    finish_reason="tool_calls",
+                    usage={"cost": 0.01},
+                ),
+                deepseek.ParsedTurn(
+                    content='{"summary": "Bounded.", "findings": []}',
+                    tool_calls=[],
+                    reasoning_details=None,
+                    finish_reason="stop",
+                    usage={"cost": 0.01},
+                ),
+            ]
+        )
+
+        def fake_complete(
+            messages: list[dict[str, Any]], *, with_tools: bool, remaining_seconds: float
+        ) -> Any:
+            if not with_tools:
+                final_messages.extend(messages)
+            return next(responses)
+
+        outcome = deepseek.run_agentic_review(
+            {"number": 16, "title": "Caps"},
+            files,
+            repo=repo,
+            complete_turn=fake_complete,
+            conventions="",
+            max_cumulative_tool_chars=250,
+        )
+
+    tool_msgs = [msg for msg in final_messages if msg["role"] == "tool"]
+    assert len(tool_msgs) == len(many_calls)
+    assert any("budget" in msg["content"].lower() for msg in tool_msgs)
+    assert outcome.summary == "Bounded."
+
+
+def test_run_review_with_fallback_preserves_billed_agentic_cost() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [changed_file("app/service.py", status="modified")]
+
+        calls = iter(
+            [
+                deepseek.ParsedTurn(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {"name": "list_files", "arguments": "{}"},
+                        }
+                    ],
+                    reasoning_details=None,
+                    finish_reason="tool_calls",
+                    usage={"prompt_tokens": 200, "completion_tokens": 50, "cost": 0.03},
+                ),
+                deepseek.ReviewError("provider rejected tool continuation", usage={"cost": 0.01}),
+            ]
+        )
+
+        def failing_turn(*_args: Any, **_kwargs: Any) -> Any:
+            item = next(calls)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        outcome = deepseek.run_review_with_fallback(
+            {"number": 11, "title": "Fallback test"},
+            files,
+            enable_tools=True,
+            open_repo=lambda: repo,
+            complete_turn=failing_turn,
+            fetch_source=lambda _: None,
+            complete_single_pass=mock.Mock(
+                return_value=({"summary": "Fallback ok.", "findings": []}, {"cost": 0.02})
+            ),
+            conventions="",
+        )
+
+    assert outcome.summary == "Fallback ok."
+    assert outcome.mode == "single-pass (fallback)"
+    assert "provider rejected tool continuation" in outcome.fallback_reason
+    assert outcome.usage.requests == 3
+    assert round(outcome.usage.cost, 4) == 0.06
 
 
 def test_normalize_findings_drops_malformed_clamps_values_and_sorts() -> None:
@@ -429,6 +1215,8 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
         reviewed_paths=["app/a.py"],
         skipped=[("uv.lock", "lock, generated, or binary file")],
         unreviewed=["docs/big.md"],
+        failed=["app/b.py"],
+        truncated=["app/a.py"],
         usage=usage,
     )
 
@@ -449,6 +1237,30 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
     assert "completion 3,000 tokens (2,000 reasoning); cost $0.0420" in body
     assert "`uv.lock` (lock, generated, or binary file)" in body
     assert "Not reviewed (over the size budget): `docs/big.md`" in body
+    assert "Not reviewed (review request failed): `app/b.py`" in body
+    assert "Partially reviewed (diff cut at 12,000 characters): `app/a.py`" in body
+
+    agentic_outcome = deepseek.ReviewOutcome(
+        summary="Checked callers.",
+        findings=[],
+        commentable_lines={},
+        reviewed_paths=["app/a.py"],
+        skipped=[],
+        unreviewed=[],
+        usage=usage,
+        mode="agentic",
+        turns=3,
+        tool_calls=5,
+    )
+    agentic_body = deepseek.format_review_body(
+        agentic_outcome,
+        inline=[],
+        general=[],
+        model="deepseek/deepseek-v4.1-flash-1214",
+        reasoning_effort="high",
+        head_sha="abcdef1234567890",
+    )
+    assert "Mode: agentic (3 turn(s), 5 read-only tool call(s))." in agentic_body
 
 
 def test_run_review_chunks_requests_and_aggregates_results() -> None:
@@ -483,6 +1295,48 @@ def test_run_review_chunks_requests_and_aggregates_results() -> None:
     assert "app/m2.py" in complete.call_args_list[0].args[0][1]["content"]
 
 
+def test_run_review_reviews_a_deletion_only_pull_request() -> None:
+    files = [
+        changed_file(".github/workflows/claude-auto-review.yml", DELETED_PATCH, "removed"),
+        changed_file(".github/workflows/claude.yml", DELETED_PATCH, "removed"),
+        changed_file("plans/151-CLAUDE-READY-FOR-REVIEW.md", DELETED_PATCH, "removed"),
+    ]
+    complete = mock.Mock(
+        return_value=(
+            {
+                "summary": "Removes the Claude workflows.",
+                "findings": [
+                    {
+                        "severity": "medium",
+                        "path": ".github/workflows/claude.yml",
+                        "line": 0,
+                        "title": "Removes the only mention-triggered reviewer",
+                    }
+                ],
+            },
+            {"cost": 0.002},
+        )
+    )
+
+    outcome = deepseek.run_review(
+        {"number": 460, "title": "Remove Claude workflows"},
+        files,
+        fetch_source=lambda _: None,
+        complete=complete,
+        conventions="",
+    )
+
+    assert complete.call_count == 1
+    assert outcome.summary == "Removes the Claude workflows."
+    assert outcome.reviewed_paths == [file["filename"] for file in files]
+    assert outcome.skipped == []
+    user_message = complete.call_args.args[0][1]["content"]
+    assert user_message.count('status="removed"') == 3
+    inline, general = deepseek.split_findings(outcome.findings, outcome.commentable_lines)
+    assert inline == []
+    assert [item.title for item in general] == ["Removes the only mention-triggered reviewer"]
+
+
 def test_run_review_preserves_completed_chunks_when_a_later_chunk_fails() -> None:
     files = [changed_file(f"app/m{index}.py", status="added") for index in range(2)]
     complete = mock.Mock(
@@ -503,9 +1357,49 @@ def test_run_review_preserves_completed_chunks_when_a_later_chunk_fails() -> Non
         )
 
     assert outcome.reviewed_paths == ["app/m0.py"]
-    assert outcome.unreviewed == ["app/m1.py"]
-    assert "Review unavailable" in outcome.summary
+    assert outcome.unreviewed == []
+    assert outcome.failed == ["app/m1.py"]
+    assert "**Part 2/2:** Review unavailable (timed out)" in outcome.summary
     assert [item.title for item in outcome.findings] == ["a"]
+
+
+def test_run_review_counts_billed_usage_from_failed_parts() -> None:
+    files = [changed_file(f"app/m{index}.py", status="added") for index in range(2)]
+    complete = mock.Mock(
+        side_effect=[
+            deepseek.ReviewError("the model hit its output-token limit", usage={"cost": 0.04}),
+            ({"summary": "second", "findings": []}, {"cost": 0.01}),
+        ]
+    )
+
+    small_chunks = functools.partial(deepseek.pack_chunks, limit=400, max_chunks=2)
+    with mock.patch.object(deepseek, "pack_chunks", small_chunks):
+        outcome = deepseek.run_review(
+            {"number": 1, "title": "t"},
+            files,
+            fetch_source=lambda _: None,
+            complete=complete,
+            conventions="",
+        )
+
+    assert outcome.failed == ["app/m0.py"]
+    assert outcome.usage.requests == 2
+    assert round(outcome.usage.cost, 4) == 0.05
+
+
+def test_run_review_reports_truncated_files() -> None:
+    huge_patch = "@@ -1,1 +1,5000 @@\n" + "\n".join(f"+{'y' * 20}" for _ in range(5000))
+    files = [changed_file("app/big.py", huge_patch, "added"), changed_file("app/a.py")]
+
+    outcome = deepseek.run_review(
+        {"number": 1, "title": "t"},
+        files,
+        fetch_source=lambda _: None,
+        complete=mock.Mock(return_value=({"summary": "ok", "findings": []}, {})),
+        conventions="",
+    )
+
+    assert outcome.truncated == ["app/big.py"]
 
 
 def test_run_review_raises_when_every_chunk_fails() -> None:
@@ -566,6 +1460,8 @@ def test_defaults_and_workflow_target_deepseek_v4_1_flash_1214() -> None:
     ) in workflow
     assert "OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}" in workflow
     assert "'@deepseek'" in workflow
+    assert "ref: ${{ github.event.repository.default_branch }}" in workflow
+    assert "persist-credentials: false" in workflow
     assert "QWEN_REVIEW_MODEL" not in workflow
     assert "qwen_review.py" not in workflow
 
@@ -667,3 +1563,116 @@ def test_main_respects_deepseek_env_var_overrides() -> None:
         "deepseek/custom-override",
         "low",
     )
+
+
+def test_main_runs_agentic_loop_when_full_shas_are_present() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, base_sha, head_sha = create_sample_bare_repo(tmp_dir)
+        event_path = Path(tmp_dir) / "event.json"
+        event_path.write_text(
+            json.dumps(
+                {
+                    "repository": {"full_name": "o/r"},
+                    "pull_request": {"number": 15, "draft": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        github = mock.Mock()
+        github.request.side_effect = [
+            {
+                "number": 15,
+                "title": "Agentic PR",
+                "body": "",
+                "base": {"ref": "main", "sha": base_sha},
+                "head": {"ref": "feat", "sha": head_sha},
+            },
+            None,
+        ]
+        github.paginate.return_value = [
+            changed_file(
+                "app/service.py",
+                patch=(
+                    "@@ -1,3 +1,3 @@\n def compute(x: int) -> int:\n"
+                    "-    return x + 1\n+    return x + 2\n"
+                ),
+                status="modified",
+            )
+        ]
+        environment = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_TOKEN": "gh-token",
+            "OPENROUTER_API_KEY": "or-key",
+            "DEEPSEEK_REVIEW_ENABLE_TOOLS": "true",
+        }
+        turn = deepseek.ParsedTurn(
+            content='{"summary": "Agentic ok.", "findings": []}',
+            tool_calls=[],
+            reasoning_details=None,
+            finish_reason="stop",
+            usage={"cost": 0.004},
+        )
+        with (
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(deepseek, "GitHubClient", return_value=github),
+            mock.patch.object(deepseek.BareGitRepo, "fetch_pr", return_value=repo) as fetch_pr,
+            mock.patch.object(deepseek, "request_chat_turn", return_value=turn) as chat_turn,
+        ):
+            assert deepseek.main() == 0
+
+    fetch_pr.assert_called_once()
+    chat_turn.assert_called_once()
+    review_call = github.request.call_args_list[1].args
+    assert review_call[0:2] == ("POST", "/repos/o/r/pulls/15/reviews")
+    assert review_call[2]["event"] == "COMMENT"
+    assert "Mode: agentic (1 turn(s), 0 read-only tool call(s))." in review_call[2]["body"]
+
+
+def test_main_skips_agentic_loop_when_tools_disabled_via_env() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        base_sha = "a" * 40
+        head_sha = "b" * 40
+        event_path = Path(tmp_dir) / "event.json"
+        event_path.write_text(
+            json.dumps(
+                {
+                    "repository": {"full_name": "o/r"},
+                    "pull_request": {"number": 16, "draft": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        github = mock.Mock()
+        github.request.side_effect = [
+            {
+                "number": 16,
+                "title": "Single pass PR",
+                "body": "",
+                "base": {"ref": "main", "sha": base_sha},
+                "head": {"ref": "feat", "sha": head_sha},
+            },
+            None,
+        ]
+        github.paginate.return_value = [changed_file("app/a.py", status="added")]
+        environment = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_TOKEN": "gh-token",
+            "OPENROUTER_API_KEY": "or-key",
+            "DEEPSEEK_REVIEW_ENABLE_TOOLS": "false",
+        }
+        with (
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(deepseek, "GitHubClient", return_value=github),
+            mock.patch.object(deepseek.BareGitRepo, "fetch_pr") as fetch_pr,
+            mock.patch.object(
+                deepseek,
+                "request_review",
+                return_value=({"summary": "Single pass ok.", "findings": []}, {"cost": 0.002}),
+            ) as req_review,
+        ):
+            assert deepseek.main() == 0
+
+    fetch_pr.assert_not_called()
+    req_review.assert_called_once()
