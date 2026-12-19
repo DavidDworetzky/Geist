@@ -1,4 +1,4 @@
-import { MediaSettings } from './Media';
+import { MediaSettings, OnlineImageSetting } from './Media';
 import React, { useCallback, useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import './Settings.css';
@@ -88,8 +88,9 @@ const Settings: React.FC = () => {
       ?? pendingCurrentLlamaComputeValidity?.valid
       ?? fallbackLlamaComputeValidity(localSettings);
   const llamaComputeSaveBlocked = llamaComputeDirty && !llamaComputeValid;
-  const llamaComputeSectionMounted = activeTab === 'models'
-    && localSettings?.default_agent_type === 'local';
+  const [modelView, setModelView] = useState<'local' | 'online'>();
+  const modelSource = modelView ?? localSettings?.default_agent_type;
+  const llamaComputeSectionMounted = activeTab === 'models' && modelSource === 'local';
   const handleLlamaComputeValidityChange = useCallback((
     valid: boolean,
     settled: boolean,
@@ -422,8 +423,18 @@ const Settings: React.FC = () => {
 
           {activeTab === 'models' && (
             <>
+              <div className="settings-tabs models-tabs" role="group" aria-label="Model location">
+                {(['local', 'online'] as const).map(source => (
+                  <button type="button" key={source}
+                    className={modelSource === source ? 'settings-tab active' : 'settings-tab'}
+                    aria-pressed={modelSource === source}
+                    onClick={() => setModelView(source)}>
+                    {source === 'local' ? 'Local' : 'Online'}
+                  </button>
+                ))}
+              </div>
               <AgentConfigSection
-                agentType={localSettings.default_agent_type}
+                agentType={modelSource}
                 localModel={localSettings.default_local_model}
                 onlineProvider={localSettings.default_online_provider}
                 onlineModel={localSettings.default_online_model}
@@ -447,8 +458,16 @@ const Settings: React.FC = () => {
                 onLlamaAllowSystemRamChange={(value) => updateLocalSetting('llama_allow_system_ram', value)}
                 onLlamaComputeValidityChange={handleLlamaComputeValidityChange}
               />
-              <MediaSettings defaults={localSettings} change={updateLocalSetting} />
-              <ProviderCredentialsSection />
+              {modelSource === 'local' ? (
+                <MediaSettings defaults={localSettings} change={updateLocalSetting} />
+              ) : (
+                <>
+                  <OnlineImageSetting current={localSettings.image_model}
+                    disabled={localSettings.privacy_mode === 'local_only'}
+                    change={value => updateLocalSetting('image_model', value)} />
+                  <ProviderCredentialsSection />
+                </>
+              )}
             </>
           )}
 

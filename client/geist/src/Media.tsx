@@ -115,15 +115,51 @@ const installing = (profiles: Profile[]) =>
 const hasPending = (rows: Job[]) => Array.isArray(rows) && rows.some(busy);
 type Defaults = { image_model?: string | null; video_model?: string | null };
 
+export function OnlineImageSetting({
+  current,
+  change,
+  disabled,
+}: {
+  current?: string | null;
+  change: (value: string | null) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <label className="online-image-setting">
+      <input
+        type="checkbox"
+        disabled={disabled}
+        checked={current === 'online'}
+        onChange={(e) => change(e.target.checked ? 'online' : null)}
+      />
+      <span>
+        Use the online image API for chat tools
+        <small>
+          Enabling this replaces the local image default and sends image prompts to the provider.
+        </small>
+      </span>
+    </label>
+  );
+}
+
 export function MediaSettings({
   defaults,
   change,
+  filter = 'All',
+  disabled,
+  refreshKey,
 }: {
   defaults?: Defaults;
+  filter?: string;
+  disabled?: boolean;
+  refreshKey?: number;
   change?: (key: string, value: string | null) => void;
 }) {
   const { data, error, setError, reload } = useMedia<Profile[]>('/models', installing);
   const [pending, setPending] = useState(false);
+  useEffect(() => {
+    if (refreshKey) reload();
+  }, [refreshKey, reload]);
   async function manage(model: Profile, action: string) {
     if (
       action === 'remove' &&
@@ -143,12 +179,8 @@ export function MediaSettings({
     }
   }
   return (
-    <section className="media-panel">
-      <h3>Image and video models</h3>
-      <p>
-        Install once for offline generation. Allow another 5 GB for processing. Saved files and
-        prompts stay on this device.
-      </p>
+    <>
+      {!data && !error && <p role="status">Checking generation models…</p>}
       {error && (
         <div role="alert">
           {error} <button onClick={reload}>Retry</button>
@@ -156,78 +188,99 @@ export function MediaSettings({
       )}
       {Array.isArray(data) &&
         data.map((m) => (
-          <div key={m.id} className="media-model">
-            <div>
-              <strong>{m.title}</strong> · {m.kind === 'image' ? 'Image' : 'Video'}
-              <p>
-                {m.supported
-                  ? m.installed
-                    ? 'Installed'
-                    : gb(m.missing) + ' to download'
-                  : 'Requires NVIDIA on Windows or Linux, or Apple Silicon'}
-              </p>
-              <details>
-                <summary>Files and sources</summary>
-                <ul>
-                  {m.components.map((c) => (
-                    <li key={c}>{c}</li>
-                  ))}
-                </ul>
-                <a
-                  href={
-                    m.kind === 'image'
-                      ? 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B'
-                      : 'https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B'
-                  }
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Model license
-                </a>
-              </details>
-              {m.error && <p role="alert">{m.error}</p>}
-              {m.installing && <progress aria-label={m.title} max={m.bytes} value={m.received} />}
+          <section
+            key={m.id}
+            className="provider-panel local-model-panel media-panel"
+            hidden={filter !== 'All' && filter.toLowerCase() !== m.kind}
+            aria-label={m.kind === 'image' ? 'Image models' : 'Video models'}
+          >
+            <div className="provider-panel-header">
+              <div>
+                <h3>{m.kind === 'image' ? 'Image models' : 'Video models'}</h3>
+                <p>
+                  {m.kind === 'image'
+                    ? 'Generate images from text'
+                    : 'Generate video clips from text'}{' '}
+                  on this device. Allow 5 GB extra for processing.
+                </p>
+              </div>
             </div>
-            {change && (
-              <label>
-                Default {m.kind} model
-                <select
-                  value={defaults?.[m.kind === 'image' ? 'image_model' : 'video_model'] ?? ''}
-                  onChange={(e) => change(m.kind + '_model', e.target.value || null)}
-                >
-                  <option value="">Off</option>
-                  <option disabled={!m.installed} value={m.id}>
-                    {m.title} · local
-                  </option>
-                  {m.kind === 'image' && (
-                    <option value="online">Online image API · chat tool</option>
-                  )}
-                </select>
-              </label>
-            )}
-            <div className="media-actions">
-              <button
-                type="button"
-                className="button button-secondary"
-                disabled={pending || !m.supported || (!m.installing && installing(data))}
-                onClick={() => void manage(m, m.installing ? 'cancel' : 'install')}
-              >
-                {m.installing ? 'Cancel' : m.installed ? 'Verify and repair' : 'Download'}
-              </button>
-              {m.installed && !m.installing && (
+            <div className="media-model">
+              <div>
+                <strong>{m.title}</strong>
+                <p>
+                  {m.supported
+                    ? m.installed
+                      ? 'Installed'
+                      : gb(m.missing) + ' to download'
+                    : 'Requires NVIDIA on Windows or Linux, or Apple Silicon'}
+                </p>
+                <details>
+                  <summary>Files and sources</summary>
+                  <ul>
+                    {m.components.map((c) => (
+                      <li key={c}>{c}</li>
+                    ))}
+                  </ul>
+                  <a
+                    href={
+                      m.kind === 'image'
+                        ? 'https://huggingface.co/black-forest-labs/FLUX.2-klein-4B'
+                        : 'https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B'
+                    }
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Model license
+                  </a>
+                </details>
+                {m.error && <p role="alert">{m.error}</p>}
+                {m.installing && <progress aria-label={m.title} max={m.bytes} value={m.received} />}
+              </div>
+              {change && (
+                <label>
+                  Default {m.kind} model
+                  <select
+                    disabled={disabled}
+                    value={defaults?.[m.kind === 'image' ? 'image_model' : 'video_model'] ?? ''}
+                    onChange={(e) => change(m.kind + '_model', e.target.value || null)}
+                  >
+                    <option value="">Off</option>
+                    <option disabled={!m.installed} value={m.id}>
+                      {m.title} · local
+                    </option>
+                    {m.kind === 'image' && defaults?.image_model === 'online' && (
+                      <option disabled value="online">
+                        Online image API · chat tool
+                      </option>
+                    )}
+                  </select>
+                </label>
+              )}
+              <div className="media-actions">
                 <button
                   type="button"
                   className="button button-secondary"
-                  onClick={() => void manage(m, 'remove')}
+                  disabled={pending || !m.supported || (!m.installing && installing(data))}
+                  onClick={() => void manage(m, m.installing ? 'cancel' : 'install')}
                 >
-                  Remove
+                  {m.installing ? 'Cancel' : m.installed ? 'Verify and repair' : 'Download'}
                 </button>
-              )}
+                {m.installed && !m.installing && (
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => void manage(m, 'remove')}
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+              {m.kind === 'video' && <VideoLoras model={m.id} />}
             </div>
-            {m.kind === 'video' && <VideoLoras model={m.id} />}
-          </div>
+          </section>
         ))}
-    </section>
+    </>
   );
 }
 
