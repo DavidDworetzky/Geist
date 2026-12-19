@@ -17,6 +17,7 @@ from agents.architectures.chat_template_tools import (
     build_tool_payload,
     parse_tool_response,
     strip_inkling_response_markup,
+    strip_muse_glimmer_response_markup,
     tokenizer_supports_tools,
 )
 from agents.model_catalog import infer_model_spec
@@ -33,6 +34,7 @@ QWEN3_TOP_K = 20
 DFLASH_MIN_TOKENS = 32
 MAX_RETAINED_PREFIX_TOKENS = 32768
 INKLING2_MODEL_TYPES = frozenset({"inkling2", "inkling2_loop"})
+MUSE_GLIMMER_MODEL_TYPES = frozenset({"muse_glimmer", "muse_glimmer_text"})
 logger = logging.getLogger(__name__)
 
 
@@ -42,6 +44,10 @@ def _is_qwen3_model(model_id: str) -> bool:
 
 def _is_inkling2_model(model_id: str) -> bool:
     return re.search(r"(?<![a-z0-9])inkling[-_ ]?2(?![0-9])", model_id, re.I) is not None
+
+
+def _is_muse_glimmer_model(model_id: str) -> bool:
+    return re.search(r"(?<![a-z0-9])muse[-_ ]?glimmer(?![a-z0-9])", model_id, re.I) is not None
 
 
 def _read_local_model_type(path_or_id: str) -> str | None:
@@ -56,11 +62,30 @@ def _read_local_model_type(path_or_id: str) -> str | None:
     return model_type if isinstance(model_type, str) else None
 
 
-def _load_model_and_tokenizer(path_or_id: str) -> tuple[Any, Any]:
-    """Load an MLX model and tokenizer, routing local Inkling 2 snapshots to Geist's architecture.
+def _resolve_eos_token_ids(model_path: Path, config: dict[str, Any]) -> Any:
+    eos_token_ids = config.get("eos_token_id")
+    if eos_token_ids is not None:
+        return eos_token_ids
+    gen_config_path = model_path / "generation_config.json"
+    if gen_config_path.is_file():
+        try:
+            gen_data = json.loads(gen_config_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            gen_data = None
+        if isinstance(gen_data, dict) and gen_data.get("eos_token_id") is not None:
+            return gen_data["eos_token_id"]
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict):
+        return text_config.get("eos_token_id")
+    return None
 
-    Inkling 2 detection inspects ``config.json`` inside a local snapshot directory
-    (which ``MLXLlamaRunner`` supplies via ``weights_dir`` from the managed store).
+
+def _load_model_and_tokenizer(path_or_id: str) -> tuple[Any, Any]:
+    """Load an MLX model and tokenizer, routing in-repo architectures when needed.
+
+    In-repo architecture detection inspects ``config.json`` inside a local snapshot
+    directory (which ``MLXLlamaRunner`` supplies via ``weights_dir`` from the
+    managed store) for Inkling 2 and Muse Glimmer checkpoints.
     """
     model_type = _read_local_model_type(path_or_id)
     if model_type in INKLING2_MODEL_TYPES:
@@ -82,7 +107,29 @@ def _load_model_and_tokenizer(path_or_id: str) -> tuple[Any, Any]:
             lazy=False,
             get_model_classes=_get_inkling2_classes,
         )
-        tokenizer = load_tokenizer(model_path, eos_token_ids=config.get("eos_token_id"))
+        tokenizer = load_tokenizer(model_path, eos_token_ids=_resolve_eos_token_ids(model_path, config))
+        return model, tokenizer
+
+    if model_type in MUSE_GLIMMER_MODEL_TYPES:
+        from mlx_lm.utils import load_model, load_tokenizer
+
+        from agents.architectures.muse_glimmer.config import ModelArgs as MuseGlimmerModelArgs
+        from agents.architectures.muse_glimmer.model import Model as MuseGlimmerModel
+
+        def _get_muse_glimmer_classes(config: dict[str, Any]) -> tuple[type[Any], type[Any]]:
+            if config.get("model_type") in MUSE_GLIMMER_MODEL_TYPES:
+                return MuseGlimmerModel, MuseGlimmerModelArgs
+            from mlx_lm.utils import _get_classes
+
+            return _get_classes(config)
+
+        model_path = Path(path_or_id)
+        model, config = load_model(
+            model_path,
+            lazy=False,
+            get_model_classes=_get_muse_glimmer_classes,
+        )
+        tokenizer = load_tokenizer(model_path, eos_token_ids=_resolve_eos_token_ids(model_path, config))
         return model, tokenizer
 
     from mlx_lm import load
@@ -214,6 +261,139 @@ class _InklingStreamFilter:
         if self._in_text or not self._saw_markup:
             rest = strip_inkling_response_markup(self._buffer)
             self._buffer = ""
+            return rest
+        self._buffer = ""
+        return ""
+
+
+class _MuseGlimmerStreamFilter:
+    """Incrementally extract visible user/commentary text from Muse Glimmer streams."""
+
+    _VISIBLE_RECIPIENTS = frozenset({"user", "commentary"})
+    _HEADER_PATTERN = re.compile(r"(?:<\|start\|>\s*assistant\b)?\s*to=([^\s<]+)<\|message\|>")
+    _END_MARKERS = (
+        "<|eom|>",
+        "<|eot|>",
+        "<|end_of_text|>",
+        "<|start|>",
+        "<atem:function_calls>",
+    )
+    _HEADER_ANCHORS = ("<|start|>", "to=")
+    _MAX_HEADER_BUFFER = 160
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self._in_visible = False
+        self._saw_markup = False
+        self._emitted_any = False
+        self._need_separator = False
+
+    def _emit_visible(self, output: list[str], chunk: str) -> None:
+        if not chunk:
+            return
+        if self._need_separator and chunk.strip():
+            output.append("\n\n")
+            self._need_separator = False
+        output.append(chunk)
+        if chunk.strip():
+            self._emitted_any = True
+
+    @classmethod
+    def _could_be_leading_header(cls, text: str) -> bool:
+        stripped = text.lstrip()
+        if not stripped:
+            return True
+        if len(stripped) >= cls._MAX_HEADER_BUFFER:
+            return False
+        if stripped.startswith("<"):
+            return (
+                "<|start|>".startswith(stripped)
+                or stripped.startswith("<|start|>")
+                or "<|message|>".startswith(stripped)
+            )
+        if stripped in ("t", "to"):
+            return True
+        if stripped.startswith("to="):
+            remainder = stripped[3:]
+            return not any(char.isspace() for char in remainder)
+        return False
+
+    @classmethod
+    def _retain_header_tail(cls, text: str) -> str:
+        window_start = max(0, len(text) - cls._MAX_HEADER_BUFFER)
+        tail = text[window_start:]
+        positions = [
+            pos
+            for anchor in cls._HEADER_ANCHORS
+            if (pos := tail.rfind(anchor)) != -1
+        ]
+        if positions:
+            return tail[min(positions) :]
+        retained = _stop_prefix_length(tail, cls._HEADER_ANCHORS)
+        return tail[len(tail) - retained :] if retained else ""
+
+    def feed(self, chunk: str) -> str:
+        self._buffer += chunk
+        output: list[str] = []
+        while self._buffer:
+            if not self._in_visible:
+                match = self._HEADER_PATTERN.search(self._buffer)
+                if match is not None:
+                    if match.start() and not self._saw_markup:
+                        self._emit_visible(output, self._buffer[: match.start()])
+                    self._saw_markup = True
+                    recipient = match.group(1)
+                    self._buffer = self._buffer[match.end() :]
+                    if recipient in self._VISIBLE_RECIPIENTS:
+                        self._in_visible = True
+                    continue
+                if self._saw_markup:
+                    self._buffer = self._retain_header_tail(self._buffer)
+                    break
+                if self._could_be_leading_header(self._buffer):
+                    break
+                retained = _stop_prefix_length(self._buffer, self._END_MARKERS + self._HEADER_ANCHORS)
+                emit_len = len(self._buffer) - retained
+                if emit_len:
+                    self._emit_visible(output, self._buffer[:emit_len])
+                    self._buffer = self._buffer[emit_len:]
+                break
+
+            end_pos = -1
+            end_marker = ""
+            for marker in self._END_MARKERS:
+                idx = self._buffer.find(marker)
+                if idx != -1 and (end_pos == -1 or idx < end_pos):
+                    end_pos = idx
+                    end_marker = marker
+            if end_pos != -1:
+                if end_pos:
+                    self._emit_visible(output, self._buffer[:end_pos])
+                self._in_visible = False
+                if self._emitted_any:
+                    self._need_separator = True
+                if end_marker == "<|start|>":
+                    self._buffer = self._buffer[end_pos:]
+                else:
+                    self._buffer = self._buffer[end_pos + len(end_marker) :]
+                continue
+            retained = _stop_prefix_length(self._buffer, self._END_MARKERS)
+            emit_len = len(self._buffer) - retained
+            if emit_len:
+                self._emit_visible(output, self._buffer[:emit_len])
+                self._buffer = self._buffer[emit_len:]
+            break
+        return "".join(output)
+
+    def flush(self) -> str:
+        if not self._buffer:
+            return ""
+        if self._in_visible or not self._saw_markup:
+            rest = strip_muse_glimmer_response_markup(self._buffer)
+            self._buffer = ""
+            if rest and self._need_separator:
+                self._need_separator = False
+                return "\n\n" + rest
             return rest
         self._buffer = ""
         return ""
@@ -362,12 +542,23 @@ class MLXLMBackend:
             or getattr(model, "model_type", None) in INKLING2_MODEL_TYPES
         )
 
+    def _is_muse_glimmer(self) -> bool:
+        model = getattr(self, "model", None)
+        model_id = getattr(self, "model_id", "") or ""
+        return (
+            _is_muse_glimmer_model(model_id)
+            or getattr(model, "model_type", None) in MUSE_GLIMMER_MODEL_TYPES
+        )
+
     def _template_options(self) -> dict[str, Any]:
         template_options = dict(self.chat_template_kwargs)
         if _is_qwen3_model(self.model_id):
             template_options.setdefault("enable_thinking", False)
         if self._is_inkling2():
             template_options.setdefault("reasoning_effort", "none")
+        if self._is_muse_glimmer():
+            template_options.setdefault("reasoning_effort", "low")
+            template_options.setdefault("reasoning_strength", "low")
         return template_options
 
     def _build_prompt(self, system_prompt: str, user_prompt: str) -> str:
@@ -433,11 +624,16 @@ class MLXLMBackend:
         stops = _normalize_stops(self.stop)
         pending_text = ""
         stopped = False
-        inkling_filter = _InklingStreamFilter() if (self._is_inkling2() and not tools) else None
+        stream_filter: _InklingStreamFilter | _MuseGlimmerStreamFilter | None = None
+        if not tools:
+            if self._is_inkling2():
+                stream_filter = _InklingStreamFilter()
+            elif self._is_muse_glimmer():
+                stream_filter = _MuseGlimmerStreamFilter()
         response_stream = self._stream_prompt(prompt, sampler, logits_processors or None)
         try:
             for segment in response_stream:
-                chunk = inkling_filter.feed(segment) if inkling_filter is not None else segment
+                chunk = stream_filter.feed(segment) if stream_filter is not None else segment
                 if not chunk:
                     continue
                 pending_text += chunk
@@ -458,8 +654,8 @@ class MLXLMBackend:
             if callable(close):
                 close()
 
-        if inkling_filter is not None and not stopped:
-            tail = inkling_filter.flush()
+        if stream_filter is not None and not stopped:
+            tail = stream_filter.flush()
             if tail:
                 pending_text += tail
                 stop_index = _first_stop_index(pending_text, stops)
@@ -589,6 +785,8 @@ class MLXLMBackend:
         response = "".join(self.stream_messages(messages)).strip()
         if self._is_inkling2():
             response = strip_inkling_response_markup(response)
+        elif self._is_muse_glimmer():
+            response = strip_muse_glimmer_response_markup(response)
         user_prompt = next(
             (
                 message.get("content") or ""
@@ -612,8 +810,12 @@ class MLXLMBackend:
             raise ValueError(f"Model {self.model_id} does not support native tool calling")
         payload = build_tool_payload(messages, tools)
         responses = self.stream_messages(payload.messages, payload.tools)
-        if self._is_inkling2():
-            stream_filter = _InklingStreamFilter() if payload.tools else None
+        if self._is_inkling2() or self._is_muse_glimmer():
+            stream_filter: _InklingStreamFilter | _MuseGlimmerStreamFilter | None = None
+            if payload.tools:
+                stream_filter = (
+                    _InklingStreamFilter() if self._is_inkling2() else _MuseGlimmerStreamFilter()
+                )
             raw_parts: list[str] = []
             try:
                 for segment in responses:

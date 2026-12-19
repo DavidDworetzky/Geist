@@ -106,6 +106,53 @@ def test_qwen3_8_uses_pinned_platform_artifacts(tmp_path: Path):
     assert local_artifact_supported(gguf, system="Darwin", machine="arm64") is False
 
 
+def test_muse_glimmer_uses_pinned_platform_artifacts(tmp_path: Path):
+    for model_id, expected_mlx_id, expected_gguf_id in (
+        (
+            "meta-models/Muse-Glimmer-1.5-30B",
+            "muse-glimmer-1.5-30b-4bit-mlx",
+            "muse-glimmer-1.5-30b-int4-q4-k-gguf",
+        ),
+        (
+            "meta-models/Muse-Glimmer-30B",
+            "muse-glimmer-30b-4bit-mlx",
+            "muse-glimmer-30b-q4-k-m-gguf",
+        ),
+    ):
+        artifacts = {
+            item.backend: item
+            for item in CURATED_LOCAL_ARTIFACTS
+            if item.model_id == model_id
+        }
+        mlx = artifacts["mlx_llama"]
+        assert mlx.id == expected_mlx_id
+        assert mlx.allow_patterns == ("*.json", "*.jinja", "*.safetensors")
+        assert local_artifact_supported(mlx, system="Darwin", machine="arm64") is True
+        assert local_artifact_supported(mlx, system="Linux", machine="x86_64") is False
+
+        gguf = artifacts["llama_server"]
+        assert gguf.id == expected_gguf_id
+        assert gguf.sha256 is not None and len(gguf.sha256) == 64
+        runtime = tmp_path / "runtime"
+        server = runtime / "cpu" / "llama-server"
+        server.parent.mkdir(parents=True, exist_ok=True)
+        server.write_bytes(b"binary")
+        server.chmod(0o755)
+        assert (
+            local_artifact_supported(
+                gguf,
+                system="Linux",
+                machine="x86_64",
+                environment={
+                    "GEIST_LLAMA_RUNTIME_ROOT": str(runtime),
+                    "GEIST_LLAMA_ACCELERATION": "cpu",
+                },
+            )
+            is True
+        )
+        assert local_artifact_supported(gguf, system="Darwin", machine="arm64") is False
+
+
 def test_linux_gguf_is_unsupported_without_a_llama_runtime(tmp_path: Path):
     gguf = next(
         artifact for artifact in CURATED_LOCAL_ARTIFACTS if artifact.backend == "llama_server"

@@ -254,6 +254,40 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "meta-models/Muse-Glimmer-1.5-30B",
+        "Muse Glimmer 1.5 30B (Local, MLX/GGUF)",
+        "muse",
+        backend="mlx_llama",
+        context_window=1048576,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="5.15.0",
+        parameter_count="30B",
+        performance_note=(
+            "Apache-2.0 ungated Meta dense 30B agentic model (~29.6B total, 1M context). "
+            "Text-only local inference on Apple Silicon (32 GB+ unified memory) via Geist's "
+            "in-repo MLX muse_glimmer architecture (4-bit MLX, ~19.5 GB) or on Linux/Windows "
+            "via llama.cpp using Meta's QAD INT4 Q4_K GGUF (~15.7 GB)."
+        ),
+    ),
+    ModelSpec(
+        "meta-models/Muse-Glimmer-30B",
+        "Muse Glimmer 30B (Local, MLX/GGUF)",
+        "muse",
+        backend="mlx_llama",
+        context_window=131072,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        min_transformers_version="5.15.0",
+        parameter_count="30B",
+        performance_note=(
+            "Apache-2.0 ungated Meta dense 30B agentic model (1.0 release, 131K context). "
+            "Text-only local inference on Apple Silicon (32 GB+ unified memory) via Geist's "
+            "in-repo MLX muse_glimmer architecture (4-bit MLX, ~19.4 GB) or on Linux/Windows "
+            "via llama.cpp using Meta's KQuant-17GB Q4_K_M GGUF (~16.8 GB)."
+        ),
+    ),
+    ModelSpec(
         "Qwen/Qwen3-1.7B",
         "Qwen 3 1.7B (Local)",
         "qwen",
@@ -1218,12 +1252,20 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
         "mradermacher/huihui-qwen3.8-27b-abliterated-gguf": (
             "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
         ),
+        "mlx-community/muse-glimmer-1.5-30b-mlx-4bit": "meta-models/Muse-Glimmer-1.5-30B",
+        "meta-models/muse-glimmer-1.5-30b-gguf": "meta-models/Muse-Glimmer-1.5-30B",
+        "ggml-org/muse-glimmer-1.5-30b-gguf": "meta-models/Muse-Glimmer-1.5-30B",
+        "mlx-community/muse-glimmer-30b-4bit": "meta-models/Muse-Glimmer-30B",
+        "meta-models/muse-glimmer-30b-gguf": "meta-models/Muse-Glimmer-30B",
+        "ggml-org/muse-glimmer-30b-gguf": "meta-models/Muse-Glimmer-30B",
     }
     if value in curated_artifact_repos:
         return get_model_spec(curated_artifact_repos[value])
     prefix_map = (
         (("qwen/", "qwen", "deepseek-r1-distill-qwen"), "Qwen/Qwen3-4B"),
         (("thinkingmachines/inkling", "inkling-2", "inkling2"), "thinkingmachines/Inkling-2-Mini"),
+        (("muse-glimmer-1.5", "muse_glimmer_1.5"), "meta-models/Muse-Glimmer-1.5-30B"),
+        (("meta-models/muse-glimmer", "muse-glimmer", "muse_glimmer"), "meta-models/Muse-Glimmer-30B"),
         (("mistralai/", "mistral", "mixtral"), "mistralai/Mistral-7B-Instruct-v0.3"),
         (("microsoft/phi", "phi-"), "microsoft/Phi-4-mini-instruct"),
         (("huggingfacetb/smollm", "smollm"), "HuggingFaceTB/SmolLM3-3B"),

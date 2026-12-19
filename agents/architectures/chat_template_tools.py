@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import uuid
@@ -66,6 +67,87 @@ def strip_inkling_response_markup(text: str) -> str:
     cleaned = _INKLING_THINKING_PATTERN.sub("", text)
     cleaned = _INKLING_TOOL_PATTERN.sub("", cleaned)
     cleaned = _INKLING_SPECIAL_TAG_PATTERN.sub("", cleaned)
+    return cleaned.strip()
+
+
+_MUSE_GLIMMER_VISIBLE_RECIPIENTS = frozenset({"user", "commentary"})
+_MUSE_GLIMMER_MARKERS = (
+    "<|message|>",
+    "<|eom|>",
+    "<|eot|>",
+    "<|start|>",
+    "<|end_of_text|>",
+)
+_MUSE_GLIMMER_SEGMENT_PATTERN = re.compile(
+    r"(?:<\|start\|>\s*assistant\b)?\s*to=([^\s<]+)<\|message\|>(.*?)"
+    r"(?=(?:<\|(?:eom|eot|end_of_text|start)\|>)|$)",
+    re.DOTALL,
+)
+_MUSE_GLIMMER_SPECIAL_TAG_PATTERN = re.compile(
+    r"<\|(?:start|message|eom|eot|end_of_text|begin_of_text)\|>|"
+    r"(?:^|\s)<\|start\|>\s*assistant\b"
+)
+_ATEM_BLOCK_PATTERN = re.compile(
+    r"<atem:function_calls>\s*(.*?)\s*</atem:function_calls>",
+    re.DOTALL,
+)
+_ATEM_INVOKE_PATTERN = re.compile(
+    r'<atem:invoke\b[^>]*?\bname="([^"]+)"[^>]*?>(.*?)</atem:invoke>',
+    re.DOTALL,
+)
+_ATEM_PARAMETER_PATTERN = re.compile(
+    r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>(.*?)</atem:parameter>',
+    re.DOTALL,
+)
+_ATEM_MARKERS = (
+    "<atem:function_calls>",
+    "</atem:function_calls>",
+    "<atem:invoke",
+    "</atem:invoke>",
+    "<atem:parameter",
+    "</atem:parameter>",
+)
+
+
+def _has_muse_glimmer_markup(text: str) -> bool:
+    return any(marker in text for marker in _MUSE_GLIMMER_MARKERS)
+
+
+def _has_atem_markup(text: str) -> bool:
+    return any(marker in text for marker in _ATEM_MARKERS)
+
+
+def _extract_atem_blocks(text: str) -> tuple[list[str], str]:
+    """Extract ATEM function-call blocks and reject incomplete or stray ATEM tags."""
+    matches = list(_ATEM_BLOCK_PATTERN.finditer(text))
+    if not matches:
+        if _has_atem_markup(text):
+            raise MalformedToolCallError("Model returned incomplete ATEM tool-call markup")
+        return [], text
+    without_calls = _ATEM_BLOCK_PATTERN.sub("", text).strip()
+    if _has_atem_markup(without_calls):
+        raise MalformedToolCallError("Model returned malformed ATEM tool-call markup")
+    return [match.group(1) for match in matches], without_calls
+
+
+def strip_muse_glimmer_response_markup(text: str) -> str:
+    """Extract user-visible text from Muse Glimmer recipient-channel markup."""
+    if not _has_muse_glimmer_markup(text) and not _has_atem_markup(text):
+        return text
+    segments = list(_MUSE_GLIMMER_SEGMENT_PATTERN.finditer(text))
+    if segments:
+        visible: list[str] = []
+        for match in segments:
+            recipient = match.group(1)
+            if recipient not in _MUSE_GLIMMER_VISIBLE_RECIPIENTS:
+                continue
+            body = _ATEM_BLOCK_PATTERN.sub("", match.group(2))
+            body = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", body).strip()
+            if body:
+                visible.append(body)
+        return "\n\n".join(visible)
+    cleaned = _ATEM_BLOCK_PATTERN.sub("", text)
+    cleaned = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", cleaned)
     return cleaned.strip()
 
 
@@ -190,10 +272,16 @@ def parse_tool_response(
     """Parse Qwen-style tool markup into a fail-closed structured model turn."""
 
     raw_response = response.strip()
+    parsed_values: list[dict[str, Any]] = []
+    payloads: list[str] = []
     inkling_tool_matches = list(_INKLING_TOOL_PATTERN.finditer(raw_response))
     if inkling_tool_matches or _has_inkling_markup(raw_response):
         payloads = [match.group(1) for match in inkling_tool_matches]
         text = strip_inkling_response_markup(raw_response)
+    elif _has_muse_glimmer_markup(raw_response) or _has_atem_markup(raw_response):
+        atem_blocks, payloads, text = _split_muse_glimmer_response(raw_response)
+        for block in atem_blocks:
+            parsed_values.extend(_parse_atem_block(block, tools or []))
     else:
         matches = list(_TOOL_CALL_PATTERN.finditer(raw_response))
         has_marker = _TOOL_CALL_OPEN in raw_response or _TOOL_CALL_CLOSE in raw_response
@@ -228,7 +316,6 @@ def parse_tool_response(
     if any(marker in text for marker in _UNWRAPPED_XML_MARKERS):
         raise MalformedToolCallError("Model returned unwrapped function-call markup")
 
-    calls: list[ToolCall] = []
     for payload in payloads:
         if payload.lstrip().startswith("<function="):
             value = _parse_function_call(payload, tools or [])
@@ -239,6 +326,10 @@ def parse_tool_response(
                 raise MalformedToolCallError("Model returned invalid tool-call JSON") from error
         if not isinstance(value, dict):
             raise MalformedToolCallError("Model returned a non-object tool call")
+        parsed_values.append(value)
+
+    calls: list[ToolCall] = []
+    for value in parsed_values:
         provider_name = value.get("name")
         if not isinstance(provider_name, str) or provider_name not in provider_to_internal:
             raise MalformedToolCallError("Model requested unknown tool")
@@ -362,6 +453,109 @@ def _parse_function_call(payload: str, tools: list[dict[str, Any]]) -> dict[str,
                 arguments[key] = text
         cursor = parameter.end()
     return {"name": name, "arguments": arguments}
+
+
+def _split_muse_glimmer_response(raw_response: str) -> tuple[list[str], list[str], str]:
+    """Partition Muse Glimmer channel messages into ATEM blocks, JSON payloads, and visible text."""
+    atem_blocks: list[str] = []
+    json_payloads: list[str] = []
+    segments = list(_MUSE_GLIMMER_SEGMENT_PATTERN.finditer(raw_response))
+    if not segments:
+        cleaned = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", raw_response).strip()
+        blocks, visible_text = _extract_atem_blocks(cleaned)
+        return blocks, json_payloads, visible_text
+
+    visible_parts: list[str] = []
+    for match in segments:
+        recipient = match.group(1)
+        body = match.group(2)
+        if recipient == "self":
+            continue
+        if recipient in _MUSE_GLIMMER_VISIBLE_RECIPIENTS:
+            blocks, remaining = _extract_atem_blocks(body)
+            atem_blocks.extend(blocks)
+            cleaned_body = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", remaining).strip()
+            if cleaned_body:
+                visible_parts.append(cleaned_body)
+            continue
+        stripped_body = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", body).strip()
+        if not stripped_body:
+            continue
+        if _has_atem_markup(stripped_body):
+            blocks, remainder = _extract_atem_blocks(stripped_body)
+            if remainder:
+                raise MalformedToolCallError("Model returned unexpected text in ATEM tool channel")
+            atem_blocks.extend(blocks)
+        elif stripped_body.startswith("{"):
+            json_payloads.append(stripped_body)
+        else:
+            raise MalformedToolCallError("Model returned malformed tool-channel payload")
+
+    return atem_blocks, json_payloads, "\n\n".join(visible_parts)
+
+
+def _parse_atem_block(block_body: str, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Parse one ``<atem:function_calls>`` block into structured tool-call dictionaries."""
+    invocations: list[dict[str, Any]] = []
+    cursor = 0
+    while cursor < len(block_body):
+        if block_body[cursor].isspace():
+            cursor += 1
+            continue
+        invoke = _ATEM_INVOKE_PATTERN.match(block_body, cursor)
+        if invoke is None:
+            raise MalformedToolCallError("Model returned malformed ATEM function-call markup")
+        raw_name, invoke_body = invoke.groups()
+        name = html.unescape(raw_name)
+        schema = next(
+            (
+                tool["function"].get("parameters", {})
+                for tool in tools
+                if tool.get("function", {}).get("name") == name
+            ),
+            None,
+        )
+        arguments: dict[str, Any] = {}
+        param_cursor = 0
+        while param_cursor < len(invoke_body):
+            if invoke_body[param_cursor].isspace():
+                param_cursor += 1
+                continue
+            parameter = _ATEM_PARAMETER_PATTERN.match(invoke_body, param_cursor)
+            if parameter is None:
+                raise MalformedToolCallError("Model returned malformed ATEM parameter markup")
+            raw_key, value_text = parameter.groups()
+            key = html.unescape(raw_key)
+            if key in arguments:
+                raise MalformedToolCallError("Model returned a duplicate function parameter")
+            if isinstance(schema, dict):
+                additional = schema.get("additionalProperties", {})
+                parameter_schema = schema.get("properties", {}).get(
+                    key, additional if isinstance(additional, dict) else {}
+                )
+                types = _schema_types(parameter_schema, schema)
+            else:
+                types = set()
+            if "null" in types and value_text == "null":
+                arguments[key] = None
+            elif "string" in types:
+                arguments[key] = value_text
+            else:
+                try:
+                    arguments[key] = json.loads(value_text)
+                except json.JSONDecodeError as error:
+                    if types:
+                        raise MalformedToolCallError(
+                            f"Model returned invalid JSON for a typed parameter: {error.msg} "
+                            f"at character {error.pos}"
+                        ) from error
+                    arguments[key] = value_text
+            param_cursor = parameter.end()
+        invocations.append({"name": name, "arguments": arguments})
+        cursor = invoke.end()
+    if not invocations:
+        raise MalformedToolCallError("Model returned empty ATEM function-call block")
+    return invocations
 
 
 class ToolResponseStream:
