@@ -459,7 +459,7 @@ const ChatTextArea = forwardRef<HTMLDivElement, ChatTextAreaProps>((props, ref) 
       )}
       {props.chatHistory.map((element, index) => (
         <ChatTurn
-          key={element.run_id ?? index}
+          key={element.run_id ?? element.turn_id ?? index}
           element={element}
           chatId={props.chatId}
           onOpenSource={props.onOpenSource}

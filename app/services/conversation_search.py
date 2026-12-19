@@ -24,6 +24,7 @@ from app.schemas.conversation_search import (
     CitationPreview,
     CitationReference,
     CitationRequest,
+    DrawerCursor,
     MessageMatch,
     RecallParams,
     SearchPage,
@@ -34,7 +35,6 @@ from app.services.privacy_policy import get_workspace_privacy_mode
 
 
 PAGE_SIZE = 32
-DRAWER_LIMIT = 50
 ROLES: tuple[Literal["user", "ai"], ...] = ("user", "ai")
 
 
@@ -129,7 +129,11 @@ def _message_hits(
     first = history[0] if history and isinstance(history[0], dict) else {}
     prompt = first.get("user")
     title = " ".join(prompt[:200].split()[:6]) if isinstance(prompt, str) else ""
-    for index in reversed(range(len(history))):
+    cursor = params.resume_at if isinstance(params, ChatSearchParams) else None
+    if cursor and cursor.chat_id != chat_id:
+        cursor = None
+    end_index = min(len(history), cursor.turn_index + 1) if cursor else len(history)
+    for index in reversed(range(end_index)):
         _check_cancelled(cancellation)
         turn = history[index]
         if not isinstance(turn, dict):
@@ -140,6 +144,8 @@ def _message_hits(
         if params.date_to and (not timestamp or timestamp.date() > params.date_to):
             continue
         for role in ROLES:
+            if cursor and index == cursor.turn_index and cursor.role == "ai" and role == "user":
+                continue
             message = turn.get(role)
             if not isinstance(message, str):
                 continue
@@ -176,6 +182,8 @@ def _scan(
     _check_cancelled(cancellation)
     if params.before_chat_id is not None:
         rows = rows.filter(ChatSession.chat_session_id < params.before_chat_id)
+    if isinstance(params, ChatSearchParams) and params.resume_at:
+        rows = rows.filter(ChatSession.chat_session_id <= params.resume_at.chat_id)
     ordered = rows.order_by(ChatSession.chat_session_id.desc()).limit(PAGE_SIZE)
     phrase, terms = _patterns(params)
     scanned = 0
@@ -189,6 +197,7 @@ def _scan(
             last_id = row.chat_session_id
             yield from _message_hits(row, _history(row), params, phrase, terms, cancellation)
 
+    resume_at = None
     if isinstance(params, RecallParams):
         ranked = heapq.nlargest(
             params.limit + 1,
@@ -200,16 +209,18 @@ def _scan(
     else:
         matches = []
         for _, hit in candidates():
-            matches.append(hit)
-            if len(matches) == DRAWER_LIMIT:
+            if len(matches) == params.page_size:
+                resume_at = DrawerCursor(
+                    chat_id=hit.chat_id, turn_index=hit.turn_index, role=hit.role
+                )
                 break
-        truncated = len(matches) == DRAWER_LIMIT
+            matches.append(hit)
+        truncated = resume_at is not None
     _check_cancelled(cancellation)
     return SearchPage(
         matches=matches,
-        before_chat_id=last_id
-        if scanned == PAGE_SIZE and (isinstance(params, RecallParams) or not truncated)
-        else None,
+        before_chat_id=last_id if scanned == PAGE_SIZE and not truncated else None,
+        resume_at=resume_at,
         scanned_chats=scanned,
         truncated=truncated,
     )

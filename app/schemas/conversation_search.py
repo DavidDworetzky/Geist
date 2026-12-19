@@ -18,8 +18,18 @@ class SearchParams(BaseModel):
         return self
 
 
+class DrawerCursor(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    chat_id: int = Field(gt=0, le=2**63 - 1)
+    turn_index: int = Field(ge=0)
+    role: Literal["user", "ai"]
+
+
 class ChatSearchParams(SearchParams):
     before_chat_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    resume_at: DrawerCursor | None = None
+    page_size: int = Field(default=50, ge=1, le=50)
     folder_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
@@ -51,6 +61,7 @@ class SearchPage(BaseModel):
     before_chat_id: int | None
     scanned_chats: int
     truncated: bool
+    resume_at: DrawerCursor | None = None
 
 
 class CitationRequest(BaseModel):
