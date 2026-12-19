@@ -43,7 +43,7 @@ export default function VideoLoras({
         }
       })
       .catch((e) => {
-        if (active) setError(String(e));
+        if (active) setError(e instanceof Error ? e.message : String(e));
       });
     return () => {
       active = false;
@@ -95,7 +95,7 @@ export default function VideoLoras({
             : 'Imported. Select it below to use it.',
       );
     } catch (e) {
-      setError(String(e));
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setPending(false);
     }
@@ -112,7 +112,7 @@ export default function VideoLoras({
           {error && <p role="alert">{error}</p>}
           {message && <p role="status">{message}</p>}
           {!data && !error && <p>Loading local library…</p>}
-          {data && (
+          {(change || data) && (
             <fieldset disabled={pending}>
               <legend>
                 {change
@@ -179,11 +179,11 @@ export default function VideoLoras({
                   </button>
                 </div>
               )}
-              {!data.entries.length && <p>No LoRAs yet. Add one in Models.</p>}
-              {data.entries.length > 0 && (
+              {data && !data.entries.length && <p>No LoRAs yet. Add one in Models.</p>}
+              {data && data.entries.length > 0 && (
                 <p>Choose up to four. Set each strength from −2 to 2. Uncheck to disable.</p>
               )}
-              {data.entries.map((entry) => {
+              {data?.entries.map((entry) => {
                 const selected = stack.find((a) => a.id === entry.id);
                 return (
                   <div className="media-actions lora-entry" key={entry.id}>

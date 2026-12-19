@@ -636,6 +636,8 @@ class ChatOrchestrator:
 
     def _build_tool_preview(self, call: ToolCall, context: ToolContext) -> dict[str, Any] | None:
         if call.id in context.video_stacks:
+            if not context.local_operator:
+                return None
             names = {e.id: e.name for e in video_loras.library(context.workspace_id).entries}
             return {
                 "loras": [
@@ -706,6 +708,7 @@ class ChatOrchestrator:
         folder_id: int | None = None,
         workspace_root: str | None = None,
         interactive: bool = True,
+        local_operator: bool = False,
         agentic_mode: bool = False,
         yield_approval_wait: bool = False,
         cancellation: threading.Event | None = None,
@@ -746,7 +749,8 @@ class ChatOrchestrator:
         )
         from agents.local_agent import LocalAgent
 
-        context.local_video_library = isinstance(backend, LocalAgent)
+        context.local_operator = local_operator
+        context.local_video_library = local_operator and isinstance(backend, LocalAgent)
         if not interactive or not memory_enabled:
             context = replace(context, disabled_tools=context.disabled_tools | {HISTORY_SEARCH})
         runtime: GoalRuntime | None = None
@@ -777,6 +781,22 @@ class ChatOrchestrator:
                 # safely persist while a provider/tool thread is unwinding.
                 run.transition(status)
                 snapshot = run.persistence_snapshot()
+                # History can be read remotely. Keep the resolved local stack only
+                # in the gallery recipe and the live operator preview.
+                for message in snapshot["transcript"]:
+                    for invocation in message.get("tool_calls", []):
+                        if invocation["name"] == "video.generate_local":
+                            invocation["arguments"].pop("loras", None)
+                snapshot["tool_calls"] = [
+                    replace(
+                        item,
+                        preview=None,
+                        arguments={k: v for k, v in item.arguments.items() if k != "loras"},
+                    )
+                    if item.name == "video.generate_local"
+                    else item
+                    for item in snapshot["tool_calls"]
+                ]
                 omit_history_excerpts(snapshot["transcript"], run.transcript)
                 snapshot["new_ai_message"] = ai_message
                 snapshot["memory_enabled"] = memory_enabled

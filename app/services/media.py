@@ -378,10 +378,7 @@ def _process(job_id: str, spec: dict, cancelled: threading.Event, workspace: int
         dest.parent.mkdir(exist_ok=True, parents=True)
         with reserve_device(cancelled):
             stage("loading")
-            if spec.get("loras"):
-                native.render(spec, temp, cancelled, stage, workspace=workspace)
-            else:
-                native.render(spec, temp, cancelled, stage)
+            native.render(spec, temp, cancelled, stage, workspace=workspace)
             stage("succeeded")
     except InterruptedError:
         stage("interrupted" if _stop.is_set() else "cancelled")

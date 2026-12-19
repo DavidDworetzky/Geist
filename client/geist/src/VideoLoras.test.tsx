@@ -36,6 +36,17 @@ test('imports a selected local file and saves a weighted model default separatel
   expect(JSON.parse(fetcher.mock.calls[2][1].body)).toEqual({ loras: [selection] });
 });
 
+test('can disable or restore defaults even if the library is unavailable', async () => {
+  global.fetch = jest.fn(async () => ({ ok: false, status: 403 }) as Response);
+  const change = jest.fn();
+  render(<VideoLoras model="wan-1.3b" change={change} />);
+  fireEvent.click(screen.getByText('Disable LoRAs'));
+  expect(change).toHaveBeenCalledWith([]);
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not open');
+  fireEvent.click(screen.getByText('Use saved defaults'));
+  expect(change).toHaveBeenLastCalledWith(null);
+});
+
 test('one-off disabling, changing and restoring never write defaults', async () => {
   global.fetch = jest.fn(() => response([entry], [selection]));
   const change = jest.fn();

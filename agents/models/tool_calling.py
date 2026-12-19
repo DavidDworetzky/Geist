@@ -187,6 +187,7 @@ class ToolContext:
     cancellation: threading.Event | None = None
     invocation_approval: InvocationApproval | None = None
     disabled_tools: frozenset[str] = frozenset()
+    local_operator: bool = False
     local_video_library: bool = False
     video_stacks: dict[str, list[dict[str, Any]]] = field(default_factory=dict, repr=False)
 

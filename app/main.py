@@ -530,9 +530,10 @@ def authorize_requested_workspace_root(params: CompleteTextParams, request: Requ
 
     Runs before any streaming response starts so failures surface as plain HTTP errors.
     """
+    principal = get_operator_principal(request)
+    params._local_operator = principal.is_local_operator
     if params.workspace_root is None or not params.workspace_root.strip():
         return
-    principal = get_operator_principal(request)
     if not principal.has_capability(OperatorCapability.TOOLS_MANAGE):
         raise HTTPException(status_code=403, detail="Operator capability is required")
     try:
@@ -603,6 +604,7 @@ def _run_chat_completion(params: CompleteTextParams, chat_id: int | None, agent)
         return completion_to_response(completion)
     return chat_orchestrator.complete(
         backend=active_agent,
+        local_operator=params._local_operator,
         prompt=params.prompt,
         workspace_id=workspace_id,
         chat_id=chat_id,
@@ -661,6 +663,7 @@ def _stream_chat_events(
             )
             yield from chat_orchestrator.stream(
                 backend=agent,
+                local_operator=params._local_operator,
                 prompt=params.prompt,
                 workspace_id=workspace_id,
                 chat_id=chat_id,

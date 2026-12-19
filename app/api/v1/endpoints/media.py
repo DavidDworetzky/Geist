@@ -32,16 +32,16 @@ def models():
     return media.catalog()
 
 
-def local_manager(operator: OperatorPrincipal = Depends(_manage)) -> OperatorPrincipal:
+def local_manager(model: str, operator: OperatorPrincipal = Depends(_manage)) -> OperatorPrincipal:
     if not operator.is_local_operator:
         raise HTTPException(403, "Only the local operator can manage LoRAs")
+    if model != video_loras.MODEL:
+        raise HTTPException(404, "Unknown video model")
     return operator
 
 
 @router.get("/loras/{model}")
 def loras(model: str, operator: OperatorPrincipal = Depends(local_manager)):
-    if model != video_loras.MODEL:
-        raise HTTPException(404, "Unknown video model")
     return video_loras.library(operator.workspace_id, model)
 
 

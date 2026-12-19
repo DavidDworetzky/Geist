@@ -361,18 +361,31 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
 
         if verify_adapters:
             report.seek(0)
-            applied = set()
-            for line in report:
-                match = re.search(
-                    rb"\((\d+) / (\d+)\) LoRA tensors have been applied, lora_file_path = .*?(adapter\d+\.safetensors)",
-                    line,
-                )
-                if match and int(match[1]) and match[1] == match[2]:
-                    applied.add(match[3].decode())
-            if applied != {p.name for p in folder.glob("adapter*.safetensors")}:
-                raise RuntimeError(
-                    "The runtime could not apply every LoRA. Check model compatibility."
-                )
+            _verify_adapter_report(report, {p.name for p in folder.glob("adapter*.safetensors")})
+
+
+def _verify_adapter_report(report, expected: set[str]) -> None:
+    # The pinned sd-cli emits one record per file. CR progress updates
+    # sometimes put several records on one line. Never log raw native output.
+    records = re.compile(
+        rb"\((\d{1,9}) / (\d{1,9})\) LoRA tensors have been applied, lora_file_path = [^\r\n]*?(adapter\d{1,2}\.safetensors)"
+    )
+    counts = {}
+    for line in report:
+        for match in records.finditer(line):
+            name = match[3].decode()
+            if name in expected:
+                counts[name] = (int(match[1]), int(match[2]))
+    applied = {name for name, (used, total) in counts.items() if used and used == total}
+    if not expected or applied != expected:
+        logging.getLogger(__name__).error(
+            "LoRA verification failed for sd-cli %s: expected %d files, applied %d, tensor counts %s",
+            VERSION,
+            len(expected),
+            len(applied),
+            sorted(counts.values()),
+        )
+        raise RuntimeError("The runtime could not apply every LoRA. Check model compatibility.")
 
 
 def render(
