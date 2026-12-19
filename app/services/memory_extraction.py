@@ -40,7 +40,7 @@ def summarize_entries(previous_summary: str, entries: list[dict[str, Any]]) -> s
 
 
 def fact_matches(user_text: str) -> Iterator[tuple[str, int, int]]:
-    """Yield each normalized fact and its verbatim span in the user message."""
+    """Only the first matching rule may supply a fact, even if its value is rejected."""
     if not user_text or is_secret_like(user_text):
         return
     for pattern in _FACT_PATTERNS:
@@ -50,3 +50,4 @@ def fact_matches(user_text: str) -> Iterator[tuple[str, int, int]]:
         value = " ".join(match.group(1).split()).strip(" \"'")
         if 2 <= len(value) <= 300:
             yield f"The user asked Geist to remember: {value}", match.start(), match.end()
+        return

@@ -185,6 +185,25 @@ def _remember(client, folder_id=None):
 SOURCE = "/api/v1/memory/source"
 
 
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Remember that I prefer cobalt.", ["The user asked Geist to remember: I prefer cobalt"]),
+        ("Remember x. I prefer cobalt.", []),
+    ],
+)
+def test_first_matching_rule_controls_memory_and_source(memory_client, message, expected):
+    from app.services.memory_processor import process_chat_memory
+
+    chat = update_chat_history(message, "OK", session_id=76, user_id=1, status="completed")
+    process_chat_memory(user_id=1, chat_session_id=76, expected_revision=chat.memory_revision)
+    facts = memory_client.get("/api/v1/memory/profile").json()["facts"]
+    assert [fact["content"] for fact in facts] == expected
+    if expected:
+        params = {"memory_id": facts[0]["memory_id"], "folder_id": None}
+        assert memory_client.post(SOURCE, json=params).json()["snippet"] == message
+
+
 def test_memory_source_verifies_first_extraction_across_non_completed_turns(memory_client):
     params = _remember(memory_client)
     [fact] = memory_client.get("/api/v1/memory/profile").json()["facts"]
