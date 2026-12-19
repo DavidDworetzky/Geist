@@ -1,17 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { ChatPair, HistoryReference } from '../chatTypes';
 import type { MessageMatch } from './ChatMessageSearch';
+import { fetchSourcePreview, SourcePreview } from './sourcePreview';
 
 interface Props {
   turn: ChatPair;
   chatId?: number | null;
   onOpen?: (target: MessageMatch) => void;
-}
-
-interface Preview extends MessageMatch {
-  source_id: string;
-  timestamp: string | null;
-  turn_id: string | null;
 }
 
 function savedSources(turn: ChatPair): HistoryReference[] {
@@ -44,7 +39,7 @@ function AnswerSources({ answer, chatId, runId, sources, onOpen }: {
 }) {
   const [expanded, setExpanded] = useState(false);
   const [selected, setSelected] = useState<number>();
-  const [preview, setPreview] = useState<Preview>();
+  const [preview, setPreview] = useState<SourcePreview>();
   const [failed, setFailed] = useState(false);
   const request = useRef<AbortController>();
   useEffect(() => () => request.current?.abort(), []);
@@ -58,22 +53,11 @@ function AnswerSources({ answer, chatId, runId, sources, onOpen }: {
     setPreview(undefined);
     setFailed(false);
     try {
-      const response = await fetch('/agent/chat_sessions/citations/resolve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        cache: 'no-store',
-        signal: controller.signal,
-        body: JSON.stringify({ destination_chat_id: chatId, run_id: runId, number: ref.number }),
-      });
-      if (!response.ok) throw new Error();
-      const match: Preview = await response.json();
+      const match = await fetchSourcePreview('/agent/chat_sessions/citations/resolve', {
+        destination_chat_id: chatId, run_id: runId, number: ref.number,
+      }, controller.signal);
       if (controller.signal.aborted) return;
-      if (match?.source_id !== ref.source_id || match.chat_id !== ref.chat_id
-        || !Number.isSafeInteger(match.turn_index) || match.turn_index < 0
-        || !['user', 'ai'].includes(match.role) || typeof match.title !== 'string'
-        || typeof match.snippet !== 'string'
-        || (match.turn_id !== null && typeof match.turn_id !== 'string')
-        || (match.timestamp !== null && (typeof match.timestamp !== 'string' || !Number.isFinite(Date.parse(match.timestamp))))) {
+      if (match.source_id !== ref.source_id || match.chat_id !== ref.chat_id) {
         throw new Error();
       }
       if (open) {

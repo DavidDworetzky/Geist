@@ -1,6 +1,7 @@
 """Conservative extractive summarization for durable chat memory."""
 
 import re
+from collections.abc import Iterator
 from typing import Any
 
 
@@ -38,20 +39,14 @@ def summarize_entries(previous_summary: str, entries: list[dict[str, Any]]) -> s
     return "\n".join(lines)[-3000:]
 
 
-def extract_durable_facts(entries: list[dict[str, Any]]) -> list[str]:
-    facts: list[str] = []
-    for entry in entries:
-        user_text = str(entry.get("user") or "").strip()
-        if not user_text or is_secret_like(user_text):
+def fact_matches(user_text: str) -> Iterator[tuple[str, int, int]]:
+    """Yield each normalized fact and its verbatim span in the user message."""
+    if not user_text or is_secret_like(user_text):
+        return
+    for pattern in _FACT_PATTERNS:
+        match = pattern.search(user_text)
+        if not match:
             continue
-        for pattern in _FACT_PATTERNS:
-            match = pattern.search(user_text)
-            if not match:
-                continue
-            value = " ".join(match.group(1).split()).strip(" \"'")
-            if 2 <= len(value) <= 300:
-                fact = f"The user asked Geist to remember: {value}"
-                if fact not in facts:
-                    facts.append(fact)
-            break
-    return facts
+        value = " ".join(match.group(1).split()).strip(" \"'")
+        if 2 <= len(value) <= 300:
+            yield f"The user asked Geist to remember: {value}", match.start(), match.end()
