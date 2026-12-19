@@ -84,10 +84,11 @@ new-file line number, then "+" for an added line, "-" for a removed line (which 
 no new-file line number), or a space for unchanged context. An optional <context> \
 block shows nearby unchanged lines from the head revision with their line numbers. \
 A file with status="removed" was deleted by the pull request: its diff shows the \
-removed content, so review whether deleting it is safe (lost behavior, safeguards, \
-or tests, and callers, configuration, or docs that may still depend on it) and use \
-line 0 for findings about it. Files listed as skipped or not reviewed were not sent to you; do not speculate \
-about their contents.
+removed content. Review whether deleting it loses behavior, safeguards, or tests, \
+and whether code elsewhere in the diff still references it. Do not claim that \
+other files still depend on it unless the reference appears in the input. Use \
+line 0 for findings about a deleted file. Files listed as skipped or not reviewed \
+were not sent to you; do not speculate about their contents.
 
 Review in depth along three axes:
 1. Correctness: logic errors, off-by-one and boundary mistakes, unhandled edge \

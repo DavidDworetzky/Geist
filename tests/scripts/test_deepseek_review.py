@@ -301,6 +301,7 @@ def test_system_prompt_covers_the_three_review_axes_and_injection_guard() -> Non
         "Do not praise",
         "Order findings from most to least severe",
         'status="removed" was deleted',
+        "unless the reference appears in the input",
     ):
         assert phrase in prompt
 
@@ -536,7 +537,7 @@ def test_run_review_reviews_a_deletion_only_pull_request() -> None:
                         "severity": "medium",
                         "path": ".github/workflows/claude.yml",
                         "line": 0,
-                        "title": "Docs still reference @claude",
+                        "title": "Removes the only mention-triggered reviewer",
                     }
                 ],
             },
@@ -559,7 +560,8 @@ def test_run_review_reviews_a_deletion_only_pull_request() -> None:
     user_message = complete.call_args.args[0][1]["content"]
     assert user_message.count('status="removed"') == 3
     inline, general = deepseek.split_findings(outcome.findings, outcome.commentable_lines)
-    assert inline == [] and [item.title for item in general] == ["Docs still reference @claude"]
+    assert inline == []
+    assert [item.title for item in general] == ["Removes the only mention-triggered reviewer"]
 
 
 def test_run_review_preserves_completed_chunks_when_a_later_chunk_fails() -> None:
