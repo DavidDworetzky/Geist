@@ -18,6 +18,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.runtime_config import default_data_dir
+from app.services import video_loras
 from app.services.media_pins import PINS
 
 
@@ -62,7 +63,7 @@ class KleinOptions(Prompt):
     sampler: Literal["euler", "dpm++2m"] = "euler"
 
 
-class WanOptions(Prompt):
+class WanBase(Prompt):
     size: Literal["832x480", "480x832"] = "832x480"
     seconds: Literal[1, 3, 5] = 5
     steps: int = Field(28, ge=1, le=50)
@@ -71,6 +72,20 @@ class WanOptions(Prompt):
     sampler: Literal["euler", "dpm++2m"] = "dpm++2m"
     scheduler: Literal["simple", "discrete"] = "simple"
     flow_shift: float = Field(5.0, ge=1, le=10)
+
+
+class WanOptions(WanBase):
+    loras: list[video_loras.Adapter] | None = Field(
+        None,
+        max_length=4,
+        description="Omit for saved defaults, [] to disable, or replace with up to four local adapters.",
+    )
+
+
+class OnlineWanOptions(WanBase):
+    disable_loras: bool = Field(
+        False, description="Use the saved local stack unless asked to disable it for this render."
+    )
 
 
 PROFILES: dict[str, type[Prompt]] = {"flux-klein-4b": KleinOptions, "wan-1.3b": WanOptions}
@@ -87,6 +102,7 @@ class Options(Prompt):
     sampler: str | None = None
     scheduler: str | None = None
     flow_shift: float | None = None
+    loras: list[video_loras.Adapter] | None = Field(None, max_length=4)
 
 
 def defaults(model: str) -> dict:
@@ -97,7 +113,12 @@ def recipe(model: str, options: Prompt, seed: int) -> dict:
     kind = MODELS[model][0]
     resolved = PROFILES[model].model_validate(options.model_dump(exclude_none=True))
     return {
-        **resolved.model_dump(),
+        **resolved.model_dump(exclude={"loras"}),
+        **(
+            {"loras": video_loras.Stack(loras=resolved.loras).model_dump()["loras"]}
+            if isinstance(resolved, WanOptions) and resolved.loras
+            else {}
+        ),
         "model": model,
         "kind": kind,
         "seed": resolved.seed if resolved.seed is not None else seed,
@@ -304,15 +325,19 @@ def check_runtime(cancel: threading.Event) -> None:
 
 def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int) -> None:
     check(cancel)
-    with subprocess.Popen(
-        [str(folder / (args[0] + EXE)), *args[1:]],
-        cwd=folder,
-        env=worker_environment(folder),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    ) as process:
+    verify_adapters = args[0] == "sd-cli" and "--lora-model-dir" in args
+    with (
+        tempfile.TemporaryFile(dir=folder) as report,
+        subprocess.Popen(
+            [str(folder / (args[0] + EXE)), *args[1:]],
+            cwd=folder,
+            env=worker_environment(folder),
+            stdin=subprocess.DEVNULL,
+            stdout=report if verify_adapters else subprocess.DEVNULL,
+            stderr=report if verify_adapters else subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as process,
+    ):
         deadline = time.monotonic() + timeout
         try:
             while process.poll() is None:
@@ -329,11 +354,35 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
                 f"{args[0]} failed ({process.returncode}). Check GPU memory and drivers."
             )
 
+        if verify_adapters:
+            report.seek(0)
+            applied = set()
+            for line in report:
+                match = re.search(
+                    rb"\((\d+) / (\d+)\) LoRA tensors have been applied, lora_file_path = .*?(adapter\d+\.safetensors)",
+                    line,
+                )
+                if match and int(match[1]) and match[1] == match[2]:
+                    applied.add(match[3].decode())
+            if applied != {p.name for p in folder.glob("adapter*.safetensors")}:
+                raise RuntimeError(
+                    "The runtime could not apply every LoRA. Check model compatibility."
+                )
 
-def render(spec: dict, output: Path, cancel: threading.Event, stage: Callable[[str], None]) -> None:
+
+def render(
+    spec: dict,
+    output: Path,
+    cancel: threading.Event,
+    stage: Callable[[str], None],
+    *,
+    workspace: int | None = None,
+) -> None:
     model = spec["model"]
     if spec != recipe(
-        model, Options(**{k: spec[k] for k in PROFILES[model].model_fields}), spec["seed"]
+        model,
+        Options.model_validate({k: spec[k] for k in PROFILES[model].model_fields if k in spec}),
+        spec["seed"],
     ):
         raise ValueError("Model profile changed. Submit a new generation.")
     if shutil.disk_usage(root()).free < 5 * 1024**3:
@@ -347,7 +396,13 @@ def render(spec: dict, output: Path, cancel: threading.Event, stage: Callable[[s
         weights, vae, encoder = MODELS[model][2]
         for k in (weights, vae, encoder):
             verify(component(k), k, cancel)
-        (folder / "prompt.txt").write_text(spec["prompt"], encoding="utf8")
+        prompt = spec["prompt"]
+        if spec.get("loras"):
+            if workspace is None:
+                raise ValueError("Missing local workspace")
+            stack = video_loras.Stack(loras=spec["loras"])
+            prompt += " " + video_loras.stage(workspace, model, stack, folder, cancel)
+        (folder / "prompt.txt").write_text(prompt, encoding="utf8")
         args = [
             "sd-cli",
             "--backend",
@@ -378,6 +433,8 @@ def render(spec: dict, output: Path, cancel: threading.Event, stage: Callable[[s
             "-o",
             "frame_%03d.png" if video else "image.png",
         ]
+        if spec.get("loras"):
+            args.extend(["--lora-model-dir", "."])
         if video:
             args.extend(
                 [

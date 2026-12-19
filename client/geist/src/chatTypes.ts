@@ -13,6 +13,7 @@ export interface HistoryReference {
 }
 
 export interface ToolCallPreview {
+  loras?: { name: string; weight: number }[];
   sources?: HistoryReference[];
   path?: string | null;
   diff?: string;

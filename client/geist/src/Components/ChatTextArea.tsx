@@ -254,6 +254,9 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOp
                     This may pause local chat while the GPU is busy.
                   </p>
                 )}
+                {needsApproval && toolCall.name === 'video.generate_local' && toolCall.preview?.loras && (
+                  <p>LoRAs · {toolCall.preview.loras.map(a => a.name + ' × ' + a.weight).join(', ') || 'Off'}</p>
+                )}
                 {isFileMutationTool(toolCall.name) && toolCall.preview && (toolCall.preview.diff || toolCall.preview.error) ? (
                   <>
                   <div className="tool-diff-card" data-testid={`tool-diff-${toolCall.id}`}>

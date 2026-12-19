@@ -1,3 +1,31 @@
+.video-loras {
+  flex: 1 0 100%;
+  min-width: 0;
+  margin-top: 8px;
+}
+.video-loras fieldset {
+  min-width: 0;
+  margin: 10px 0;
+  padding: 12px;
+  display: grid;
+  gap: 12px;
+  border: 1px solid var(--geist-color-border);
+  border-radius: 8px;
+}
+.video-loras input {
+  max-width: 100%;
+}
+.video-loras .lora-entry label {
+  display: flex;
+  align-items: center;
+}
+.video-loras input[type='number'] {
+  width: 86px;
+}
+.video-loras button {
+  justify-self: start;
+  cursor: pointer;
+}
 .media-actions,
 .media-model {
   display: flex;

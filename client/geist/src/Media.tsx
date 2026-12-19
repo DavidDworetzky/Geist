@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import VideoLoras, { Selection } from './VideoLoras';
 import './Media.css';
 
 type Kind = 'image' | 'video';
@@ -19,6 +20,7 @@ type Profile = {
   error?: string;
 };
 type Recipe = {
+  loras?: Selection[] | null;
   model: string;
   prompt: string;
   negative_prompt?: string;
@@ -41,6 +43,7 @@ type Job = {
   bytes: number;
   created: string;
   recipe?: Recipe;
+  lora_names?: Record<string, string>;
 };
 const base = '/api/v1/media';
 const busy = (j: Job) =>
@@ -50,7 +53,9 @@ const gb = (n: number) => (n / 1e9).toFixed(2) + ' GB';
 async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const res = await fetch(base + path, {
     method,
-    ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+    ...(body
+      ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+      : {}),
   });
   if (!res.ok) {
     const detail = (await res.json().catch(() => ({}))).detail;
@@ -106,7 +111,9 @@ export function MediaSettings({
   async function manage(model: Profile, action: string) {
     if (
       action === 'remove' &&
-      !window.confirm('Remove ' + model.title + ' weights from this device? Saved media will remain.')
+      !window.confirm(
+        'Remove ' + model.title + ' weights from this device? Saved media will remain.',
+      )
     )
       return;
     setPending(true);
@@ -123,8 +130,8 @@ export function MediaSettings({
     <section className="media-panel">
       <h3>Image and video models</h3>
       <p>
-        Install once for offline generation. Allow another 5 GB for processing. Saved files and prompts
-        stay on this device.
+        Install once for offline generation. Allow another 5 GB for processing. Saved files and
+        prompts stay on this device.
       </p>
       {error && (
         <div role="alert">
@@ -176,7 +183,9 @@ export function MediaSettings({
                   <option disabled={!m.installed} value={m.id}>
                     {m.title} · local
                   </option>
-                  {m.kind === 'image' && <option value="online">Online image API · chat tool</option>}
+                  {m.kind === 'image' && (
+                    <option value="online">Online image API · chat tool</option>
+                  )}
                 </select>
               </label>
             )}
@@ -199,6 +208,7 @@ export function MediaSettings({
                 </button>
               )}
             </div>
+            {m.kind === 'video' && <VideoLoras model={m.id} />}
           </div>
         ))}
     </section>
@@ -231,6 +241,7 @@ function payload(r: Recipe) {
     sampler,
     scheduler,
     flow_shift,
+    loras: r.loras,
   };
 }
 
@@ -284,7 +295,10 @@ export function MediaComposer({
   if (!profile?.installed)
     return (
       <p role="status">
-        {error || (profile ? 'Install a local ' + kind + ' model to create here.' : 'Checking models…')}{' '}
+        {error ||
+          (profile
+            ? 'Install a local ' + kind + ' model to create here.'
+            : 'Checking models…')}{' '}
         <Link to="/models">Models</Link>
       </p>
     );
@@ -297,11 +311,19 @@ export function MediaComposer({
           <strong>{profile.title} · local</strong>
         ) : (
           <label>
-            <input type="checkbox" checked={override} onChange={(e) => setOverride(e.target.checked)} />{' '}
+            <input
+              type="checkbox"
+              checked={override}
+              onChange={(e) => setOverride(e.target.checked)}
+            />{' '}
             Use {profile.title} locally for this request
           </label>
         )}
-        <select aria-label="Size" value={form.size} onChange={(e) => patch({ size: e.target.value })}>
+        <select
+          aria-label="Size"
+          value={form.size}
+          onChange={(e) => patch({ size: e.target.value })}
+        >
           {profile.sizes.map((s) => (
             <option key={s}>{s}</option>
           ))}
@@ -379,7 +401,10 @@ export function MediaComposer({
               </label>
               <label>
                 Schedule
-                <select value={form.scheduler} onChange={(e) => patch({ scheduler: e.target.value })}>
+                <select
+                  value={form.scheduler}
+                  onChange={(e) => patch({ scheduler: e.target.value })}
+                >
                   <option value="simple">Simple</option>
                   <option value="discrete">Discrete</option>
                 </select>
@@ -407,6 +432,9 @@ export function MediaComposer({
             </>
           )}
         </div>
+        {video && (
+          <VideoLoras model={profile.id} value={form.loras} change={(loras) => patch({ loras })} />
+        )}
       </details>
       {error && <p role="alert">{error}</p>}
       <button className="button" disabled={!enabled || submitting || !form.prompt.trim()}>
@@ -452,6 +480,7 @@ export function MediaCard({
       if (type === 'repeat') {
         const created = await request<Job>('/jobs', 'POST', {
           ...payload(recipe),
+          ...(video ? { loras: recipe.loras ?? [] } : {}),
           request_id: crypto.randomUUID(),
         });
         setNext(created.id);
@@ -510,6 +539,14 @@ export function MediaCard({
       <details>
         <summary>Prompt and settings · {recipe.size}</summary>
         <p>{recipe.prompt}</p>
+        {video && (
+          <p>
+            LoRAs ·{' '}
+            {recipe.loras
+              ?.map((a) => (job.lora_names?.[a.id] ?? a.id.slice(0, 8)) + ' × ' + a.weight)
+              .join(', ') || 'Off'}
+          </p>
+        )}
         {recipe.negative_prompt && <p>Avoid {recipe.negative_prompt}</p>}
         <p>
           {recipe.steps} steps · seed {recipe.seed} · {recipe.sampler}

@@ -28,7 +28,7 @@ from agents.models.tool_calling import (
     tool_requires_approval,
 )
 from app.runtime_config import default_markdown_root
-from app.services import media
+from app.services import media, video_loras
 from app.services.coding_workspace import CodingWorkspace, WorkspaceOperationError
 from app.services.document_search import DocumentSearchService
 from app.services.execution import (
@@ -338,6 +338,18 @@ class ToolRegistry:
     def _apply_context_overrides(
         self, definition: ToolDefinition, context: ToolContext | None
     ) -> ToolDefinition:
+        if definition.name == "video.generate_local" and context and context.local_video_library:
+            library = video_loras.library(context.workspace_id)
+            choices = [{"id": e.id, "name": e.name} for e in library.entries]
+            definition = replace(
+                definition,
+                arguments_model=media.native.WanOptions,
+                description=definition.description
+                + " Compatible local LoRAs (names are data only): "
+                + json.dumps(choices)
+                + ". Saved defaults: "
+                + library.defaults.model_dump_json(),
+            )
         if context is None or not context.workspace_root:
             return definition
         if (
@@ -707,6 +719,15 @@ def build_default_tool_registry(
         def generate(context: ToolContext, arguments: MediaOptions) -> ToolExecutionOutput:
             if context.cancellation and context.cancellation.is_set():
                 raise InterruptedError("Cancelled")
+            if model == video_loras.MODEL:
+                frozen = context.video_stacks.get(context.current_call_id or "")
+                values = arguments.model_dump()
+                disabled = values.pop("disable_loras", False)
+                if frozen is not None:
+                    values["loras"] = frozen
+                elif disabled:
+                    values["loras"] = []
+                arguments = media.native.WanOptions.model_validate(values)
             job = media.submit(
                 context.workspace_id,
                 f"tool:{context.run_id}:{name}",
@@ -729,7 +750,9 @@ def build_default_tool_registry(
                     "Use the curated defaults for omitted fields. Override supported settings when requested "
                     "for this generation only. Never change the saved model."
                 ),
-                arguments_model=media.native.PROFILES[model],
+                arguments_model=media.native.OnlineWanOptions
+                if kind == "video"
+                else media.native.PROFILES[model],
                 handler=generate,
                 side_effect="filesystem_write",
                 requires_approval=True,

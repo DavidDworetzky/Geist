@@ -1,4 +1,6 @@
 import errno
+import json
+import struct
 import threading
 import time
 from types import SimpleNamespace
@@ -6,13 +8,14 @@ from types import SimpleNamespace
 import pytest
 
 from agents.models.tool_calling import (
+    ChatMessage,
     ModelEvent,
     ModelRequestConfig,
     ModelTurn,
     ToolCall,
     ToolContext,
 )
-from app.services import media
+from app.services import media, video_loras
 from app.services import media_runtime as native
 from app.services.agent_permissions import AgentPermissions
 from app.services.chat_orchestrator import ChatOrchestrator
@@ -336,6 +339,163 @@ def test_curated_native_command(tmp_path, monkeypatch, model):
         assert args[args.index("--sampling-method") + 1] == "euler"
         assert args[args.index("--steps") + 1] == "4"
         assert "--video-frames" not in args
+
+
+LORAS = API + "/loras/wan-1.3b"
+
+
+def adapter_bytes(block=0, width=1536):
+    header = {}
+    n = 0
+    for label, shape in (("A", [1, width]), ("B", [width, 1])):
+        header[f"transformer.blocks.{block}.attn1.to_q.lora_{label}.weight"] = {
+            "dtype": "F16",
+            "shape": shape,
+            "data_offsets": [n, n + width * 2],
+        }
+        n += width * 2
+    encoded = json.dumps(header).encode()
+    return struct.pack("<Q", len(encoded)) + encoded + bytes(n)
+
+
+def add_adapter(client, block=0):
+    result = client.post(
+        LORAS,
+        files={"file": ("example.safetensors", adapter_bytes(block))},
+        data={"name": f"Private style {block}"},
+    )
+    assert result.status_code == 201, result.text
+    return result.json()["entries"][-1]["id"]
+
+
+def test_adapter_import_and_validation(client, tmp_path):
+    for bad in (b"invalid", adapter_bytes(30), adapter_bytes(width=5120), adapter_bytes()[:-1]):
+        assert (
+            client.post(
+                LORAS, files={"file": ("bad.safetensors", bad)}, data={"name": "bad"}
+            ).status_code
+            == 422
+        )
+    assert (
+        client.post(
+            LORAS, files={"file": ("other.pt", adapter_bytes())}, data={"name": "unsafe"}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            LORAS, files={"file": ("ok.safetensors", adapter_bytes())}, data={"name": "../bad"}
+        ).status_code
+        == 422
+    )
+    first = add_adapter(client)
+    assert add_adapter(client) == first
+    assert len(client.get(LORAS).json()["entries"]) == 1
+    assert not video_loras.library(2).entries
+    selected = {"id": first, "weight": 0.7}
+    for bad_stack in (
+        [selected, selected],
+        [{**selected, "weight": 0}],
+        [{**selected, "weight": 3}],
+        [{"id": "../bad"}],
+        [{"id": "a" * 64}],
+    ):
+        assert client.put(LORAS, json={"loras": bad_stack}).status_code == 422
+    stack = video_loras.Stack(loras=[selected])
+    tag = video_loras.stage(1, video_loras.MODEL, stack, tmp_path, threading.Event())
+    assert tag == "<lora:adapter0.safetensors:0.70000000>"
+    assert b"self_attn.q.lora_down.weight" in (tmp_path / "adapter0.safetensors").read_bytes()
+    source = video_loras.directory(1, video_loras.MODEL) / (first + ".safetensors")
+    source.write_bytes(adapter_bytes()[:-1] + b"x")
+    retry = tmp_path / "retry"
+    retry.mkdir()
+    with pytest.raises(ValueError, match="changed"):
+        video_loras.stage(1, video_loras.MODEL, stack, retry, threading.Event())
+
+
+def test_default_stack_and_direct_overrides(client, monkeypatch):
+    first, second = add_adapter(client), add_adapter(client, 1)
+    stack = [{"id": first, "weight": 0.6}, {"id": second, "weight": -0.3}]
+    assert client.put(LORAS, json={"loras": stack}).status_code == 200
+    body = {"model": video_loras.MODEL, "request_id": "my-video-1", "prompt": "Lake"}
+    monkeypatch.setattr(native, "render", lambda *args, **kw: fake_render(*args))
+    with media.text_turn(True):
+        queued = client.post(API + "/jobs", json=body).json()
+        assert client.delete(LORAS + "/" + first).status_code == 409
+    job = wait_for(client, queued["id"], "succeeded")
+    assert job["recipe"]["loras"] == stack
+    assert job["lora_names"][first] == "Private style 0"
+    disabled = client.post(
+        API + "/jobs", json={**body, "loras": [], "request_id": "my-video-2"}
+    ).json()
+    assert not wait_for(client, disabled["id"], "succeeded")["recipe"].get("loras")
+    assert client.get(LORAS).json()["defaults"]["loras"] == stack
+    assert client.delete(LORAS + "/" + first).json()["defaults"]["loras"] == stack[1:]
+    assert (
+        client.post(
+            API + "/jobs", json={**body, "loras": stack, "request_id": "my-video-3"}
+        ).status_code
+        == 422
+    )
+    assert add_adapter(client) == first
+
+
+def test_lora_tool_visibility_freeze_and_history(client, monkeypatch):
+    first, second = add_adapter(client), add_adapter(client, 1)
+    stack = [{"id": first, "weight": 0.5}]
+    client.put(LORAS, json={"loras": stack})
+    client.put("/api/v1/user-settings/", json={"video_model": video_loras.MODEL})
+    monkeypatch.setattr(native, "render", lambda *args, **kw: fake_render(*args))
+    registry = build_default_tool_registry()
+    orchestrator = ChatOrchestrator(registry)
+    name = "video.generate_local"
+
+    def context(run, local=False):
+        return ToolContext(
+            workspace_id=1,
+            chat_id=None,
+            run_id=run,
+            permission_mode="auto_approve",
+            local_video_library=local,
+        )
+
+    online, local = context("net"), context("device", True)
+    remote_schema = registry.get(name, online)
+    assert "loras" not in remote_schema.parameters_schema()["properties"]
+    assert "disable_loras" in remote_schema.parameters_schema()["properties"]
+    assert (
+        first not in remote_schema.description and "Private style" not in remote_schema.description
+    )
+    assert (
+        first in registry.get(name, local).description
+        and "Private style" in registry.get(name, local).description
+    )
+    call = orchestrator._new_invocation(ToolCall.create(name, {"prompt": "Lake"}), online)
+    assert orchestrator._build_tool_preview(call, online)["loras"] == [
+        {"name": "Private style 0", "weight": 0.5}
+    ]
+    assert first not in json.dumps(call.to_dict())
+    client.put(LORAS, json={"loras": []})
+
+    def run(call, ctx):
+        result = registry.execute(call, ctx)
+        assert result.succeeded and first not in result.content
+        return wait_for(client, result.artifacts[0].id, "succeeded")["recipe"].get("loras", [])
+
+    assert run(call, online) == stack
+    client.put(LORAS, json={"loras": stack})
+    assert (
+        run(ToolCall.create(name, {"prompt": "Lake", "disable_loras": True}), context("off")) == []
+    )
+    custom = [{"id": second, "weight": 1.5}]
+    override = ToolCall.create(name, {"prompt": "Lake", "loras": custom})
+    assert registry.execute(override, online).error == "invalid_arguments"
+    assert run(override, local) == custom
+    assert client.get(LORAS).json()["defaults"]["loras"] == stack
+    message = ChatMessage(role="assistant", tool_calls=[override])
+    assert second not in json.dumps(orchestrator._without_local_adapters([message])[0].to_dict())
+    assert "loras" in override.arguments
+    registry.shutdown()
 
 
 def test_component_verification_and_cancel(tmp_path):

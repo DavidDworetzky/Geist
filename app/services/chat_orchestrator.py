@@ -32,7 +32,7 @@ from agents.models.tool_calling import (
 )
 from app.models.database.chat_session import get_chat_history, update_chat_history
 from app.models.database.mcp_security_policy import McpSecurityPolicyModel
-from app.services import media
+from app.services import media, video_loras
 from app.services.agent_permissions import (
     AgentPermissions,
     build_tool_context,
@@ -347,20 +347,21 @@ class ChatOrchestrator:
                 arguments = definition.arguments_model.model_validate(arguments).model_dump(
                     mode="json"
                 )
-        if call.name in media.LOCAL_TOOLS:
+        if call.name in media.LOCAL_TOOLS and arguments.get("seed") is None:
             import secrets
 
-            with suppress(ValueError):
-                spec = media.native.recipe(
-                    media.LOCAL_TOOLS[call.name],
-                    media.native.Options(**arguments),
-                    secrets.randbits(31),
-                )
-                arguments = {
-                    k: spec[k]
-                    for k in media.native.PROFILES[media.LOCAL_TOOLS[call.name]].model_fields
-                }
-        return ToolCall.create(call.name, arguments)
+            arguments["seed"] = secrets.randbits(31)
+        invocation = ToolCall.create(call.name, arguments)
+        if call.name == "video.generate_local" and definition and definition.arguments_model:
+            with suppress(ValidationError):
+                validated = definition.arguments_model.model_validate(arguments)
+                requested = getattr(validated, "loras", None)
+                if getattr(validated, "disable_loras", False):
+                    requested = []
+                if requested is None:
+                    requested = video_loras.library(context.workspace_id).defaults.loras
+                context.video_stacks[invocation.id] = [a.model_dump() for a in requested]
+        return invocation
 
     @staticmethod
     def _bounded_result(content: str, limit: int) -> str:
@@ -368,6 +369,27 @@ class ChatOrchestrator:
             return content
         marker = "\n[tool result truncated by context budget]"
         return content[: max(0, limit - len(marker))] + marker[:limit]
+
+    @staticmethod
+    def _without_local_adapters(messages: list[ChatMessage]) -> list[ChatMessage]:
+        # A later turn can switch from an on-device model to an online provider.
+        sanitized = []
+        for message in messages:
+            if any(
+                call.name == "video.generate_local" and "loras" in call.arguments
+                for call in message.tool_calls
+            ):
+                calls = [
+                    replace(
+                        call, arguments={k: v for k, v in call.arguments.items() if k != "loras"}
+                    )
+                    if call.name == "video.generate_local"
+                    else call
+                    for call in message.tool_calls
+                ]
+                message = replace(message, tool_calls=calls)
+            sanitized.append(message)
+        return sanitized
 
     def _model_context(self, messages: list[ChatMessage]) -> list[ChatMessage]:
         # Keep protocol IDs and call/result pairs intact. Retain recent output
@@ -613,6 +635,14 @@ class ChatOrchestrator:
         )
 
     def _build_tool_preview(self, call: ToolCall, context: ToolContext) -> dict[str, Any] | None:
+        if call.id in context.video_stacks:
+            names = {e.id: e.name for e in video_loras.library(context.workspace_id).entries}
+            return {
+                "loras": [
+                    {"name": names.get(a["id"], "Unavailable"), "weight": a["weight"]}
+                    for a in context.video_stacks[call.id]
+                ]
+            }
         if call.name not in {"workspace.write_file", "workspace.edit_file"}:
             return None
         coding_workspace = getattr(self.registry, "coding_workspace", None)
@@ -714,6 +744,9 @@ class ChatOrchestrator:
             agentic_mode=goal_loop_enabled,
             workspace_root=workspace_root,
         )
+        from agents.local_agent import LocalAgent
+
+        context.local_video_library = isinstance(backend, LocalAgent)
         if not interactive or not memory_enabled:
             context = replace(context, disabled_tools=context.disabled_tools | {HISTORY_SEARCH})
         runtime: GoalRuntime | None = None
@@ -1016,6 +1049,8 @@ class ChatOrchestrator:
                 completed_turn = None
                 with run.persistence_lock:
                     model_messages = self._model_context(run.model_messages)
+                    if not context.local_video_library:
+                        model_messages = self._without_local_adapters(model_messages)
                 if goal_state_prompt is not None:
                     insert_at = next(
                         (

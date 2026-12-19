@@ -3,7 +3,7 @@
 import shutil
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import Field
 from sqlalchemy.orm import Session
@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.models.database.database import SessionLocal
 from app.models.database.media import MediaJob
 from app.security.operator import OperatorCapability, OperatorPrincipal, require_operator_capability
-from app.services import media
+from app.services import media, video_loras
 from app.services import media_runtime as native
 
 
@@ -30,6 +30,58 @@ class Request(native.Options):
 @router.get("/models")
 def models():
     return media.catalog()
+
+
+def local_manager(operator: OperatorPrincipal = Depends(_manage)) -> OperatorPrincipal:
+    if not operator.is_local_operator:
+        raise HTTPException(403, "Only the local operator can manage LoRAs")
+    return operator
+
+
+@router.get("/loras/{model}")
+def loras(model: str, operator: OperatorPrincipal = Depends(local_manager)):
+    if model != video_loras.MODEL:
+        raise HTTPException(404, "Unknown video model")
+    return video_loras.library(operator.workspace_id, model)
+
+
+@router.post("/loras/{model}", status_code=201)
+def import_adapter(
+    model: str,
+    file: UploadFile,
+    name: str = Form(...),
+    operator: OperatorPrincipal = Depends(local_manager),
+):
+    if not (file.filename or "").lower().endswith(".safetensors"):
+        raise HTTPException(422, "Choose a .safetensors file")
+    if file.size is not None and file.size > video_loras.MAX_FILE:
+        raise HTTPException(413, "LoRA exceeds 2 GiB")
+    try:
+        return video_loras.import_file(operator.workspace_id, model, name, file.file)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(507, "Unable to store LoRA. Check available disk space.") from exc
+
+
+@router.put("/loras/{model}")
+def save_stack(
+    model: str, stack: video_loras.Stack, operator: OperatorPrincipal = Depends(local_manager)
+):
+    try:
+        return video_loras.set_defaults(operator.workspace_id, model, stack)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.delete("/loras/{model}/{identifier}")
+def delete_adapter(
+    model: str, identifier: str, operator: OperatorPrincipal = Depends(local_manager)
+):
+    try:
+        return media.remove_lora(operator.workspace_id, model, identifier)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/models/{model}/{action}", status_code=202)
@@ -53,6 +105,8 @@ def manage(
 
 @router.post("/jobs", status_code=202)
 def generate(body: Request, operator: OperatorPrincipal = Depends(_write)):
+    if body.loras and not operator.is_local_operator:
+        raise HTTPException(403, "Only the local operator can select LoRAs")
     try:
         return media.submit(
             operator.workspace_id,

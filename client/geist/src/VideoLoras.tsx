@@ -1,0 +1,245 @@
+import React, { useEffect, useState } from 'react';
+
+export type Selection = { id: string; weight: number };
+type Entry = { id: string; name: string; size: number };
+type Library = { entries: Entry[]; defaults: { loras: Selection[] } };
+
+export default function VideoLoras({
+  model,
+  value,
+  change,
+}: {
+  model: string;
+  value?: Selection[] | null;
+  change?: (items: Selection[] | null) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState<Library>();
+  const [draft, setDraft] = useState<Selection[]>();
+  const [file, setFile] = useState<File>();
+  const [name, setName] = useState('');
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+  const path = '/api/v1/media/loras/' + model;
+  const stack = change
+    ? (value ?? data?.defaults.loras ?? [])
+    : (draft ?? data?.defaults.loras ?? []);
+  const update = (items: Selection[]) => {
+    setMessage('');
+    if (change) change(items);
+    else setDraft(items);
+  };
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    fetch(path)
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Could not open the local library.');
+        const library = await res.json();
+        if (active) {
+          setData(library);
+          setError('');
+        }
+      })
+      .catch((e) => {
+        if (active) setError(String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, path]);
+  async function manage(method: 'POST' | 'PUT' | 'DELETE', entry?: Entry) {
+    if (
+      entry &&
+      !window.confirm(
+        'Remove ' +
+          entry.name +
+          ' from this library and its defaults? Existing renders and the original file will stay intact.',
+      )
+    )
+      return;
+    const init: RequestInit = { method };
+    if (method === 'POST' && file) {
+      const form = new FormData();
+      form.append('name', name.trim());
+      form.append('file', file);
+      init.body = form;
+    }
+    if (method === 'PUT') {
+      init.headers = { 'Content-Type': 'application/json' };
+      init.body = JSON.stringify({ loras: stack });
+    }
+    setPending(true);
+    setMessage('');
+    setError('');
+    try {
+      const res = await fetch(path + (entry ? '/' + entry.id : ''), init);
+      const result = await res.json();
+      if (!res.ok)
+        throw new Error(
+          typeof result.detail === 'string' ? result.detail : 'Check the file and LoRA settings.',
+        );
+      setData(result);
+      if (method === 'PUT') setDraft(undefined);
+      if (entry) setDraft((prev) => prev?.filter((a) => a.id !== entry.id));
+      if (method === 'POST') {
+        setFile(undefined);
+        setName('');
+      }
+      setMessage(
+        method === 'PUT'
+          ? 'LoRA defaults saved.'
+          : entry
+            ? 'Removed from library.'
+            : 'Imported. Select it below to use it.',
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <div className="video-loras">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {change
+          ? 'LoRAs · ' +
+            (value == null ? 'Saved defaults' : value.length ? value.length + ' selected' : 'Off')
+          : 'Manage video LoRAs'}
+      </button>
+      {open && (
+        <>
+          {error && <p role="alert">{error}</p>}
+          {message && <p role="status">{message}</p>}
+          {!data && !error && <p>Loading local library…</p>}
+          {data && (
+            <fieldset disabled={pending}>
+              <legend>{change ? 'This video only' : 'Default LoRAs for this model'}</legend>
+              {!change && (
+                <>
+                  <p>
+                    Choose a downloaded Wan 2.1 1.3B .safetensors file, up to 2 GiB. Geist keeps a
+                    local copy. Only local chat models can see the library.
+                  </p>
+                  <input
+                    aria-label="Choose LoRA file"
+                    type="file"
+                    accept=".safetensors"
+                    onChange={(e) => {
+                      const next = e.target.files?.[0];
+                      e.currentTarget.value = '';
+                      setFile(next);
+                      setName(
+                        next?.name
+                          .replace(/\.safetensors$/i, '')
+                          .replace(/[^\w .()+-]/g, ' ')
+                          .slice(0, 80) ?? '',
+                      );
+                    }}
+                  />
+                  {file && (
+                    <div className="media-actions">
+                      <label>
+                        Local name
+                        <input
+                          value={name}
+                          maxLength={80}
+                          onChange={(e) => setName(e.target.value)}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={!name.trim() || file.size > 2 ** 31}
+                        onClick={() => void manage('POST')}
+                      >
+                        Import LoRA
+                      </button>
+                      <span>{file.name}</span>
+                      {file.size > 2 ** 31 && <p role="alert">File exceeds 2 GiB.</p>}
+                    </div>
+                  )}
+                </>
+              )}
+              {change && (
+                <div className="media-actions">
+                  <button type="button" onClick={() => change(null)}>
+                    Use saved defaults
+                  </button>
+                  <button type="button" onClick={() => change([])}>
+                    Disable LoRAs
+                  </button>
+                </div>
+              )}
+              {!data.entries.length && <p>No LoRAs yet. Add one in Models.</p>}
+              {data.entries.length > 0 && (
+                <p>Choose up to four. Set each strength from −2 to 2. Uncheck to disable.</p>
+              )}
+              {data.entries.map((entry) => {
+                const selected = stack.find((a) => a.id === entry.id);
+                return (
+                  <div className="media-actions lora-entry" key={entry.id}>
+                    <label>
+                      <input
+                        type="checkbox"
+                        disabled={!selected && stack.length >= 4}
+                        checked={!!selected}
+                        onChange={() =>
+                          update(
+                            selected
+                              ? stack.filter((a) => a.id !== entry.id)
+                              : [...stack, { id: entry.id, weight: 1 }],
+                          )
+                        }
+                      />{' '}
+                      {entry.name}
+                    </label>
+                    <small>{entry.id.slice(0, 8)}</small>
+                    {selected && (
+                      <label>
+                        Strength
+                        <input
+                          type="number"
+                          required
+                          aria-label={entry.name + ' strength'}
+                          min="-2"
+                          max="2"
+                          step="any"
+                          value={selected.weight}
+                          onChange={(e) =>
+                            update(
+                              stack.map((a) =>
+                                a.id === selected.id ? { ...a, weight: Number(e.target.value) } : a,
+                              ),
+                            )
+                          }
+                        />
+                      </label>
+                    )}
+                    {!change && (
+                      <button type="button" onClick={() => void manage('DELETE', entry)}>
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              {stack.some((a) => !a.weight || Math.abs(a.weight) > 2) && (
+                <p role="alert">Choose nonzero strengths between −2 and 2.</p>
+              )}
+              {!change && (
+                <button
+                  type="button"
+                  disabled={!draft || stack.some((a) => !a.weight || Math.abs(a.weight) > 2)}
+                  onClick={() => void manage('PUT')}
+                >
+                  Save LoRA defaults
+                </button>
+              )}
+            </fieldset>
+          )}
+        </>
+      )}
+    </div>
+  );
+}

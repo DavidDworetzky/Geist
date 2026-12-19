@@ -22,6 +22,7 @@ from app.models.database.database import SessionLocal
 from app.models.database.media import MediaJob
 from app.models.database.user_settings import get_user_settings
 from app.services import media_runtime as native
+from app.services import video_loras
 from app.services.privacy_policy import get_workspace_privacy_mode
 
 
@@ -198,6 +199,22 @@ def remove(model: str) -> None:
         _install.pop(model, None)
 
 
+def remove_lora(workspace: int, model: str, identifier: str) -> video_loras.Library:
+    with _lock, SessionLocal() as db:
+        pending = (
+            db.query(MediaJob)
+            .filter_by(user_id=workspace, model=model)
+            .filter(MediaJob.status.in_(PENDING))
+        )
+        if any(
+            a["id"] == identifier
+            for row in pending
+            for a in json.loads(row.recipe).get("loras", [])
+        ):
+            raise ValueError("Finish or cancel jobs using this LoRA first")
+        return video_loras.remove(workspace, model, identifier)
+
+
 def public(row: MediaJob, detail: bool = False) -> dict:
     data = {
         "id": row.id,
@@ -211,6 +228,9 @@ def public(row: MediaJob, detail: bool = False) -> dict:
     }
     if detail:
         data["recipe"] = json.loads(row.recipe)
+        if data["recipe"].get("loras"):
+            names = {e.id: e.name for e in video_loras.library(row.user_id, row.model).entries}
+            data["lora_names"] = {a["id"]: names.get(a["id"], "Missing LoRA") for a in data["recipe"]["loras"]}
     return data
 
 
@@ -240,6 +260,9 @@ def submit(
             raise ValueError("Install this local model first")
         if db.query(MediaJob).filter(MediaJob.status.in_(PENDING)).count() >= 8:
             raise ValueError("Media queue is full")
+        if model == video_loras.MODEL:
+            stack = video_loras.library(workspace, model).resolve(getattr(options, "loras", None))
+            options = options.model_copy(update={"loras": stack})
         spec = native.recipe(model, options, secrets.randbits(31))
         now = datetime.now(UTC).replace(tzinfo=None)
         row = MediaJob()
@@ -322,7 +345,7 @@ def output(job_id: str) -> Path:
     return native.root() / "assets" / uuid.UUID(job_id).hex
 
 
-def _process(job_id: str, spec: dict, cancelled: threading.Event) -> None:
+def _process(job_id: str, spec: dict, cancelled: threading.Event, workspace: int) -> None:
     dest = output(job_id)
     temp = dest.with_suffix(".partial")
 
@@ -343,7 +366,10 @@ def _process(job_id: str, spec: dict, cancelled: threading.Event) -> None:
         dest.parent.mkdir(exist_ok=True, parents=True)
         with reserve_device(cancelled):
             stage("loading")
-            native.render(spec, temp, cancelled, stage)
+            if spec.get("loras"):
+                native.render(spec, temp, cancelled, stage, workspace=workspace)
+            else:
+                native.render(spec, temp, cancelled, stage)
             stage("succeeded")
     except InterruptedError:
         stage("interrupted" if _stop.is_set() else "cancelled")
@@ -405,12 +431,12 @@ def _consume() -> None:
                     select(MediaJob).filter_by(status="queued").order_by(MediaJob.created).limit(1)
                 )
                 if queued:
-                    job_id, spec = queued.id, json.loads(queued.recipe)
+                    job_id, spec, workspace = queued.id, json.loads(queued.recipe), queued.user_id
                     queued.status = "waiting_for_device"
                     cancelled = _cancel[job_id] = threading.Event()
                     db.commit()
             if queued:
-                _process(job_id, spec, cancelled)
+                _process(job_id, spec, cancelled, workspace)
             else:
                 _changed.wait(3)
                 _changed.clear()
