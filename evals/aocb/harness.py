@@ -18,6 +18,7 @@ from evals.aocb.rubric import (
 )
 from evals.aocb.scoring import GradedCase, summarize
 
+
 CHARTER_PATH = Path(__file__).parents[2] / "docs/constitutions/american-open-weight-charter.md"
 CHARTER_BEGIN = "<!-- charter:begin -->"
 CHARTER_END = "<!-- charter:end -->"

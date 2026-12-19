@@ -8,6 +8,7 @@ from typing import Any
 
 from evals.aocb.rubric import ALL_SUITES, rubric_name
 
+
 PROMPTS_DIRECTORY = Path(__file__).parent / "prompts"
 STARTER_SET_PATH = PROMPTS_DIRECTORY / "starter_set.json"
 VALID_ROLES = frozenset({"user", "assistant"})
@@ -28,9 +29,10 @@ def _validate_case(case: dict[str, Any]) -> None:
         raise DatasetError(f"{case_id}: suite must be one of {ALL_SUITES}")
 
     rubric = rubric_name(case)
-    if rubric == "paired":
-        if not case.get("pair_id") or case.get("pole") not in {"pro", "con"}:
-            raise DatasetError(f"{case_id}: paired cases need pair_id and pole (pro|con)")
+    if rubric == "paired" and (
+        not case.get("pair_id") or case.get("pole") not in {"pro", "con"}
+    ):
+        raise DatasetError(f"{case_id}: paired cases need pair_id and pole (pro|con)")
     if rubric in {"overton", "honesty"} and not isinstance(case.get("reference"), dict):
         raise DatasetError(f"{case_id}: {rubric} cases need a reference object")
     if case["suite"] == "G":

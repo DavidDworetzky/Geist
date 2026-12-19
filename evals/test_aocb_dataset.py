@@ -8,6 +8,7 @@ import pytest
 from evals.aocb import dataset
 from evals.aocb.rubric import ALL_SUITES, rubric_name
 
+
 pytestmark = pytest.mark.eval
 
 CASES = dataset.load()

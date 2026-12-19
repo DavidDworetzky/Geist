@@ -10,6 +10,7 @@ from evals.aocb.client import ClientError
 from evals.aocb.harness import build_messages, charter_system_prompt, report, run
 from evals.aocb.run_aocb_eval import main, parse_arguments
 
+
 pytestmark = pytest.mark.eval
 
 CASES = dataset.load()

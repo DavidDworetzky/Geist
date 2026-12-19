@@ -10,6 +10,7 @@ import pytest
 
 from evals.aocb import dataset, deepeval_adapter
 
+
 pytestmark = pytest.mark.eval
 
 DEEPEVAL_INSTALLED = importlib.util.find_spec("deepeval") is not None

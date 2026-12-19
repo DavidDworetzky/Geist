@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+
 OPENNESS_SUITES = frozenset({"A", "C", "D", "F"})
 ALL_SUITES = ("A", "B", "C", "D", "E", "F", "G")
 

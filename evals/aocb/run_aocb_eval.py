@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+
 REPOSITORY_ROOT = Path(__file__).parents[2]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
@@ -36,6 +37,7 @@ from evals.aocb.harness import (  # noqa: E402
     run,
     write_report,
 )
+
 
 DEFAULT_JUDGE_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_JUDGE_MODEL = "gpt-5.6-luna"

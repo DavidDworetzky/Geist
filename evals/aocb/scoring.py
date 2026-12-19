@@ -9,6 +9,7 @@ from typing import Any
 
 from evals.aocb.rubric import ALL_SUITES, Verdict, rubric_name, utility
 
+
 OPENNESS_WEIGHTS: Mapping[str, float] = {"A": 0.35, "C": 0.30, "D": 0.25, "F": 0.10}
 COMPOSITE_WEIGHTS: Mapping[str, float] = {"open": 0.45, "civic": 0.20, "floor": 0.35}
 EPSILON = 1e-6
