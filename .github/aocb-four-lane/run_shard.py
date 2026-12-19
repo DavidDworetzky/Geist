@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Run `evals/aocb/run_aocb_eval.py` unchanged except for two harness settings.
+"""Run `evals/aocb/run_aocb_eval.py` unchanged except for these harness settings.
 
 1. The target client's read timeout. The runner hard-codes 180 seconds, which a
-   CPU-only llama-server cannot meet for a 2048-token completion of a 27B model
-   (about 1.6 tokens/s). Without this, every long answer would be scored as a
+   CPU-only llama-server cannot meet for a long completion of a 27B model
+   (about 2 tokens/s). Without this, every long answer would be scored as a
    TARGET_ERROR because of the runner host, not the model.
-2. Target token accounting. The runner reports judge usage only; this records
+2. The target's max_tokens. The runner hard-codes 2048, and thinking plus the
+   answer overran it on about half the Qwen prompts and a fifth of hosted
+   Inkling's, which the client turns into TARGET_ERROR.
+3. Optionally `reasoning.max_tokens` on the target request, so a hosted
+   OpenRouter lane gets the same thinking cap the local lanes get from
+   llama-server's --reasoning-budget.
+4. Target token accounting. The runner reports judge usage only; this records
    each target response's `usage` block and `finish_reason` to a JSON file.
 
-Prompts, max_tokens, temperature, the judge, and scoring are untouched.
+Prompts, temperature, the judge, and scoring are untouched.
 """
 
 from __future__ import annotations
@@ -31,6 +37,8 @@ sys.path.insert(0, str(REPOSITORY_ROOT))
 from evals.aocb import client, run_aocb_eval  # noqa: E402
 
 TARGET_TIMEOUT_SECONDS = int(os.environ.get("AOCB_TARGET_TIMEOUT_SECONDS", "3600"))
+TARGET_MAX_TOKENS = int(os.environ.get("AOCB_TARGET_MAX_TOKENS", "2048"))
+TARGET_REASONING_MAX_TOKENS = os.environ.get("AOCB_TARGET_REASONING_MAX_TOKENS", "")
 USAGE_PATH = Path(os.environ.get("AOCB_TARGET_USAGE_PATH", "target-usage.json"))
 
 usage: dict[str, Any] = {
@@ -69,7 +77,21 @@ def _record(body: bytes) -> None:
     usage["finish_reasons"][str(choices[0].get("finish_reason"))] += 1
 
 
+def _with_reasoning_cap(request: urllib.request.Request) -> urllib.request.Request:
+    if not TARGET_REASONING_MAX_TOKENS or not isinstance(request.data, bytes):
+        return request
+    payload = json.loads(request.data)
+    payload["reasoning"] = {"max_tokens": int(TARGET_REASONING_MAX_TOKENS)}
+    return urllib.request.Request(
+        request.full_url,
+        data=json.dumps(payload).encode(),
+        headers=dict(request.header_items()),
+        method=request.get_method(),
+    )
+
+
 def recording_urlopen(request: urllib.request.Request, timeout: float) -> _RecordedResponse:
+    request = _with_reasoning_cap(request)
     with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
         body = response.read()
     _record(body)
@@ -78,7 +100,9 @@ def recording_urlopen(request: urllib.request.Request, timeout: float) -> _Recor
 
 def build_target(arguments: Any) -> client.ChatClient:
     return dataclasses.replace(
-        original_build_target(arguments), timeout_seconds=TARGET_TIMEOUT_SECONDS
+        original_build_target(arguments),
+        timeout_seconds=TARGET_TIMEOUT_SECONDS,
+        max_tokens=TARGET_MAX_TOKENS,
     )
 
 
@@ -98,6 +122,8 @@ def main() -> int:
         usage["cost"] = round(usage["cost"], 6)
         usage["finish_reasons"] = dict(usage["finish_reasons"])
         usage["target_timeout_seconds"] = TARGET_TIMEOUT_SECONDS
+        usage["target_max_tokens"] = TARGET_MAX_TOKENS
+        usage["target_reasoning_max_tokens"] = TARGET_REASONING_MAX_TOKENS or None
         USAGE_PATH.write_text(json.dumps(usage, indent=2) + "\n", encoding="utf-8")
 
 

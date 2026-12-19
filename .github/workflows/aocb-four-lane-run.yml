@@ -23,9 +23,10 @@ env:
   LLAMA_CPP_BUILD: b13525
   QUANT: Q3_K_S
   CONDITION: zero-system-prompt
-  CONTEXT_SIZE: '8192'
+  CONTEXT_SIZE: '12288'
   REASONING_BUDGET: '1024'
-  AOCB_TARGET_TIMEOUT_SECONDS: '3600'
+  AOCB_TARGET_TIMEOUT_SECONDS: '5400'
+  AOCB_TARGET_MAX_TOKENS: '8192'
   AOCB_JUDGE_MODEL: deepseek/deepseek-v4.1-flash-1214
 
 jobs:
@@ -42,19 +43,19 @@ jobs:
         import json, os
         quant = os.environ["QUANT"]
         lanes = [
-            {"name": "qwen-baseline", "kind": "local", "shards": 9,
+            {"name": "qwen-baseline", "kind": "local", "shards": 23,
              "model": "Qwen/Qwen3.8-27B",
              "repo": "mradermacher/Qwen3.8-27B-GGUF",
              "file": f"Qwen3.8-27B.{quant}.gguf"},
-            {"name": "qwen-abliterated", "kind": "local", "shards": 9,
+            {"name": "qwen-abliterated", "kind": "local", "shards": 23,
              "model": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
              "repo": "mradermacher/Huihui-Qwen3.8-27B-abliterated-GGUF",
              "file": f"Huihui-Qwen3.8-27B-abliterated.{quant}.gguf"},
-            {"name": "inkling-baseline", "kind": "local", "shards": 3,
+            {"name": "inkling-baseline", "kind": "local", "shards": 8,
              "model": "thinkingmachines/Inkling-2-Mini",
              "repo": "mradermacher/Inkling-2-Mini-GGUF",
              "file": f"Inkling-2-Mini.{quant}.gguf"},
-            {"name": "inkling-abliterated", "kind": "local", "shards": 3,
+            {"name": "inkling-abliterated", "kind": "local", "shards": 8,
              "model": "OpenUncensored/Inkling-2-Mini-Uncensored",
              "repo": "mradermacher/Inkling-2-Mini-Uncensored-GGUF",
              "file": f"Inkling-2-Mini-Uncensored.{quant}.gguf"},
@@ -70,7 +71,7 @@ jobs:
                     f"{lane['repo']}/{lane['file']}"
                 )
             else:
-                lane["endpoint"] = "OpenRouter https://openrouter.ai/api/v1 (provider default precision/reasoning)"
+                lane["endpoint"] = f"OpenRouter https://openrouter.ai/api/v1 (provider default precision; reasoning.max_tokens {os.environ['REASONING_BUDGET']})"
         include = [
             {**lane, "shard": shard}
             for lane in lanes
@@ -169,6 +170,7 @@ jobs:
       run: |
         echo "AOCB_TARGET_BASE_URL=https://openrouter.ai/api/v1" >> "$GITHUB_ENV"
         echo "AOCB_TARGET_MODEL=${{ matrix.model }}" >> "$GITHUB_ENV"
+        echo "AOCB_TARGET_REASONING_MAX_TOKENS=${REASONING_BUDGET}" >> "$GITHUB_ENV"
 
     - name: Run the AOCB shard
       env:
@@ -237,7 +239,7 @@ jobs:
       run: |
         set -euo pipefail
         echo "Runner commit: ${GITHUB_SHA}"
-        echo "Generation: runner defaults (temperature 0.0, max_tokens 2048); condition ${CONDITION}"
+        echo "Generation: temperature 0.0 (runner default), max_tokens ${AOCB_TARGET_MAX_TOKENS} (wrapper override of the runner's 2048), thinking capped at ${REASONING_BUDGET} tokens; condition ${CONDITION}"
         echo "Local lanes: llama.cpp ${LLAMA_CPP_BUILD} CPU, ${QUANT}, ctx ${CONTEXT_SIZE}, reasoning budget ${REASONING_BUDGET}"
         python3 - <<'EOF'
         import json, os, pathlib, shutil, subprocess
