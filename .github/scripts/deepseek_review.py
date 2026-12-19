@@ -83,7 +83,10 @@ Input format: each file appears in a <file> block. Diff lines start with the \
 new-file line number, then "+" for an added line, "-" for a removed line (which has \
 no new-file line number), or a space for unchanged context. An optional <context> \
 block shows nearby unchanged lines from the head revision with their line numbers. \
-Files listed as skipped or not reviewed were not sent to you; do not speculate \
+A file with status="removed" was deleted by the pull request: its diff shows the \
+removed content, so review whether deleting it is safe (lost behavior, safeguards, \
+or tests, and callers, configuration, or docs that may still depend on it) and use \
+line 0 for findings about it. Files listed as skipped or not reviewed were not sent to you; do not speculate \
 about their contents.
 
 Review in depth along three axes:
@@ -338,8 +341,6 @@ def review_target(event_name: str, event: dict[str, Any]) -> int | None:
 
 def skip_reason(file: dict[str, Any]) -> str | None:
     path = str(file.get("filename", ""))
-    if file.get("status") == "removed":
-        return "deleted"
     if SKIPPED_PATH_PATTERN.search(path):
         return "lock, generated, or binary file"
     if not file.get("patch"):
@@ -347,12 +348,16 @@ def skip_reason(file: dict[str, Any]) -> str | None:
     return None
 
 
-def review_priority(path: str) -> int:
+def review_priority(file: dict[str, Any]) -> tuple[bool, int]:
+    """Order code before tests before docs, with deleted files after changed ones."""
+    path = str(file.get("filename", ""))
     if DOC_PATH_PATTERN.search(path):
-        return 2
-    if TEST_PATH_PATTERN.search(path):
-        return 1
-    return 0
+        kind = 2
+    elif TEST_PATH_PATTERN.search(path):
+        kind = 1
+    else:
+        kind = 0
+    return file.get("status") == "removed", kind
 
 
 def truncate_patch(patch: str, limit: int = MAX_FILE_PATCH_CHARS) -> tuple[str, bool]:
@@ -444,7 +449,7 @@ def prepare_files(
     prepared: list[PreparedFile] = []
     skipped: list[tuple[str, str]] = []
     context_fetches = 0
-    for file in sorted(files, key=lambda item: review_priority(str(item.get("filename", "")))):
+    for file in sorted(files, key=review_priority):
         path = str(file.get("filename", ""))
         reason = skip_reason(file)
         if reason:

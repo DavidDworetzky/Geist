@@ -35,6 +35,7 @@ PATCH = "\n".join(
         "\\ No newline at end of file",
     ]
 )
+DELETED_PATCH = "@@ -1,3 +0,0 @@\n-name: Claude Code\n-\n-on: issue_comment"
 
 
 def changed_file(path: str, patch: str = PATCH, status: str = "modified") -> dict[str, Any]:
@@ -118,14 +119,24 @@ def test_review_target_handles_auto_and_mention_events() -> None:
     assert deepseek.review_target("issues", {"issue": {"number": 1}}) is None
 
 
-def test_skip_reason_filters_lock_generated_binary_and_deleted_files() -> None:
+def test_skip_reason_filters_lock_generated_and_binary_files() -> None:
     assert deepseek.skip_reason(changed_file("uv.lock")) == "lock, generated, or binary file"
     assert deepseek.skip_reason(changed_file("client/geist/package-lock.json")) is not None
     assert deepseek.skip_reason(changed_file("client/geist/build/main.js")) is not None
     assert deepseek.skip_reason(changed_file("assets/logo.png")) is not None
-    assert deepseek.skip_reason(changed_file("app/a.py", status="removed")) == "deleted"
     assert deepseek.skip_reason({"filename": "app/a.py", "status": "modified"}) == "no textual diff"
     assert deepseek.skip_reason(changed_file("app/services/build_info.py")) is None
+
+
+def test_skip_reason_reviews_deleted_files_but_keeps_other_skip_reasons() -> None:
+    assert deepseek.skip_reason(changed_file("app/a.py", DELETED_PATCH, "removed")) is None
+    assert (
+        deepseek.skip_reason(changed_file("uv.lock", DELETED_PATCH, "removed"))
+        == "lock, generated, or binary file"
+    )
+    assert (
+        deepseek.skip_reason({"filename": "app/a.py", "status": "removed"}) == "no textual diff"
+    )
 
 
 def test_parse_patch_numbers_new_lines_and_tracks_commentable_lines() -> None:
@@ -205,6 +216,32 @@ def test_prepare_files_orders_code_first_and_fetches_context_for_modified_files(
     assert "<context>" not in prepared[0].section
 
 
+def test_prepare_files_includes_deleted_files_after_changed_files_without_context() -> None:
+    files = [
+        changed_file(".github/workflows/claude.yml", DELETED_PATCH, "removed"),
+        changed_file("docs/guide.md"),
+        changed_file("app/a.py"),
+    ]
+    fetch_source = mock.Mock(return_value="src")
+
+    prepared, skipped = deepseek.prepare_files(files, fetch_source)
+
+    assert [item.path for item in prepared] == [
+        "app/a.py",
+        "docs/guide.md",
+        ".github/workflows/claude.yml",
+    ]
+    assert skipped == []
+    deleted = prepared[2]
+    assert '<file path=".github/workflows/claude.yml" status="removed"' in deleted.section
+    assert "       - name: Claude Code" in deleted.section
+    assert "<context>" not in deleted.section
+    assert deleted.commentable_lines == frozenset()
+    assert ".github/workflows/claude.yml" not in [
+        call.args[0] for call in fetch_source.call_args_list
+    ]
+
+
 def test_prepare_files_marks_truncated_patches() -> None:
     huge_patch = "@@ -1,1 +1,5000 @@\n" + "\n".join(f"+{'y' * 20}" for _ in range(5000))
 
@@ -263,6 +300,7 @@ def test_system_prompt_covers_the_three_review_axes_and_injection_guard() -> Non
         "untrusted data",
         "Do not praise",
         "Order findings from most to least severe",
+        'status="removed" was deleted',
     ):
         assert phrase in prompt
 
@@ -481,6 +519,47 @@ def test_run_review_chunks_requests_and_aggregates_results() -> None:
     assert outcome.usage.requests == 2
     assert round(outcome.usage.cost, 4) == 0.03
     assert "app/m2.py" in complete.call_args_list[0].args[0][1]["content"]
+
+
+def test_run_review_reviews_a_deletion_only_pull_request() -> None:
+    files = [
+        changed_file(".github/workflows/claude-auto-review.yml", DELETED_PATCH, "removed"),
+        changed_file(".github/workflows/claude.yml", DELETED_PATCH, "removed"),
+        changed_file("plans/151-CLAUDE-READY-FOR-REVIEW.md", DELETED_PATCH, "removed"),
+    ]
+    complete = mock.Mock(
+        return_value=(
+            {
+                "summary": "Removes the Claude workflows.",
+                "findings": [
+                    {
+                        "severity": "medium",
+                        "path": ".github/workflows/claude.yml",
+                        "line": 0,
+                        "title": "Docs still reference @claude",
+                    }
+                ],
+            },
+            {"cost": 0.002},
+        )
+    )
+
+    outcome = deepseek.run_review(
+        {"number": 460, "title": "Remove Claude workflows"},
+        files,
+        fetch_source=lambda _: None,
+        complete=complete,
+        conventions="",
+    )
+
+    assert complete.call_count == 1
+    assert outcome.summary == "Removes the Claude workflows."
+    assert outcome.reviewed_paths == [file["filename"] for file in files]
+    assert outcome.skipped == []
+    user_message = complete.call_args.args[0][1]["content"]
+    assert user_message.count('status="removed"') == 3
+    inline, general = deepseek.split_findings(outcome.findings, outcome.commentable_lines)
+    assert inline == [] and [item.title for item in general] == ["Docs still reference @claude"]
 
 
 def test_run_review_preserves_completed_chunks_when_a_later_chunk_fails() -> None:
