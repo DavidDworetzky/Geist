@@ -262,7 +262,7 @@ def _load_local_agent(agent_type: AgentType):
         # active stream to close. Other model switches fail busy, not queued.
         if reusable_agent is None:
             if media.rendering():
-                raise RuntimeError("Wait for local generation before loading a text model.")
+                raise media.MediaBusyError("Wait for local generation before loading a text model.")
             if not _local_agent_creation_lock.acquire(blocking=False):
                 raise LocalModelBusyError(_local_agent_loading_model_id)
             try:

@@ -51,7 +51,10 @@ const busy = (j: Job) =>
 const gb = (n: number) => (n / 1e9).toFixed(2) + ' GB';
 
 class MediaRequestError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
     super(message);
   }
 }
@@ -66,7 +69,8 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
   if (!res.ok) {
     const detail = (await res.json().catch(() => ({}))).detail;
     throw new MediaRequestError(
-      typeof detail === 'string' ? detail : 'Check the generation settings and try again.', res.status,
+      typeof detail === 'string' ? detail : 'Check the generation settings and try again.',
+      res.status,
     );
   }
   return res.status === 204 ? undefined : res.json();
@@ -273,6 +277,7 @@ export function MediaComposer({
   const video = kind === 'video';
   const selected = video ? defaults?.video_model : defaults?.image_model;
   const [override, setOverride] = useState(false);
+  const [advanced, setAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [form, setForm] = useState<Recipe>();
   const key = React.useRef('');
@@ -295,7 +300,7 @@ export function MediaComposer({
         chat_id: chatId,
         request_id: key.current,
       });
-      patch({ prompt: '' });
+      patch({ ...profile.defaults, prompt: '', loras: null });
       setOverride(false);
       done(job.chat_id);
     } catch (err) {
@@ -317,142 +322,223 @@ export function MediaComposer({
   if (!form) return <p role="status">Loading preset…</p>;
   const enabled = override || selected === profile.id;
   return (
-    <form className="media-form" onSubmit={submit}>
-      <div className="media-actions">
-        {selected === profile.id ? (
-          <strong>{profile.title} · local</strong>
-        ) : (
-          <label>
-            <input
-              type="checkbox"
-              checked={override}
-              onChange={(e) => setOverride(e.target.checked)}
-            />{' '}
-            Use {profile.title} locally for this request
-          </label>
-        )}
-        <select
-          aria-label="Size"
-          value={form.size}
-          onChange={(e) => patch({ size: e.target.value })}
-        >
-          {profile.sizes.map((s) => (
-            <option key={s}>{s}</option>
-          ))}
-        </select>
-        {video && (
+    <>
+      <form className="media-form" onSubmit={submit}>
+        <div className="media-actions">
+          {selected === profile.id ? (
+            <strong>{profile.title} · local</strong>
+          ) : (
+            <label>
+              <input
+                type="checkbox"
+                checked={override}
+                onChange={(e) => setOverride(e.target.checked)}
+              />{' '}
+              Use {profile.title} locally for this request
+            </label>
+          )}
           <select
-            aria-label="Seconds"
-            value={form.seconds!}
-            onChange={(e) => patch({ seconds: +e.target.value })}
+            aria-label="Size"
+            value={form.size}
+            onChange={(e) => patch({ size: e.target.value })}
           >
-            {[1, 3, 5].map((s) => (
-              <option key={s} value={s}>
-                {s} {s === 1 ? 'second' : 'seconds'}
-              </option>
+            {profile.sizes.map((s) => (
+              <option key={s}>{s}</option>
             ))}
           </select>
-        )}
-      </div>
-      <textarea
-        aria-label="Generation prompt"
-        placeholder={'Describe your ' + kind + '…'}
-        required
-        maxLength={4000}
-        value={form.prompt}
-        onChange={(e) => patch({ prompt: e.target.value })}
-      />
-      <details>
-        <summary>Advanced</summary>
-        <div className="media-actions">
-          <button type="button" onClick={() => patch(profile.defaults)}>
-            Reset preset
-          </button>
-          <label>
-            Sampler
-            <select value={form.sampler} onChange={(e) => patch({ sampler: e.target.value })}>
-              <option value="euler">Euler</option>
-              <option value="dpm++2m">DPM++ 2M</option>
-            </select>
-          </label>
-          <label>
-            Steps
-            <input
-              required
-              type="number"
-              min={1}
-              max={50}
-              value={form.steps}
-              onChange={(e) => patch({ steps: +e.target.value })}
-            />
-          </label>
-          <label>
-            Seed
-            <input
-              type="number"
-              min={0}
-              max={2147483647}
-              placeholder="Random"
-              value={form.seed ?? ''}
-              onChange={(e) => patch({ seed: e.target.value === '' ? null : +e.target.value })}
-            />
-          </label>
           {video && (
-            <>
-              <label>
-                Guidance
-                <input
-                  required
-                  type="number"
-                  min={1}
-                  max={12}
-                  step={0.1}
-                  value={form.guidance}
-                  onChange={(e) => patch({ guidance: +e.target.value })}
-                />
-              </label>
-              <label>
-                Schedule
-                <select
-                  value={form.scheduler}
-                  onChange={(e) => patch({ scheduler: e.target.value })}
-                >
-                  <option value="simple">Simple</option>
-                  <option value="discrete">Discrete</option>
-                </select>
-              </label>
-              <label>
-                Flow shift
-                <input
-                  type="number"
-                  required
-                  step="0.1"
-                  min="1"
-                  max="10"
-                  value={form.flow_shift}
-                  onChange={(e) => patch({ flow_shift: +e.target.value })}
-                />
-              </label>
-              <label>
-                Negative prompt
-                <input
-                  maxLength={4000}
-                  value={form.negative_prompt}
-                  onChange={(e) => patch({ negative_prompt: e.target.value })}
-                />
-              </label>
-            </>
+            <select
+              aria-label="Seconds"
+              value={form.seconds!}
+              onChange={(e) => patch({ seconds: +e.target.value })}
+            >
+              {[1, 3, 5].map((s) => (
+                <option key={s} value={s}>
+                  {s} {s === 1 ? 'second' : 'seconds'}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            aria-haspopup="dialog"
+            disabled={submitting}
+            onClick={() => setAdvanced(true)}
+          >
+            {video ? 'Advanced & LoRAs' : 'Advanced'}
+          </button>
+        </div>
+        <textarea
+          aria-label="Generation prompt"
+          placeholder={'Describe your ' + kind + '…'}
+          required
+          maxLength={4000}
+          value={form.prompt}
+          onChange={(e) => patch({ prompt: e.target.value })}
+        />
+        {error && <p role="alert">{error}</p>}
+        <button className="button" disabled={!enabled || submitting || !form.prompt.trim()}>
+          Generate {kind}
+        </button>
+      </form>
+      {advanced && (
+        <GenerationSettings
+          profile={profile}
+          initial={form}
+          apply={patch}
+          dismiss={() => setAdvanced(false)}
+        />
+      )}
+    </>
+  );
+}
+
+function GenerationSettings({
+  profile,
+  initial,
+  apply,
+  dismiss,
+}: {
+  profile: Profile;
+  initial: Recipe;
+  apply: (value: Recipe) => void;
+  dismiss: () => void;
+}) {
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  const [form, setForm] = useState(initial);
+  const video = profile.kind === 'video';
+  const patch = (value: Partial<Recipe>) => setForm((prev) => ({ ...prev, ...value }));
+  useEffect(() => {
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, []);
+  const close = () => {
+    dialog.current?.close();
+    dismiss();
+  };
+  return (
+    <dialog
+      className="media-settings-dialog"
+      ref={dialog}
+      aria-labelledby="generation-title"
+      onCancel={dismiss}
+    >
+      <form
+        className="media-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          apply(form);
+          close();
+        }}
+      >
+        <header>
+          <h2 id="generation-title">Advanced {profile.kind} settings</h2>
+          <p>{profile.title} · This generation only</p>
+        </header>
+        <div className="media-settings-body">
+          <div className="media-advanced-fields">
+            <label>
+              Sampler
+              <select value={form.sampler} onChange={(e) => patch({ sampler: e.target.value })}>
+                <option value="euler">Euler</option>
+                <option value="dpm++2m">DPM++ 2M</option>
+              </select>
+            </label>
+            <label>
+              Steps
+              <input
+                required
+                type="number"
+                min={1}
+                max={50}
+                value={form.steps}
+                onChange={(e) => patch({ steps: +e.target.value })}
+              />
+            </label>
+            <label>
+              Seed
+              <input
+                type="number"
+                min={0}
+                max={2147483647}
+                placeholder="Random"
+                value={form.seed ?? ''}
+                onChange={(e) => patch({ seed: e.target.value === '' ? null : +e.target.value })}
+              />
+            </label>
+            {video && (
+              <>
+                <label>
+                  Guidance
+                  <input
+                    required
+                    type="number"
+                    min={1}
+                    max={12}
+                    step={0.1}
+                    value={form.guidance}
+                    onChange={(e) => patch({ guidance: +e.target.value })}
+                  />
+                </label>
+                <label>
+                  Schedule
+                  <select
+                    value={form.scheduler}
+                    onChange={(e) => patch({ scheduler: e.target.value })}
+                  >
+                    <option value="simple">Simple</option>
+                    <option value="discrete">Discrete</option>
+                  </select>
+                </label>
+                <label>
+                  Flow shift
+                  <input
+                    type="number"
+                    required
+                    step="0.1"
+                    min="1"
+                    max="10"
+                    value={form.flow_shift}
+                    onChange={(e) => patch({ flow_shift: +e.target.value })}
+                  />
+                </label>
+                <label className="media-negative">
+                  Negative prompt
+                  <textarea
+                    maxLength={4000}
+                    value={form.negative_prompt}
+                    onChange={(e) => patch({ negative_prompt: e.target.value })}
+                  />
+                </label>
+              </>
+            )}
+          </div>
+          {video && (
+            <VideoLoras
+              model={profile.id}
+              value={form.loras}
+              change={(loras) => patch({ loras })}
+            />
           )}
         </div>
-        {video && (
-          <VideoLoras model={profile.id} value={form.loras} change={(loras) => patch({ loras })} />
-        )}
-      </details>
-      {error && <p role="alert">{error}</p>}
-      <button className="button" disabled={!enabled || submitting || !form.prompt.trim()}>
-        Generate {kind}
-      </button>
-    </form>
+        <footer className="media-actions">
+          <button type="button" onClick={() => patch({ ...profile.defaults, loras: null })}>
+            Reset preset
+          </button>
+          <button type="button" onClick={close}>
+            Cancel
+          </button>
+          <button
+            className="button"
+            type="submit"
+            disabled={form.loras?.some((a) => !a.weight || Math.abs(a.weight) > 2)}
+          >
+            Apply
+          </button>
+        </footer>
+      </form>
+    </dialog>
   );
 }
 

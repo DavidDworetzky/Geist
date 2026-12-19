@@ -13,7 +13,7 @@ export default function VideoLoras({
   value?: Selection[] | null;
   change?: (items: Selection[] | null) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!change);
   const [data, setData] = useState<Library>();
   const [draft, setDraft] = useState<Selection[]>();
   const [file, setFile] = useState<File>();
@@ -102,12 +102,11 @@ export default function VideoLoras({
   }
   return (
     <div className="video-loras">
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {change
-          ? 'LoRAs · ' +
-            (value == null ? 'Saved defaults' : value.length ? value.length + ' selected' : 'Off')
-          : 'Manage video LoRAs'}
-      </button>
+      {!change && (
+        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+          Manage video LoRAs
+        </button>
+      )}
       {open && (
         <>
           {error && <p role="alert">{error}</p>}
@@ -115,7 +114,16 @@ export default function VideoLoras({
           {!data && !error && <p>Loading local library…</p>}
           {data && (
             <fieldset disabled={pending}>
-              <legend>{change ? 'This video only' : 'Default LoRAs for this model'}</legend>
+              <legend>
+                {change
+                  ? 'LoRAs · ' +
+                    (value == null
+                      ? 'Saved defaults'
+                      : value.length
+                        ? value.length + ' selected'
+                        : 'Off')
+                  : 'Default LoRAs for this model'}
+              </legend>
               {!change && (
                 <>
                   <p>

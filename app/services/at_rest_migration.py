@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
 from app.models.database.database import SessionLocal
 from app.security.crypto import (
@@ -47,16 +47,17 @@ def encrypt_existing_records() -> dict[str, int]:
                 )
                 counts["chat_session"] += 1
 
-        recipe_subkey = get_column_subkey("media_job.recipe")
-        assert recipe_subkey is not None
-        for job_id, raw_recipe in session.execute(text("SELECT id, recipe FROM media_job")):
-            if isinstance(raw_recipe, str) and not is_encrypted_text(raw_recipe):
-                encrypted = encrypt_text(raw_recipe, recipe_subkey, aad="media_job.recipe")
-                session.execute(
-                    text("UPDATE media_job SET recipe = :val WHERE id = :row_id"),
-                    {"val": encrypted, "row_id": job_id},
-                )
-                counts["media_job"] += 1
+        if inspect(session.connection()).has_table("media_job"):
+            recipe_subkey = get_column_subkey("media_job.recipe")
+            assert recipe_subkey is not None
+            for job_id, raw_recipe in session.execute(text("SELECT id, recipe FROM media_job")):
+                if isinstance(raw_recipe, str) and not is_encrypted_text(raw_recipe):
+                    encrypted = encrypt_text(raw_recipe, recipe_subkey, aad="media_job.recipe")
+                    session.execute(
+                        text("UPDATE media_job SET recipe = :val WHERE id = :row_id"),
+                        {"val": encrypted, "row_id": job_id},
+                    )
+                    counts["media_job"] += 1
 
         memory_subkey = get_column_subkey("memory_record.content")
         assert memory_subkey is not None

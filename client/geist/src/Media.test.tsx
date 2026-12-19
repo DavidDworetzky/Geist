@@ -26,7 +26,8 @@ const profile = {
   bytes: 100,
   missing: 0,
 };
-const response = (data: unknown) => Promise.resolve({ ok: true, json: async () => data } as Response);
+const response = (data: unknown) =>
+  Promise.resolve({ ok: true, json: async () => data } as Response);
 afterEach(() => {
   global.fetch = originalFetch;
 });
@@ -36,6 +37,8 @@ test('sends a local one-time video request without changing the default or calli
   const fetcher = jest
     .fn()
     .mockImplementationOnce(() => response([profile]))
+    .mockImplementationOnce(() => response({ entries: [], defaults: { loras: [] } }))
+    .mockImplementationOnce(() => response({ entries: [], defaults: { loras: [] } }))
     .mockImplementationOnce(() => response({ chat_id: 12 }));
   global.fetch = fetcher;
   Object.defineProperty(window, 'crypto', {
@@ -51,34 +54,57 @@ test('sends a local one-time video request without changing the default or calli
   fireEvent.change(prompt, { target: { value: 'Waves' } });
   expect(screen.getByText('Generate video')).toBeDisabled();
   fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByText('Advanced & LoRAs'));
+  expect(screen.getByRole('dialog', { name: 'Advanced video settings' })).toBeVisible();
+  fireEvent.change(screen.getByLabelText('Steps'), { target: { value: '9' } });
+  fireEvent.click(await screen.findByText('Disable LoRAs'));
+  expect(screen.getByText('LoRAs · Off')).toBeVisible();
+  fireEvent.click(screen.getByText('Cancel'));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  fireEvent.click(screen.getByText('Advanced & LoRAs'));
+  expect(screen.getByLabelText('Steps')).toHaveValue(28);
   fireEvent.change(screen.getByLabelText('Steps'), { target: { value: '12' } });
   fireEvent.click(screen.getByText('Reset preset'));
   expect(screen.getByLabelText('Steps')).toHaveValue(28);
+  fireEvent.change(screen.getByLabelText('Seed'), { target: { value: '42' } });
+  expect(await screen.findByText('LoRAs · Saved defaults')).toBeVisible();
+  fireEvent.click(screen.getByText('Disable LoRAs'));
+  fireEvent.click(screen.getByText('Apply'));
+  expect(screen.queryByRole('dialog')).toBeNull();
   expect(prompt).toHaveValue('Waves');
   fireEvent.change(screen.getByLabelText('Seconds'), { target: { value: '3' } });
   fireEvent.click(screen.getByText('Generate video'));
   await waitFor(() => expect(done).toHaveBeenCalledWith(12));
-  expect(fetcher.mock.calls[1][0]).toBe('/api/v1/media/jobs');
-  expect(JSON.parse(fetcher.mock.calls[1][1].body)).toMatchObject({
+  expect(fetcher.mock.calls[3][0]).toBe('/api/v1/media/jobs');
+  expect(JSON.parse(fetcher.mock.calls[3][1].body)).toMatchObject({
     prompt: 'Waves',
     seconds: 3,
+    seed: 42,
+    loras: [],
     steps: 28,
     sampler: 'dpm++2m',
     guidance: 4,
     flow_shift: 5,
     model: 'wan-1.3b',
   });
-  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher).toHaveBeenCalledTimes(4);
 });
 
 test('recovers after a transient generation poll error', async () => {
-  const fetcher = jest.fn()
+  const fetcher = jest
+    .fn()
     .mockRejectedValueOnce(new Error('temporarily offline'))
-    .mockImplementationOnce(() => response({ kind: 'image', status: 'succeeded', bytes: 100, recipe: { prompt: 'Lake' } }));
+    .mockImplementationOnce(() =>
+      response({ kind: 'image', status: 'succeeded', bytes: 100, recipe: { prompt: 'Lake' } }),
+    );
   global.fetch = fetcher;
-  render(<MemoryRouter><MediaCard id="retry" /></MemoryRouter>);
+  render(
+    <MemoryRouter>
+      <MediaCard id="retry" />
+    </MemoryRouter>,
+  );
   expect(await screen.findByText(/temporarily offline/)).toBeInTheDocument();
-  expect(await screen.findByText('Download PNG', {}, {timeout: 4500})).toBeInTheDocument();
+  expect(await screen.findByText('Download PNG', {}, { timeout: 4500 })).toBeInTheDocument();
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
@@ -108,8 +134,9 @@ test('a completed card links both exports on the current origin', async () => {
     </MemoryRouter>,
   );
   await screen.findByText('Download MP4');
-  expect(Array.from(document.querySelectorAll('video source'), s => s.getAttribute('type')))
-    .toEqual(['video/mp4', 'video/webm']);
+  expect(
+    Array.from(document.querySelectorAll('video source'), (s) => s.getAttribute('type')),
+  ).toEqual(['video/mp4', 'video/webm']);
   expect(screen.getByText('Download MP4')).toHaveAttribute(
     'href',
     '/api/v1/media/jobs/sample/file/mp4?download=true',

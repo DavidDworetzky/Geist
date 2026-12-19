@@ -40,7 +40,6 @@ test('one-off disabling, changing and restoring never write defaults', async () 
   global.fetch = jest.fn(() => response([entry], [selection]));
   const change = jest.fn();
   render(<VideoLoras model="wan-1.3b" change={change} />);
-  fireEvent.click(screen.getByText(/Saved defaults/));
   const strength = await screen.findByLabelText('Lake strength');
   expect(strength).toHaveValue(0.75);
   fireEvent.change(strength, { target: { value: '-0.5' } });
