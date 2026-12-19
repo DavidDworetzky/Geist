@@ -45,6 +45,8 @@ MAX_OUTPUT_TOKENS = 40_000
 MAX_FINDINGS = 20
 MAX_INLINE_COMMENTS = 12
 MAX_FINDING_CHARS = 4_000
+# Keeps MAX_INLINE_COMMENTS summary items plus unattached ones inside MAX_COMMENT_CHARS.
+MAX_INLINE_SUMMARY_CHARS = 1_500
 MAX_COMMENT_CHARS = 60_000
 OPENROUTER_TIMEOUT_SECONDS = 240
 OPENROUTER_ATTEMPTS = 2
@@ -779,17 +781,50 @@ def sanitize_markdown(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def format_finding(finding: Finding, *, with_location: bool = False) -> str:
-    heading = f"**{finding.severity.capitalize()} · {finding.category}:** {finding.title}"
-    if with_location and finding.path:
-        location = f"{finding.path}:{finding.line}" if finding.line else finding.path
-        heading = f"`{location}` {heading}"
-    parts = [heading]
+def finding_label(finding: Finding) -> str:
+    return f"**{finding.severity.capitalize()} · {finding.category}:** {finding.title}"
+
+
+def finding_location(finding: Finding) -> str:
+    return f"{finding.path}:{finding.line}" if finding.path and finding.line else finding.path
+
+
+def finding_body(finding: Finding) -> list[str]:
+    parts: list[str] = []
     if finding.detail:
         parts.extend(["", finding.detail])
     if finding.suggestion:
         parts.extend(["", "**Suggestion:**", finding.suggestion])
-    return sanitize_markdown("\n".join(parts), MAX_FINDING_CHARS)
+    return parts
+
+
+def format_finding(finding: Finding) -> str:
+    text = "\n".join([finding_label(finding), *finding_body(finding)])
+    return sanitize_markdown(text, MAX_FINDING_CHARS)
+
+
+def close_open_fence(text: str) -> str:
+    fences = sum(line.lstrip().startswith("```") for line in text.splitlines())
+    return text + "\n```" if fences % 2 else text
+
+
+def format_finding_item(number: int, finding: Finding, *, posted_inline: bool) -> str:
+    """Render one finding as a numbered list item for the review summary.
+
+    Inline findings are capped tighter because their full text is in the inline comment.
+    """
+    location = finding_location(finding)
+    placement = "inline comment" if posted_inline else "not attached to a diff line"
+    where = f"`{location}` · {placement}" if location else placement.capitalize()
+    text = "\n".join([f"{finding_label(finding)} — {where}", *finding_body(finding)])
+    limit = MAX_INLINE_SUMMARY_CHARS if posted_inline else MAX_FINDING_CHARS
+    text = close_open_fence(sanitize_markdown(text, limit))
+    marker = f"{number}. "
+    indent = " " * len(marker)
+    lines = text.splitlines()
+    return "\n".join(
+        [marker + lines[0], *(indent + line if line.strip() else "" for line in lines[1:])]
+    )
 
 
 def severity_counts(findings: list[Finding]) -> str:
@@ -817,10 +852,14 @@ def format_review_body(
         else "**Findings:** none."
     )
     sections = ["### DeepSeek review", "", outcome.summary, "", tally]
-    if general:
-        sections.extend(["", "#### Findings not attached to a diff line"])
-        for finding in general:
-            sections.extend(["", format_finding(finding, with_location=True)])
+    placed = sorted(
+        [(finding, True) for finding in inline] + [(finding, False) for finding in general],
+        key=lambda item: SEVERITIES.index(item[0].severity),
+    )
+    if placed:
+        sections.extend(["", "#### Findings"])
+        for number, (finding, posted_inline) in enumerate(placed, start=1):
+            sections.extend(["", format_finding_item(number, finding, posted_inline=posted_inline)])
     scope = [
         f"- Model `{model}` with reasoning effort `{reasoning_effort}` reviewed "
         f"{len(outcome.reviewed_paths)} file(s) at `{head_sha[:12]}`.",

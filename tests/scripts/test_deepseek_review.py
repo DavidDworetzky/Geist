@@ -462,11 +462,43 @@ def test_sanitize_markdown_does_not_trust_mismatched_backtick_runs() -> None:
     assert "@\u200bOrg/team" in sanitized
 
 
-def test_format_finding_renders_severity_location_and_suggestion() -> None:
-    rendered = deepseek.format_finding(finding(), with_location=True)
+def test_format_finding_renders_severity_detail_and_suggestion() -> None:
+    rendered = deepseek.format_finding(finding())
 
-    assert rendered.startswith("`app/a.py:11` **High · correctness:** Off by one")
+    assert rendered.startswith("**High · correctness:** Off by one\n\nThe loop skips")
     assert "**Suggestion:**\nUse `range(len(items))`." in rendered
+
+
+def test_format_finding_item_renders_an_indented_list_item_with_placement() -> None:
+    inline_item = deepseek.format_finding_item(2, finding(), posted_inline=True)
+    general_item = deepseek.format_finding_item(
+        10, finding(severity="low", path="", line=0, suggestion=""), posted_inline=False
+    )
+
+    assert inline_item == (
+        "2. **High · correctness:** Off by one — `app/a.py:11` · inline comment\n"
+        "\n"
+        "   The loop skips the last item.\n"
+        "\n"
+        "   **Suggestion:**\n"
+        "   Use `range(len(items))`."
+    )
+    assert general_item == (
+        "10. **Low · correctness:** Off by one — Not attached to a diff line\n"
+        "\n"
+        "    The loop skips the last item."
+    )
+
+
+def test_format_finding_item_caps_inline_text_and_closes_cut_code_fences() -> None:
+    long_suggestion = "```python\n" + "x = 1\n" * 1_000 + "```"
+    item = deepseek.format_finding_item(
+        1, finding(suggestion=long_suggestion), posted_inline=True
+    )
+
+    assert len(item) < deepseek.MAX_INLINE_SUMMARY_CHARS * 2
+    assert item.rstrip().endswith("```")
+    assert sum(line.strip().startswith("```") for line in item.splitlines()) % 2 == 0
 
 
 def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
@@ -503,7 +535,16 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
 
     assert body.startswith("### DeepSeek review\n\nAdds a cache.")
     assert "**Findings:** 1 high, 1 low (1 inline)." in body
-    assert "#### Findings not attached to a diff line" in body
+    assert (
+        "#### Findings\n\n1. **High · correctness:** Off by one — `app/a.py:11` · inline comment"
+        in body
+    )
+    assert (
+        "\n2. **Low · correctness:** Off by one — `app/a.py` · not attached to a diff line"
+        in body
+    )
+    assert body.count("Off by one") == 2
+    assert body.index("#### Findings") < body.index("<details>")
     assert "`abcdef123456`" in body
     assert "prompt 12,000 tokens (1,000 cached)" in body
     assert "completion 3,000 tokens (2,000 reasoning); cost $0.0420" in body
@@ -511,6 +552,36 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
     assert "Not reviewed (over the size budget): `docs/big.md`" in body
     assert "Not reviewed (review request failed): `app/b.py`" in body
     assert "Partially reviewed (diff cut at 12,000 characters): `app/a.py`" in body
+
+
+def test_format_review_body_lists_inline_and_unattached_findings_by_severity() -> None:
+    outcome = deepseek.ReviewOutcome(
+        summary="Adds a cache.",
+        findings=[],
+        commentable_lines={},
+        reviewed_paths=["app/a.py"],
+        skipped=[],
+        unreviewed=[],
+    )
+
+    body = deepseek.format_review_body(
+        outcome,
+        inline=[finding(severity="low", title="Inline low"), finding(title="Inline high")],
+        general=[finding(severity="critical", title="Loose critical", line=0)],
+        model="m",
+        reasoning_effort="high",
+        head_sha="abcdef1234567890",
+    )
+    empty = deepseek.format_review_body(
+        outcome, inline=[], general=[], model="m", reasoning_effort="high", head_sha="abc"
+    )
+
+    assert "**Findings:** 1 critical, 1 high, 1 low (2 inline)." in body
+    titles = ["1. **Critical", "2. **High", "3. **Low"]
+    assert [body.index(title) for title in titles] == sorted(body.index(t) for t in titles)
+    assert "Loose critical — `app/a.py` · not attached to a diff line" in body
+    assert "Inline low — `app/a.py:11` · inline comment" in body
+    assert "**Findings:** none." in empty and "#### Findings" not in empty
 
 
 def test_run_review_chunks_requests_and_aggregates_results() -> None:
