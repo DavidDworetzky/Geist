@@ -1,3 +1,4 @@
+import errno
 import threading
 import time
 from types import SimpleNamespace
@@ -86,6 +87,57 @@ def test_direct_media_respects_local_only_chat(client, monkeypatch):
         assert chat and chat.local_only_taint
 
 
+def test_submit_recovers_when_a_concurrent_insert_wins(client, monkeypatch):
+    from sqlalchemy.orm import Query
+
+    monkeypatch.setattr(native, "render", fake_render)
+    body = {"request_id": "duplicate-123", "model": "flux-klein-4b", "prompt": "A lake"}
+    job = client.post(API + "/jobs", json=body).json()
+    wait_for(client, job["id"], "succeeded")
+    original = Query.first
+    missed = False
+
+    def miss_initial_lookup(query):
+        nonlocal missed
+        if not missed and query.column_descriptions[0]["entity"] is media.MediaJob:
+            missed = True
+            return None
+        return original(query)
+
+    monkeypatch.setattr(Query, "first", miss_initial_lookup)
+    assert client.post(API + "/jobs", json=body).json()["id"] == job["id"]
+    assert missed
+    with media.SessionLocal() as db:
+        assert db.query(media.ChatSession).count() == 1
+
+
+def test_busy_stream_has_terminal_event(monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(main, "resolve_agent_type", lambda _: next(iter(main._LOCAL_AGENT_TYPES)))
+    monkeypatch.setattr(media, "_rendering", True)
+    events = list(main.stream_chat_events(main.CompleteTextParams(prompt="hi"), chat_id=77))
+    assert [e.event for e in events] == ["error", "done"]
+    assert events[0].payload["chat_id"] == 77
+    assert events[1].payload == {"run_id": None, "chat_id": 77}
+
+
+def test_worker_waits_for_process_lock(client, monkeypatch):
+    attempts = []
+
+    def claim(lock):
+        attempts.append(lock)
+        if len(attempts) == 1:
+            raise OSError(errno.EACCES, "Busy")
+        media._stop.set()
+
+    monkeypatch.setattr(media, "_claim_worker", claim)
+    monkeypatch.setattr(media, "_stop", threading.Event())
+    monkeypatch.setattr(media._stop, "wait", lambda _: False)
+    media._consume()
+    assert len(attempts) == 2
+
+
 def test_cancel_and_limits(client, monkeypatch):
     def render(spec, output, cancel, stage):
         stage("generating")
@@ -93,7 +145,14 @@ def test_cancel_and_limits(client, monkeypatch):
         native.check(cancel)
 
     monkeypatch.setattr(native, "render", render)
-    body = {"request_id": "video-123", "model": "wan-1.3b", "prompt": "A boat", "seconds": 3}
+    body = {
+        "request_id": "video-123",
+        "model": "wan-1.3b",
+        "prompt": "A boat",
+        "seconds": 3,
+        "guidance": 4,
+        "flow_shift": 5,
+    }
     for bad in (
         {"seconds": 2},
         {"path": "x"},
@@ -106,7 +165,8 @@ def test_cancel_and_limits(client, monkeypatch):
         assert client.post(API + "/jobs", json={**body, **bad}).status_code == 422
     with media.text_turn(True):
         job = client.post(API + "/jobs", json=body).json()
-        wait_for(client, job["id"], "waiting_for_device")
+        row = wait_for(client, job["id"], "waiting_for_device")
+        assert row["recipe"]["guidance"] == 4 and row["recipe"]["flow_shift"] == 5
     wait_for(client, job["id"], "generating")
     assert client.post(f"{API}/jobs/{job['id']}/cancel").json()["status"] == "cancelled"
     assert not media.output(job["id"]).exists()

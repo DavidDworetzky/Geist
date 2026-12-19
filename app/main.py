@@ -627,8 +627,16 @@ def stream_chat_events(
     try:
         with media.text_turn(resolve_agent_type(params.agent_type) in _LOCAL_AGENT_TYPES):
             yield from _stream_chat_events(params, chat_id, yield_approval_wait=yield_approval_wait)
-    except RuntimeError as exc:
-        yield ChatStreamEvent("error", {"code": "chat_backend_error", "message": str(exc)})
+    except media.MediaBusyError:
+        yield ChatStreamEvent(
+            "error",
+            {
+                "code": "chat_backend_error",
+                "message": "Local media is using the GPU. Wait or cancel generation.",
+                "chat_id": chat_id,
+            },
+        )
+        yield ChatStreamEvent("done", {"run_id": None, "chat_id": chat_id})
 
 
 def _stream_chat_events(

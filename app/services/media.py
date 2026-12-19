@@ -1,8 +1,10 @@
 """Workspace-scoped local generation, independent from the general job worker."""
 
 import contextlib
+import errno
 import hashlib
 import json
+import logging
 import secrets
 import shutil
 import sys
@@ -12,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from agents.models.chat_result import WorkArtifact
 from app.models.database.chat_session import ChatSession
@@ -39,6 +41,10 @@ _rendering = False
 _share_text = False
 
 
+class MediaBusyError(RuntimeError):
+    pass
+
+
 def rendering() -> bool:
     with _device:
         return _rendering
@@ -52,7 +58,7 @@ def text_turn(local: bool):
         return
     with _device:
         if _rendering and not _share_text:
-            raise RuntimeError("Local media is using the GPU. Wait or cancel generation.")
+            raise MediaBusyError("Local media is using the GPU. Wait or cancel generation.")
         _text_users += 1
     try:
         yield
@@ -69,14 +75,13 @@ def reserve_device(cancel: threading.Event):
         while _text_users:
             native.check(cancel)
             _device.wait(0.5)
+        native.check(cancel)
+        _share_text = native.has_text_headroom()
         _rendering = True
     try:
         from app.main import release_idle_text_for_media
 
-        if native.has_text_headroom():
-            with _device:
-                _share_text = True
-        else:
+        if not _share_text:
             release_idle_text_for_media()
         yield
     finally:
@@ -284,7 +289,18 @@ def submit(
             chat.update_date = now
         db.add(row)
         data = public(row)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            winner = (
+                db.query(MediaJob).filter_by(user_id=workspace, request_key=request_key).first()
+            )
+            if not winner:
+                raise
+            if winner.request_hash != digest:
+                raise ValueError("Submission ID was already used") from None
+            return public(winner)
         start()
         _changed.set()
         return data
@@ -344,19 +360,35 @@ def _process(job_id: str, spec: dict, cancelled: threading.Event) -> None:
             _cancel.pop(job_id, None)
 
 
+def _claim_worker(lock) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def _consume() -> None:
     # The desktop server owns a single worker. A process lock also fences
     # recovery when multiple ASGI processes share the same local data root.
     with (native.root() / "worker.lock").open("a+b") as lock:
-        if sys.platform == "win32":
-            import msvcrt
-
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        waiting = False
+        while True:
+            try:
+                _claim_worker(lock)
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EAGAIN, errno.EACCES, errno.EDEADLK}:
+                    raise
+                if not waiting:
+                    logging.getLogger(__name__).info("Another process owns the media queue")
+                    waiting = True
+                if _stop.wait(3):
+                    return
         with _lock, SessionLocal() as db:
             for row in db.query(MediaJob).filter(MediaJob.status.in_(ACTIVE)):
                 path = output(row.id)
