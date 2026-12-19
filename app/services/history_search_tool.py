@@ -3,7 +3,7 @@
 import json
 from concurrent.futures import CancelledError
 
-from agents.models.tool_calling import ToolContext, ToolDefinition, ToolExecutionOutput
+from agents.models.tool_calling import ChatMessage, ToolContext, ToolDefinition, ToolExecutionOutput
 from app.schemas.conversation_search import RecallParams, RecallQuery
 from app.security.crypto import DecryptionError
 from app.services.conversation_search import search_for_recall
@@ -17,11 +17,22 @@ HISTORY_APPROVAL_NOTICE = (
 )
 
 
-def omit_history_excerpts(messages: list[dict]) -> None:
-    """Sanitize a serialized copy while preserving tool call/result adjacency."""
-    for message in messages:
-        if message["role"] == "tool" and message.get("name") == HISTORY_SEARCH:
-            message["content"] = "History excerpts omitted. Search again if needed."
+def omit_history_excerpts(
+    messages: list[dict], transcript: list[ChatMessage] | None = None
+) -> None:
+    """Keep server-generated approval decisions while removing retrieved content."""
+    for index, message in enumerate(messages):
+        if message["role"] != "tool" or message.get("name") != HISTORY_SEARCH:
+            continue
+        # Only goal checkpoints serialize the control flag. For chat history use
+        # the corresponding in-memory message, never a client-supplied field.
+        preserve = (
+            transcript[index].preserve_content
+            if transcript is not None
+            else message.get("_preserve_control_result") is True
+        )
+        if not preserve:
+            message["content"] = "History excerpts omitted."
 
 
 def history_search_definition() -> ToolDefinition:

@@ -13,7 +13,7 @@ from agents.models.tool_calling import (
 )
 from app.models.database.chat_session import get_chat_history, update_chat_history
 from app.services.agent_permissions import AgentPermissions
-from app.services.chat_orchestrator import ChatOrchestrator
+from app.services.chat_orchestrator import DENIED_MESSAGE, ChatOrchestrator
 from app.services.conversation_search import resolve_recall_source
 from app.services.goal_runtime import DatabaseGoalStore, GoalRuntimeRegistry
 from app.services.history_search_tool import HISTORY_SEARCH
@@ -222,9 +222,14 @@ def test_resumed_goal_cannot_reuse_recall_or_auto_complete(registry):
     denied = Backend(ModelTurn(tool_calls=[_request()]), ModelTurn(text="Denied"))
     result = _run(registry, denied, dest, decision="deny", agentic_mode=True)
     assert result.orchestration["goal_status"] == "paused"
+    assert denied.requests[1][1] == []
+    for saved in (get_chat_history(dest)[-1], DatabaseGoalStore().load_latest(1, dest)):
+        [tool] = [item for item in saved["transcript"] if item["role"] == "tool"]
+        assert tool["content"] == DENIED_MESSAGE
     resumed = Backend(ModelTurn(text="Continue"), ModelTurn(text="Still waiting"))
     result = _run(registry, resumed, dest, agentic_mode=True)
     assert HISTORY_SEARCH not in resumed.requests[0][1]
+    assert any(item["content"] == DENIED_MESSAGE for item in resumed.requests[0][0])
     assert result.orchestration["goal_status"] == "paused"
 
 
