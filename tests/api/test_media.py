@@ -75,6 +75,17 @@ def test_direct_generation_and_ownership(client, monkeypatch):
     assert client.get(url).status_code == 404
 
 
+def test_direct_media_respects_local_only_chat(client, monkeypatch):
+    monkeypatch.setattr(native, "render", fake_render)
+    monkeypatch.setattr(media, "get_workspace_privacy_mode", lambda workspace_id: "local_only")
+    payload = {"request_id": "local-only", "model": "flux-klein-4b", "prompt": "A lake"}
+    job = client.post(API + "/jobs", json=payload).json()
+    wait_for(client, job["id"], "succeeded")
+    with media.SessionLocal() as db:
+        chat = db.get(media.ChatSession, job["chat_id"])
+        assert chat and chat.local_only_taint
+
+
 def test_cancel_and_limits(client, monkeypatch):
     def render(spec, output, cancel, stage):
         stage("generating")
@@ -89,6 +100,8 @@ def test_cancel_and_limits(client, monkeypatch):
         {"size": "999x999"},
         {"steps": 100},
         {"prompt": " "},
+        {"prompt": "a boat <lora:example:0.5>"},
+        {"negative_prompt": "<lora:example:1>"},
     ):
         assert client.post(API + "/jobs", json={**body, **bad}).status_code == 422
     with media.text_turn(True):

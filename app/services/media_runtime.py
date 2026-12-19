@@ -51,6 +51,8 @@ class Prompt(BaseModel):
             return None
         if "\0" in value or (info.field_name == "prompt" and not value.strip()):
             raise ValueError("Invalid prompt")
+        if "<lora:" in value.lower():
+            raise ValueError("Native adapter directives are not allowed in prompts")
         return value.strip()
 
 

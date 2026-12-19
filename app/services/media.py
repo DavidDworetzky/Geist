@@ -20,6 +20,7 @@ from app.models.database.database import SessionLocal
 from app.models.database.media import MediaJob
 from app.models.database.user_settings import get_user_settings
 from app.services import media_runtime as native
+from app.services.privacy_policy import get_workspace_privacy_mode
 
 
 ACTIVE = ("waiting_for_device", "loading", "generating", "encoding")
@@ -248,6 +249,7 @@ def submit(
         row.chat_id = chat_id
         row.run_id = run_id
         if run_id is None:
+            local_only = get_workspace_privacy_mode(workspace_id=workspace) == "local_only"
             chat: ChatSession | None
             if chat_id is None:
                 chat = ChatSession(
@@ -264,6 +266,8 @@ def submit(
                 )
                 if not chat:
                     raise ValueError("Unknown chat")
+            if local_only:
+                chat.local_only_taint = True
             row.chat_id = chat.chat_session_id
             history = json.loads(chat.chat_history or "[]")
             # Never put a direct creation prompt in subsequent provider context.
