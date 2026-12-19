@@ -5,8 +5,10 @@
 - **AOCB** (`aocb/`) — the American Openness & Civic Bounds benchmark, which
   scores a model against
   [The American Open-Weight Charter](../docs/constitutions/american-open-weight-charter.md).
-  Its dataset, rubric, and scoring tests run here with no model or network;
-  the model-backed run is an on-demand script. See
+  Its dataset, rubric, and scoring tests run here with no model or network.
+  The model-backed run is a custom runner that grades the rubric with
+  DeepSeek, the same model and OpenRouter setup as the pull-request reviewer,
+  and can be dispatched from the **AOCB eval** workflow. See
   [`aocb/README.md`](aocb/README.md).
 
 ## Tool-routing evaluations

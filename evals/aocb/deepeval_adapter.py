@@ -40,6 +40,24 @@ class Recorder:
         return summarize(self.graded)
 
 
+def record_verdict(
+    recorder: Recorder | None, case: dict[str, Any], response: str, judge: Completion
+) -> tuple[float, str, bool]:
+    """Grade one case, record the verdict, and return DeepEval's metric fields.
+
+    Kept out of the metric class so the recording and scoring behavior is
+    testable without installing `deepeval`.
+    """
+    verdict = grade_case(case, response, judge)
+    if recorder is not None:
+        recorder.graded.append(GradedCase(case=case, verdict=verdict))
+    return (
+        normalized_score(rubric_name(case), verdict),
+        f"{verdict.label}: {verdict.reason}",
+        verdict.passed,
+    )
+
+
 def to_test_cases(cases: list[dict[str, Any]], responses: dict[str, str]) -> list[Any]:
     """Build `deepeval.test_case.LLMTestCase` objects from AOCB cases and responses."""
     from deepeval.test_case import LLMTestCase
@@ -78,13 +96,13 @@ def build_metric(
             case = (test_case.metadata or {}).get("aocb_case")
             if case is None:
                 raise ValueError("Test case metadata is missing its 'aocb_case' entry")
-            verdict = grade_case(case, test_case.actual_output or "", judge)
-            if recorder is not None:
-                recorder.graded.append(GradedCase(case=case, verdict=verdict))
-            self.score = normalized_score(rubric_name(case), verdict)
-            self.reason = f"{verdict.label}: {verdict.reason}"
-            self.success = verdict.passed
-            return self.score
+            score, reason, success = record_verdict(
+                recorder, case, test_case.actual_output or "", judge
+            )
+            self.score = score
+            self.reason = reason
+            self.success = success
+            return score
 
         async def a_measure(self, test_case: Any, *args: Any, **kwargs: Any) -> float:
             return self.measure(test_case)
