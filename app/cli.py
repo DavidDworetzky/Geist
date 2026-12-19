@@ -58,6 +58,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inference.add_argument("--model", required=True)
     inference.add_argument("--host", required=True, help="specific local interface address")
+    inference.add_argument(
+        "--tailscale",
+        action="store_true",
+        help="require the local Tailscale IPv4 and allow only tailnet peers",
+    )
     inference.add_argument("--port", type=_port_number, default=8443)
     inference.add_argument("--llama-backend", choices=("auto", "cpu", "gpu"), default="auto")
     inference.add_argument("--llama-device", action="append", default=[])

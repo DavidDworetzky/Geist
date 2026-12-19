@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 
 from app.inference_pairing import atomic_write, ensure_private_dir
+from app.inference_tailscale import TailnetError, network
 from app.runtime_config import default_data_dir
 
 
@@ -35,10 +36,35 @@ SERVICE = "_geist-infer._tcp.local."
 class Target(BaseModel):
     host: str
     port: int = Field(default=8443, ge=1, le=65535)
+    tailscale: bool = False
 
 
 class Confirm(Target):
     fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    identity: str | None = None
+
+
+@router.get("/tailscale")
+def devices():
+    try:
+        net = network()
+        return {"local": net.local.public(), "peers": [peer.public() for peer in net.peers]}
+    except TailnetError as error:
+        raise HTTPException(503, str(error)) from None
+
+
+def verified_target(target: Target) -> tuple[Target, str | None]:
+    if not target.tailscale:
+        return target, None
+    try:
+        net = network()
+        peer = net.resolve(target.host)
+    except TailnetError as error:
+        raise HTTPException(503, str(error)) from None
+    identity = hashlib.sha256(
+        json.dumps([net.local.id, net.local.host, peer.id, peer.host, target.port]).encode()
+    ).hexdigest()
+    return target.model_copy(update={"host": peer.host}), identity
 
 
 def address(target):
@@ -76,13 +102,35 @@ def probe(target):
     return hashlib.sha256(cert).hexdigest(), ssl.DER_cert_to_PEM_cert(cert)
 
 
-def transport(cert: str, *, base_url: str | None = None) -> httpx.Client:
+def transport(
+    cert: str, *, base_url: str | None = None, identity: str | None = None
+) -> httpx.Client:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.load_verify_locations(cadata=cert)
 
+    local_address = None
+    if identity is not None:
+        try:
+            local_address = network().local.host
+        except TailnetError as error:
+            raise httpx.ConnectError(str(error)) from None
+
     class PinnedTransport(httpx.HTTPTransport):
         def handle_request(self, request):
+            if identity is not None:
+                try:
+                    resolved, current = verified_target(
+                        Target(host=request.url.host, port=request.url.port or 443, tailscale=True)
+                    )
+                except HTTPException as error:
+                    raise httpx.ConnectError(str(error.detail)) from None
+                if (
+                    current != identity
+                    or request.url.scheme != "https"
+                    or resolved.host != request.url.host
+                ):
+                    raise httpx.ConnectError("Tailscale device changed. Inspect the host again.")
             try:
                 return super().handle_request(request)
             except httpx.ConnectError as error:
@@ -96,7 +144,7 @@ def transport(cert: str, *, base_url: str | None = None) -> httpx.Client:
                 raise httpx.ConnectError("Inference host offline or unreachable") from error
 
     client_kwargs: dict[str, object] = {
-        "transport": PinnedTransport(verify=context, trust_env=False),
+        "transport": PinnedTransport(verify=context, trust_env=False, local_address=local_address),
         "trust_env": False,
         "follow_redirects": False,
         "timeout": httpx.Timeout(300, connect=5),
@@ -157,13 +205,17 @@ def nearby():
 
 @router.post("/inspect")
 def inspect_target(target: Target):
+    target, identity = verified_target(target)
     fingerprint, _ = probe(target)
-    return {"fingerprint": fingerprint}
+    return {"fingerprint": fingerprint, **({"identity": identity} if identity else {})}
 
 
 @router.post("/pair")
 def pair(target: Confirm):
-    fingerprint, cert = probe(target)
+    resolved, identity = verified_target(target)
+    if identity != target.identity:
+        raise HTTPException(409, "Tailscale device changed. Inspect the host again.")
+    fingerprint, cert = probe(resolved)
     if not secrets.compare_digest(fingerprint, target.fingerprint):
         raise HTTPException(409, "Host identity changed; compare fingerprints again")
     path = record_path(fingerprint)
@@ -182,12 +234,12 @@ def pair(target: Confirm):
                 logging.getLogger(__name__).warning(
                     "Ignoring corrupt inference peer record %s during pairing", path.name
                 )
-    base = address(target)
+    base = address(resolved)
     from app.online_configuration import invalidate_online_agent
 
     token: str | None = None
     try:
-        with transport(cert) as client:
+        with transport(cert, identity=identity) if identity else transport(cert) as client:
             model = None
             if existing_token is not None:
                 check = client.get(
@@ -243,6 +295,7 @@ def pair(target: Confirm):
                 "token": token,
                 "model": model["id"],
                 "tools": model["capabilities"]["tools"],
+                **({"tailscale": identity} if identity else {}),
             }
         ).encode(),
     )
@@ -270,7 +323,12 @@ def create_paired_agent(fingerprint, agent_context, model, generation_config) ->
         max_retries=1,
     )
     agent.client.close()
-    agent.client = transport(peer["cert"], base_url=base_url)
+    if "tailscale" in peer:
+        if not re.fullmatch("[a-f0-9]{64}", str(peer["tailscale"])):
+            raise ValueError("Invalid saved Tailscale identity. Inspect the host again.")
+        agent.client = transport(peer["cert"], base_url=base_url, identity=peer["tailscale"])
+    else:
+        agent.client = transport(peer["cert"], base_url=base_url)
     return agent
 
 
@@ -300,7 +358,10 @@ def paired_models():
                 {
                     "id": record["model"],
                     "provider": provider,
-                    "name": record["model"] + " · " + record["base"].removeprefix("https://"),
+                    "name": record["model"]
+                    + " · "
+                    + ("Tailscale · " if "tailscale" in record else "")
+                    + record["base"].removeprefix("https://"),
                     "context_window": None,
                     "max_output_tokens": None,
                     "supports_vision": False,

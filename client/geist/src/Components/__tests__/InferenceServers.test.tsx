@@ -8,6 +8,28 @@ const fingerprint = 'a'.repeat(64);
 const originalFetch = global.fetch;
 afterEach(() => { global.fetch = originalFetch; });
 
+test('selects a Tailscale peer without LAN discovery and binds confirmation to inspection', async () => {
+  const responses: Record<string, unknown> = {
+    interfaces: ['192.168.1.2'], artifacts: { artifacts: [] }, status: {},
+    tailscale: { local: { host: '100.64.0.1', name: 'travel' }, peers: [{ name: 'home', host: '100.64.0.2' }] },
+    inspect: { fingerprint, identity: 'id' }, pair: { status: 'pending', code: 'approved' },
+  };
+  const mock = jest.fn(async (url: string) => ({ ok: true, json: async () => responses[url.split('/').pop() || ''] }));
+  global.fetch = mock as unknown as typeof fetch;
+  render(<InferenceServers />);
+  fireEvent.click(screen.getByText('Inference servers'));
+  await waitFor(() => expect(screen.getByLabelText('Network interface')).toHaveValue('192.168.1.2'));
+  fireEvent.click(screen.getByLabelText('Tailscale only'));
+  fireEvent.click(await screen.findByRole('button', { name: /home/ }));
+  fireEvent.click(screen.getByText('Inspect host'));
+  fireEvent.click(await screen.findByText('Confirm pairing'));
+  await screen.findByText(/Approve client code/);
+  expect(mock).toHaveBeenCalledWith('/api/v1/inference-hosts/pair', expect.objectContaining({
+    body: JSON.stringify({ host: '100.64.0.2', port: 8443, tailscale: true, fingerprint, identity: 'id' }),
+  }));
+  expect(screen.queryByText('Find servers')).toBeNull();
+});
+
 test('requires fingerprint inspection and host approval before remote selection', async () => {
   const responses: Record<string, unknown> = {
     interfaces: ['127.0.0.1', '192.168.1.2'],
