@@ -28,6 +28,7 @@ from agents.models.tool_calling import (
     tool_requires_approval,
 )
 from app.runtime_config import default_markdown_root
+from app.services import media
 from app.services.coding_workspace import CodingWorkspace, WorkspaceOperationError
 from app.services.document_search import DocumentSearchService
 from app.services.execution import (
@@ -41,6 +42,7 @@ from app.services.execution.docker import DockerExecutionEnvironment
 from app.services.execution.session import DockerSessionManager
 from app.services.goal_runtime import GoalRuntimeRegistry
 from app.services.history_search_tool import history_search_definition
+from app.services.media_runtime import Options as MediaOptions
 
 
 logger = logging.getLogger(__name__)
@@ -421,17 +423,11 @@ class ToolRegistry:
                 for definition in definitions
                 if "local_retrieval" in definition.semantic_tags
             ]
-        if intent == "image_generation":
-            return [
-                definition
-                for definition in definitions
-                if "image_generation" in definition.semantic_tags
-            ]
-        return [
-            definition
-            for definition in definitions
-            if "image_generation" not in definition.semantic_tags
-        ]
+        media_tags = {"image_generation", "video_generation"}
+        if intent in media_tags or intent == "both_generation":
+            allowed = media_tags if intent == "both_generation" else {intent}
+            return [d for d in definitions if allowed.intersection(d.semantic_tags)]
+        return [d for d in definitions if not media_tags.intersection(d.semantic_tags)]
 
     def execute(
         self,
@@ -705,6 +701,46 @@ def build_default_tool_registry(
             summary=f"Found {len(results)} matching uploaded documents",
         )
 
+    def register_generation(name: str, model: str) -> None:
+        kind = media.native.MODELS[model][0]
+
+        def generate(context: ToolContext, arguments: MediaOptions) -> ToolExecutionOutput:
+            if context.cancellation and context.cancellation.is_set():
+                raise InterruptedError("Cancelled")
+            job = media.submit(
+                context.workspace_id,
+                f"tool:{context.run_id}:{name}",
+                model,
+                arguments,
+                context.chat_id,
+                context.run_id,
+            )
+            return ToolExecutionOutput(
+                content=f"Local {kind} queued. The card updates automatically.",
+                summary=f"Queued local {kind}",
+                artifacts=[media.card(job)],
+            )
+
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=f"Queue a local {kind} from text only when the user explicitly asks to create one. Use prompt alone for recommended settings.",
+                arguments_model=MediaOptions,
+                handler=generate,
+                side_effect="filesystem_write",
+                requires_approval=True,
+                source_adapter="media.submit",
+                source_revision=model + "-" + media.native.VERSION,
+                availability=lambda context: media.available(context.workspace_id, model),
+                semantic_tags=frozenset(
+                    {"image_generation" if kind == "image" else "video_generation"}
+                ),
+            )
+        )
+
+    for name, model in media.LOCAL_TOOLS.items():
+        register_generation(name, model)
+
     def image_generate(
         context: ToolContext, arguments: ImageGenerationArguments
     ) -> ToolExecutionOutput:
@@ -907,7 +943,8 @@ def build_default_tool_registry(
             side_effect="external_write",
             timeout_seconds=120,
             source_adapter="ImageGenerationAdapter.generate_image",
-            availability=lambda context: bool(image_adapter.api_key),
+            availability=lambda context: bool(image_adapter.api_key)
+            and media.available(context.workspace_id, "online"),
             semantic_tags=frozenset({"image_generation"}),
         )
     )

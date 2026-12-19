@@ -1,0 +1,20 @@
+.media-actions, .media-model { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+.media-model { justify-content:space-between; padding:16px 0; border-top:1px solid var(--geist-color-border); }
+.media-panel, .media-form, .media-card { display:grid; gap:12px; padding:16px; min-width:0; border:1px solid var(--geist-color-border); background:var(--geist-color-surface); border-radius:var(--geist-radius-lg); overflow-wrap:anywhere; }
+.media-panel { margin-block:16px; }
+.media-panel p, .media-card p { color:var(--geist-color-text-muted); margin:5px 0; }
+.media-panel summary, .media-card summary, .media-form summary { cursor:pointer; font-size:13px; }
+.media-form { max-height:45vh; overflow:auto; }
+.media-form textarea { resize:vertical; min-height:70px; }
+.media-form input:not([type=checkbox]), .media-form select, .media-panel select, .media-form textarea { color:inherit; background:var(--geist-color-surface-muted); padding:8px; border:1px solid var(--geist-color-border-strong); border-radius:6px; max-width:100%; }
+.media-form label, .media-panel label { display:grid; gap:5px; }
+.media-form label:has(input[type=checkbox]) {display:inline;}
+.media-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr)); gap:16px; align-items:start; margin-block:18px; }
+.media-card { margin-block:8px; text-align:left; max-width:680px; }
+.media-card img, .media-card video { width:100%; max-height:60vh; object-fit:contain; border-radius:6px; background:#101114; }
+.media-actions a, .media-card a, .media-panel a { color:var(--geist-color-accent-strong); }
+.media-actions button:not(.button), .media-card button { background:var(--geist-color-surface-strong); color:inherit; border:1px solid var(--geist-color-border-strong); padding:6px 10px; border-radius:6px; cursor:pointer; }
+.creation-mode { font-size:13px; margin-bottom:6px; }
+.creation-mode a { margin-left:auto; }
+.creation-mode button[aria-pressed=true] { border-color:var(--geist-color-accent); color:var(--geist-color-accent-strong); }
+.media-card [role=alert], .media-form [role=alert], .media-panel [role=alert] {color:var(--geist-color-danger);}

@@ -20,7 +20,9 @@ TOOL_INTENT_PROMPT = """Classify the final user request into exactly one intent 
 - answer: direct answers, writing, public information, current news, web search, and ordinary information retrieval.
 - sensitive_answer: retrieving documented or uploaded information, past memories, or anything involving a legal, personal, or medical topic. This route is local-only.
 - action: code generation, computer use, sending or changing something, writing files, or performing another task.
-- image_generation: explicitly generating, drawing, creating, or editing an image.
+- image_generation: explicitly requesting an image from text.
+- video_generation: explicitly requesting a video clip from text, excluding scripts or advice.
+- both_generation: explicitly asking for both an image and a video.
 
 Choose the requested outcome, not words mentioned incidentally. Writing a poem or haiku about an image is answer, not image_generation. Sending medical information is action, while finding or discussing it is sensitive_answer.
 
@@ -31,9 +33,18 @@ Set needs_retrieval to true only when the answer depends on current public infor
 Return only JSON in this exact shape: {"intent":"answer","needs_retrieval":false}
 """
 
-_INTENTS: frozenset[str] = frozenset({"answer", "sensitive_answer", "action", "image_generation"})
+_INTENTS: frozenset[str] = frozenset(
+    {
+        "answer",
+        "sensitive_answer",
+        "action",
+        "image_generation",
+        "video_generation",
+        "both_generation",
+    }
+)
 _INTENT_PATTERN = re.compile(
-    r"(?<![a-z_])(sensitive_answer|image_generation|action|answer)(?![a-z_])",
+    r"(?<![a-z_])(sensitive_answer|image_generation|video_generation|both_generation|action|answer)(?![a-z_])",
     re.IGNORECASE,
 )
 

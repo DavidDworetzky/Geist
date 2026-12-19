@@ -1,3 +1,4 @@
+import { MediaCard } from '../Media';
 import React, { forwardRef, memo, useState } from 'react';
 import CitedAnswer from './CitedAnswer';
 import type { MessageMatch } from './ChatMessageSearch';
@@ -247,6 +248,8 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOp
                   </span>
                 </div>
 
+                {needsApproval && ['image.generate_local','video.generate_local'].includes(toolCall.name) &&
+                  <p>Local generation · {toolCall.name==='image.generate_local'?'FLUX.2 Klein 4B':'Wan 2.1 T2V 1.3B'}. This may pause local chat while the GPU is busy.</p>}
                 {isFileMutationTool(toolCall.name) && toolCall.preview && (toolCall.preview.diff || toolCall.preview.error) ? (
                   <>
                   <div className="tool-diff-card" data-testid={`tool-diff-${toolCall.id}`}>
@@ -402,6 +405,7 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOp
           })}
 
           {element.artifacts?.map((artifact) => {
+            if (artifact.kind==='media_job' && /^[a-f0-9]{32}$/.test(artifact.id)) return <MediaCard key={artifact.id} id={artifact.id}/>;
             const src = artifact.data_base64
               ? `data:${artifact.mime_type};base64,${artifact.data_base64}`
               : artifact.url;

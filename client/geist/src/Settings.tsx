@@ -1,3 +1,4 @@
+import { MediaSettings } from './Media';
 import React, { useCallback, useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import './Settings.css';
@@ -220,6 +221,8 @@ const Settings: React.FC = () => {
         default_agent_type: localSettings.default_agent_type,
         default_local_model: localSettings.default_local_model,
         default_local_artifact_id: localSettings.default_local_artifact_id,
+        ...(dirtyKeys.has('image_model') ? {image_model: localSettings.image_model} : {}),
+        ...(dirtyKeys.has('video_model') ? {video_model: localSettings.video_model} : {}),
         ...(dirtyKeys.has('llama_backend')
           ? { llama_backend: localSettings.llama_backend }
           : {}),
@@ -444,6 +447,7 @@ const Settings: React.FC = () => {
                 onLlamaAllowSystemRamChange={(value) => updateLocalSetting('llama_allow_system_ram', value)}
                 onLlamaComputeValidityChange={handleLlamaComputeValidityChange}
               />
+              <MediaSettings defaults={localSettings} change={updateLocalSetting} />
               <ProviderCredentialsSection />
             </>
           )}

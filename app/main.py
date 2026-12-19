@@ -35,6 +35,7 @@ from agents.prompt.prompt import AGENT_PROMPTS, TOOL_USE_PROMPT
 from app.api.v1.endpoints.files import router as files_router
 from app.api.v1.endpoints.jobs import router as jobs_router
 from app.api.v1.endpoints.mcp import router as mcp_router
+from app.api.v1.endpoints.media import router as media_router
 from app.api.v1.endpoints.memory import router as memory_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
@@ -83,6 +84,7 @@ from app.security.operator import (
     get_operator_principal,
     require_operator_capability,
 )
+from app.services import media
 from app.services.chat_orchestrator import ChatOrchestrator, ChatStreamEvent, RunControlRegistry
 from app.services.conversation_search import resolve_citation, search_chat_messages
 from app.services.goal_runtime import DatabaseGoalStore, GoalRuntimeRegistry
@@ -202,7 +204,21 @@ def get_or_create_agent(agent_type: AgentType):
         return agent_cache[agent_type]
 
 
+def release_idle_text_for_media() -> None:
+    with _local_agent_creation_lock:
+        with _agent_cache_lock:
+            stale = _clear_local_agent_cache()
+        for agent in stale:
+            _phase_out_agent_safely(agent)
+        model_load_status_registry.clear()
+
+
 def _get_or_create_local_agent(agent_type: AgentType):
+    with media.text_turn(True):
+        return _load_local_agent(agent_type)
+
+
+def _load_local_agent(agent_type: AgentType):
     global _local_agent_loading_model_id
     reusable_agent = None
     stale_agents: list[Any] = []
@@ -547,6 +563,11 @@ def run_chat_completion(
     chat_id: int | None = None,
     agent=None,
 ) -> AgentCompletion:
+    with media.text_turn(resolve_agent_type(params.agent_type) in _LOCAL_AGENT_TYPES):
+        return _run_chat_completion(params, chat_id, agent)
+
+
+def _run_chat_completion(params: CompleteTextParams, chat_id: int | None, agent) -> AgentCompletion:
     active_agent = agent or get_active_agent(resolve_agent_type(params.agent_type))
     workspace_id = get_default_workspace().workspace_id
     agentic_mode = resolved_agentic_mode(params, workspace_id)
@@ -600,6 +621,16 @@ def run_chat_completion(
 
 def stream_chat_events(
     params: CompleteTextParams, chat_id: int | None = None, *, yield_approval_wait: bool = False
+):
+    try:
+        with media.text_turn(resolve_agent_type(params.agent_type) in _LOCAL_AGENT_TYPES):
+            yield from _stream_chat_events(params, chat_id, yield_approval_wait=yield_approval_wait)
+    except RuntimeError as exc:
+        yield ChatStreamEvent("error", {"code": "chat_backend_error", "message": str(exc)})
+
+
+def _stream_chat_events(
+    params: CompleteTextParams, chat_id: int | None, *, yield_approval_wait: bool
 ):
     try:
         agent = get_active_agent(resolve_agent_type(params.agent_type))
@@ -729,6 +760,11 @@ def run_routine(routine, cancellation: threading.Event | None = None) -> None:
     immediately instead of waiting for a user who is not present. The run
     persists as a normal chat session, so results are visible in the UI.
     """
+    with media.text_turn(default_agent_type in _LOCAL_AGENT_TYPES):
+        _run_routine(routine, cancellation)
+
+
+def _run_routine(routine, cancellation: threading.Event | None) -> None:
     workspace_id = int(routine.user_id)
     if get_default_workspace().workspace_id != workspace_id:
         raise ValueError("Routine owner is not the active workspace")
@@ -779,11 +815,13 @@ def create_app(
         try:
             chat_orchestrator.registry.startup()
             app.state.job_worker = start_worker()
+            media.start()
             routine_scheduler.start()
             app.state.ready = True
             yield
         finally:
             app.state.ready = False
+            media.stop()
             _stop_runtime_services()
 
     app = FastAPI(lifespan=lifespan)
@@ -1142,6 +1180,7 @@ def create_app(
     app.include_router(files_router, prefix="/api/v1/files", tags=["files"])
     app.include_router(user_settings_router, prefix="/api/v1/user-settings", tags=["user-settings"])
     app.include_router(voice_router, prefix="/api/v1/voice", tags=["voice"])
+    app.include_router(media_router, prefix="/api/v1/media", tags=["media"])
     app.include_router(models_router, prefix="/api/v1/models", tags=["models"])
     app.include_router(jobs_router, prefix="/api/v1/jobs", tags=["jobs"])
     app.include_router(memory_router, prefix="/api/v1/memory", tags=["memory"])

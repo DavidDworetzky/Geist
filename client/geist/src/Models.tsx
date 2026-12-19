@@ -1,3 +1,4 @@
+import { MediaSettings } from './Media';
 import React, { ChangeEvent, useEffect, useState } from 'react';
 import useAvailableModels, { ModelInfo } from './Hooks/useAvailableModels';
 import useLocalArtifacts, {
@@ -224,6 +225,7 @@ export default function Models(): JSX.Element {
         </button>
       </div>
 
+      <details><summary>Image and video downloads</summary><MediaSettings /></details>
       <div className="settings-tabs models-tabs" role="tablist" aria-label="Model sections">
         <button
           id="local-models-tab"

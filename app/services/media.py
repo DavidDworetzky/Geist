@@ -1,0 +1,386 @@
+"""Workspace-scoped local generation, independent from the general job worker."""
+
+import contextlib
+import hashlib
+import json
+import secrets
+import shutil
+import sys
+import threading
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
+
+from agents.models.chat_result import WorkArtifact
+from app.models.database.chat_session import ChatSession
+from app.models.database.database import SessionLocal
+from app.models.database.media import MediaJob
+from app.models.database.user_settings import get_user_settings
+from app.services import media_runtime as native
+
+
+ACTIVE = ("waiting_for_device", "loading", "generating", "encoding")
+PENDING = ("queued", *ACTIVE)
+LOCAL_TOOLS = {"image.generate_local": "flux-klein-4b", "video.generate_local": "wan-1.3b"}
+_lock = threading.RLock()
+_changed = threading.Event()
+_stop = threading.Event()
+_worker: threading.Thread | None = None
+_cancel: dict[str, threading.Event] = {}
+_install: dict[str, dict] = {}
+_install_stop = threading.Event()
+_device = threading.Condition()
+_text_users = 0
+_rendering = False
+
+
+@contextlib.contextmanager
+def text_turn(local: bool):
+    global _text_users
+    if not local:
+        yield
+        return
+    with _device:
+        if _rendering:
+            raise RuntimeError("Local media is using the GPU. Wait or cancel generation.")
+        _text_users += 1
+    try:
+        yield
+    finally:
+        with _device:
+            _text_users -= 1
+            _device.notify_all()
+
+
+@contextlib.contextmanager
+def reserve_device(cancel: threading.Event):
+    global _rendering
+    with _device:
+        while _text_users:
+            native.check(cancel)
+            _device.wait(0.5)
+        _rendering = True
+    try:
+        from app.main import release_idle_text_for_media
+
+        release_idle_text_for_media()
+        yield
+    finally:
+        with _device:
+            _rendering = False
+            _device.notify_all()
+
+
+def selected(workspace: int, kind: str) -> str | None:
+    try:
+        settings = get_user_settings(workspace)
+    except OperationalError:
+        # Tool discovery also runs before the workspace schema is initialized.
+        return None
+    return getattr(settings, kind + "_model", None)
+
+
+def available(workspace: int, model: str) -> bool:
+    if model != "online" and not native.ready(model):
+        return False
+    kind = "image" if model == "online" else native.MODELS[model][0]
+    return selected(workspace, kind) == model
+
+
+def catalog() -> list[dict]:
+    with _lock:
+        result = []
+        for model, (kind, title, keys) in native.MODELS.items():
+            supported = native.supported()
+            files = native.components(model) if supported else keys
+            result.append(
+                dict(
+                    id=model,
+                    kind=kind,
+                    title=title,
+                    sizes=native.SIZES[kind],
+                    supported=supported,
+                    installed=native.ready(model),
+                    bytes=sum(native.PINS[k][1] for k in files),
+                    missing=sum(
+                        native.PINS[k][1] for k in files if not native.component(k).exists()
+                    ),
+                    components=[native.PINS[k][0].split("/")[-1] for k in files],
+                    **_install.get(model, {}),
+                )
+            )
+        return result
+
+
+def install(model: str) -> None:
+    if not native.supported():
+        raise ValueError("Requires NVIDIA on Windows or Linux, or Apple Silicon")
+    with _lock:
+        if any(m.get("installing") for m in _install.values()):
+            raise ValueError("Another install is active")
+        native.root().mkdir(parents=True, exist_ok=True)
+        missing = sum(
+            native.PINS[k][1] for k in native.components(model) if not native.component(k).exists()
+        )
+        if shutil.disk_usage(native.root()).free < missing + 5 * 1024**3:
+            raise ValueError("Insufficient disk space including 5 GB for rendering")
+        _install_stop.clear()
+        state = _install[model] = {"installing": True, "received": 0}
+
+    def run():
+        total = 0
+
+        def progress(done: int):
+            with _lock:
+                state["received"] = total + done
+
+        try:
+            for key in native.components(model):
+                native.check(_install_stop)
+                native.download(key, _install_stop, progress)
+                total += native.PINS[key][1]
+        except InterruptedError:
+            pass
+        except Exception:
+            state["error"] = (
+                "Download or verification failed. Check storage and network, then retry."
+            )
+        finally:
+            with _lock:
+                state["installing"] = False
+
+    threading.Thread(target=run, daemon=True, name="media-install").start()
+
+
+def cancel_install(model: str) -> None:
+    with _lock:
+        if _install.get(model, {}).get("installing"):
+            _install_stop.set()
+
+
+def remove(model: str) -> None:
+    with _lock, SessionLocal() as db:
+        if (
+            any(m.get("installing") for m in _install.values())
+            or db.query(MediaJob)
+            .filter(MediaJob.model == model, MediaJob.status.in_(PENDING))
+            .first()
+        ):
+            raise ValueError("Finish or cancel pending work first")
+        for key in native.MODELS[model][2]:
+            native.component(key).unlink(missing_ok=True)
+            native.component(key).with_suffix(".part").unlink(missing_ok=True)
+        _install.pop(model, None)
+
+
+def public(row: MediaJob, detail: bool = False) -> dict:
+    data = {
+        "id": row.id,
+        "model": row.model,
+        "kind": native.MODELS[row.model][0],
+        "chat_id": row.chat_id,
+        "status": row.status,
+        "error": row.error,
+        "created": row.created.isoformat() + "Z",
+        "bytes": row.size,
+    }
+    if detail:
+        data["recipe"] = json.loads(row.recipe)
+    return data
+
+
+def card(job: dict) -> WorkArtifact:
+    return WorkArtifact(id=job["id"], kind="media_job", mime_type="application/json", sha256="")
+
+
+def submit(
+    workspace: int,
+    key: str,
+    model: str,
+    options: native.Options,
+    chat_id: int | None,
+    run_id: str | None = None,
+) -> dict:
+    digest = hashlib.sha256(
+        json.dumps([model, options.model_dump(), chat_id], sort_keys=True).encode()
+    ).hexdigest()
+    request_key = hashlib.sha256(key.encode()).hexdigest()
+    with _lock, SessionLocal() as db:
+        previous = db.query(MediaJob).filter_by(user_id=workspace, request_key=request_key).first()
+        if previous:
+            if previous.request_hash != digest:
+                raise ValueError("Submission ID was already used")
+            return public(previous)
+        if not native.ready(model):
+            raise ValueError("Install this local model first")
+        if db.query(MediaJob).filter(MediaJob.status.in_(PENDING)).count() >= 8:
+            raise ValueError("Media queue is full")
+        spec = native.recipe(model, options, secrets.randbits(31))
+        now = datetime.now(UTC).replace(tzinfo=None)
+        row = MediaJob(
+            id=uuid.uuid4().hex,
+            user_id=workspace,
+            model=model,
+            status="queued",
+            created=now,
+            recipe=json.dumps(spec),
+            request_key=request_key,
+            request_hash=digest,
+            chat_id=chat_id,
+            run_id=run_id,
+        )
+        if run_id is None:
+            chat: ChatSession | None
+            if chat_id is None:
+                chat = ChatSession(
+                    user_id=workspace, create_date=now, chat_history="[]", memory_enabled=False
+                )
+                db.add(chat)
+                db.flush()
+            else:
+                chat = (
+                    db.query(ChatSession)
+                    .filter_by(user_id=workspace, chat_session_id=chat_id)
+                    .with_for_update()
+                    .first()
+                )
+                if not chat:
+                    raise ValueError("Unknown chat")
+            row.chat_id = chat.chat_session_id
+            history = json.loads(chat.chat_history or "[]")
+            # Never put a direct creation prompt in subsequent provider context.
+            history.append(
+                {
+                    "user": f"Create local {spec['kind']}",
+                    "ai": "",
+                    "turn_id": uuid.uuid4().hex,
+                    "timestamp": now.isoformat() + "Z",
+                    "artifacts": [card(public(row)).to_dict()],
+                }
+            )
+            chat.chat_history = json.dumps(history)
+            chat.update_date = now
+        db.add(row)
+        data = public(row)
+        db.commit()
+        start()
+        _changed.set()
+        return data
+
+
+def cancel(workspace: int, job_id: str) -> None:
+    with _lock, SessionLocal() as db:
+        row = db.query(MediaJob).filter_by(user_id=workspace, id=job_id).first()
+        if not row:
+            raise KeyError(job_id)
+        if row.status in PENDING:
+            row.status = "cancelled"
+            db.commit()
+            if job_id in _cancel:
+                _cancel[job_id].set()
+
+
+def output(job_id: str) -> Path:
+    return native.root() / "assets" / uuid.UUID(job_id).hex
+
+
+def _process(job_id: str, spec: dict, cancelled: threading.Event) -> None:
+    dest = output(job_id)
+    temp = dest.with_suffix(".partial")
+
+    def stage(status: str, error: str | None = None):
+        with _lock, SessionLocal() as db:
+            row = db.get(MediaJob, job_id)
+            if not row or row.status not in ACTIVE:
+                return
+            if status == "succeeded":
+                native.check(cancelled)
+                temp.replace(dest)
+                row.size = sum(p.stat().st_size for p in dest.iterdir())
+            row.status = status
+            row.error = error
+            db.commit()
+
+    try:
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        with reserve_device(cancelled):
+            stage("loading")
+            native.render(spec, temp, cancelled, stage)
+            stage("succeeded")
+    except InterruptedError:
+        stage("interrupted" if _stop.is_set() else "cancelled")
+    except Exception as exc:
+        stage(
+            "failed",
+            str(exc)
+            if isinstance(exc, RuntimeError | ValueError)
+            else "Local rendering failed. Check storage and repair the model.",
+        )
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+        with _lock:
+            _cancel.pop(job_id, None)
+
+
+def _consume() -> None:
+    # The desktop server owns a single worker. A process lock also fences
+    # recovery when multiple ASGI processes share the same local data root.
+    with (native.root() / "worker.lock").open("a+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with _lock, SessionLocal() as db:
+            for row in db.query(MediaJob).filter(MediaJob.status.in_(ACTIVE)):
+                path = output(row.id)
+                if path.is_dir():
+                    row.status = "succeeded"
+                    row.size = sum(p.stat().st_size for p in path.iterdir())
+                else:
+                    row.status = "interrupted"
+                shutil.rmtree(path.with_suffix(".partial"), ignore_errors=True)
+            db.commit()
+        while not _stop.is_set():
+            with _lock, SessionLocal() as db:
+                queued = db.scalar(
+                    select(MediaJob).filter_by(status="queued").order_by(MediaJob.created).limit(1)
+                )
+                if queued:
+                    job_id, spec = queued.id, json.loads(queued.recipe)
+                    queued.status = "waiting_for_device"
+                    cancelled = _cancel[job_id] = threading.Event()
+                    db.commit()
+            if queued:
+                _process(job_id, spec, cancelled)
+            else:
+                _changed.wait(3)
+                _changed.clear()
+
+
+def start() -> None:
+    global _worker
+    with _lock:
+        if not native.root().is_dir() or (_worker and _worker.is_alive()):
+            return
+        _stop.clear()
+        _worker = threading.Thread(target=_consume, daemon=True, name="media-worker")
+        _worker.start()
+
+
+def stop() -> None:
+    with _lock:
+        _install_stop.set()
+        _stop.set()
+        _changed.set()
+        for event in _cancel.values():
+            event.set()
+    if _worker:
+        _worker.join(timeout=10)

@@ -32,6 +32,7 @@ from agents.models.tool_calling import (
 )
 from app.models.database.chat_session import get_chat_history, update_chat_history
 from app.models.database.mcp_security_policy import McpSecurityPolicyModel
+from app.services import media
 from app.services.agent_permissions import (
     AgentPermissions,
     build_tool_context,
@@ -346,6 +347,16 @@ class ChatOrchestrator:
                 arguments = definition.arguments_model.model_validate(arguments).model_dump(
                     mode="json"
                 )
+        if call.name in media.LOCAL_TOOLS:
+            import secrets
+
+            with suppress(ValueError):
+                spec = media.native.recipe(
+                    media.LOCAL_TOOLS[call.name],
+                    media.native.Options(**arguments),
+                    secrets.randbits(31),
+                )
+                arguments = {k: spec[k] for k in media.native.Options.model_fields}
         return ToolCall.create(call.name, arguments)
 
     @staticmethod
@@ -1063,6 +1074,14 @@ class ChatOrchestrator:
                     and any(call.name == HISTORY_SEARCH for call in completed_turn.tool_calls)
                 ):
                     malformed_error = MalformedToolCallError("History search must be called alone")
+                if completed_turn is not None:
+                    media_calls = [
+                        c.name for c in completed_turn.tool_calls if c.name in media.LOCAL_TOOLS
+                    ]
+                    if len(media_calls) != len(set(media_calls)):
+                        malformed_error = MalformedToolCallError(
+                            "Only one local generation per type per turn"
+                        )
                 if malformed_error is not None:
                     if cancellation.is_set():
                         yield ChatStreamEvent("cancelled", cancelled_payload())
@@ -1488,6 +1507,11 @@ class ChatOrchestrator:
                         yield ChatStreamEvent("cancelled", cancelled_payload())
                         return
 
+                if any(a.kind == "media_job" for a in run.artifacts):
+                    if runtime:
+                        runtime.complete("Media queued", ["Follow the live generation card."])
+                        yield ChatStreamEvent("goal", runtime.snapshot())
+                    break
                 if runtime and completed_turn.tool_calls:
                     # Recall is a standalone question, not a step in an active plan.
                     tools = [tool for tool in tools if tool.name != HISTORY_SEARCH]

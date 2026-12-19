@@ -25,12 +25,20 @@ ToolCallStatus = Literal[
     "cancelled",
 ]
 ToolSideEffect = Literal["read", "external_write", "filesystem_write", "process"]
-ToolIntent = Literal["answer", "sensitive_answer", "action", "image_generation"]
+ToolIntent = Literal[
+    "answer",
+    "sensitive_answer",
+    "action",
+    "image_generation",
+    "video_generation",
+    "both_generation",
+]
 ToolSemanticTag = Literal[
     "public_retrieval",
     "local_retrieval",
     "action",
     "image_generation",
+    "video_generation",
 ]
 
 # User-configurable approval posture for agentic tool execution.
