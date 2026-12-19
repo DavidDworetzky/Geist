@@ -5,6 +5,7 @@ import errno
 import hashlib
 import json
 import logging
+import re
 import secrets
 import shutil
 import sys
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import defer
 
 from agents.models.chat_result import WorkArtifact
 from app.models.database.chat_session import ChatSession
@@ -187,8 +189,11 @@ def remove(model: str) -> None:
     with _lock, SessionLocal() as db:
         if (
             any(m.get("installing") for m in _install.values())
-            or db.query(MediaJob)
-            .filter(MediaJob.model == model, MediaJob.status.in_(PENDING))
+            or db.query(MediaJob.id)
+            .filter(
+                MediaJob.model == model,
+                (MediaJob.status.in_(PENDING) | MediaJob.id.in_(list(_cancel))),
+            )
             .first()
         ):
             raise ValueError("Finish or cancel pending work first")
@@ -210,7 +215,10 @@ def public(row: MediaJob, detail: bool = False) -> dict:
         "bytes": row.size,
     }
     if detail:
-        data["recipe"] = json.loads(row.recipe)
+        try:
+            data["recipe"] = json.loads(row.recipe)
+        except (ValueError, RecursionError):
+            data["recipe"] = None
     return data
 
 
@@ -389,31 +397,65 @@ def _consume() -> None:
                     waiting = True
                 if _stop.wait(3):
                     return
-        with _lock, SessionLocal() as db:
-            for row in db.query(MediaJob).filter(MediaJob.status.in_(ACTIVE)):
-                path = output(row.id)
-                if path.is_dir():
-                    row.status = "succeeded"
-                    row.size = sum(p.stat().st_size for p in path.iterdir())
-                else:
-                    row.status = "interrupted"
-                shutil.rmtree(path.with_suffix(".partial"), ignore_errors=True)
-            db.commit()
+        recovering = True
         while not _stop.is_set():
-            with _lock, SessionLocal() as db:
-                queued = db.scalar(
-                    select(MediaJob).filter_by(status="queued").order_by(MediaJob.created).limit(1)
-                )
-                if queued:
-                    job_id, spec = queued.id, json.loads(queued.recipe)
-                    queued.status = "waiting_for_device"
-                    cancelled = _cancel[job_id] = threading.Event()
-                    db.commit()
-            if queued:
-                _process(job_id, spec, cancelled)
+            try:
+                if recovering:
+                    _recover()
+                    recovering = False
+                if not _consume_next():
+                    _changed.wait(3)
+                    _changed.clear()
+            except Exception:
+                logging.getLogger(__name__).exception("Media worker error, retrying recovery")
+                recovering = True
+                _stop.wait(3)
+
+
+def _recover() -> None:
+    # The process lock excludes any live render under this asset root.
+    for partial in (native.root() / "assets").glob("*.partial"):
+        if re.fullmatch(r"[0-9a-f]{32}\.partial", partial.name) and not partial.is_symlink():
+            shutil.rmtree(partial, ignore_errors=True)
+    with _lock, SessionLocal() as db:
+        for row in (
+            db.query(MediaJob).options(defer(MediaJob.recipe)).filter(MediaJob.status.in_(ACTIVE))
+        ):
+            path = output(row.id)
+            if path.is_dir():
+                row.status = "succeeded"
+                row.size = sum(p.stat().st_size for p in path.iterdir())
             else:
-                _changed.wait(3)
-                _changed.clear()
+                row.status = "interrupted"
+        db.commit()
+
+
+def _consume_next() -> bool:
+    with _lock, SessionLocal() as db:
+        queued = db.scalar(
+            select(MediaJob)
+            .options(defer(MediaJob.recipe))
+            .filter_by(status="queued")
+            .order_by(MediaJob.created)
+            .limit(1)
+        )
+        if not queued:
+            return False
+        job_id = queued.id
+        try:
+            spec = json.loads(queued.recipe)
+            if not isinstance(spec, dict):
+                raise ValueError("Malformed recipe")
+        except (ValueError, RecursionError):
+            queued.status = "failed"
+            queued.error = "Unable to read the saved recipe. Check local storage."
+            db.commit()
+            return True
+        queued.status = "waiting_for_device"
+        db.commit()
+        cancelled = _cancel[job_id] = threading.Event()
+    _process(job_id, spec, cancelled)
+    return True
 
 
 def start() -> None:

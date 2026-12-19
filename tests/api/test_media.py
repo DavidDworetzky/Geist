@@ -138,6 +138,27 @@ def test_worker_waits_for_process_lock(client, monkeypatch):
     assert len(attempts) == 2
 
 
+def test_recovery_skips_bad_recipe_and_removes_partial(client, monkeypatch):
+    monkeypatch.setattr(native, "render", fake_render)
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "start", lambda: None)
+        ids = [
+            media.submit(1, key, "flux-klein-4b", native.Options(prompt=key), None)["id"]
+            for key in ("bad", "good")
+        ]
+    with media.SessionLocal() as db:
+        row = db.get(media.MediaJob, ids[0])
+        assert row
+        row.recipe = "{"
+        db.commit()
+    partial = media.output("a" * 32).with_suffix(".partial")
+    partial.mkdir(parents=True)
+    media.start()
+    assert wait_for(client, ids[0], "failed")["recipe"] is None
+    wait_for(client, ids[1], "succeeded")
+    assert not partial.exists()
+
+
 def test_cancel_and_limits(client, monkeypatch):
     def render(spec, output, cancel, stage):
         stage("generating")
@@ -170,6 +191,9 @@ def test_cancel_and_limits(client, monkeypatch):
     wait_for(client, job["id"], "generating")
     assert client.post(f"{API}/jobs/{job['id']}/cancel").json()["status"] == "cancelled"
     assert not media.output(job["id"]).exists()
+    monkeypatch.setitem(media._cancel, job["id"], threading.Event())
+    with pytest.raises(ValueError, match="pending work"):
+        media.remove("wan-1.3b")
 
 
 def test_model_defaults_and_tool_turn(client, monkeypatch):

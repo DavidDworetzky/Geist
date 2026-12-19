@@ -1210,6 +1210,10 @@ def create_app(
 
     from app.services.privacy_policy import PrivacyPolicyError
 
+    @app.exception_handler(media.MediaBusyError)
+    async def media_busy_handler(_request, exc: media.MediaBusyError):
+        return JSONResponse(status_code=409, content={"code": "media_busy", "detail": str(exc)})
+
     @app.exception_handler(PrivacyPolicyError)
     async def privacy_policy_error_handler(_request, exc: PrivacyPolicyError):
         return JSONResponse(

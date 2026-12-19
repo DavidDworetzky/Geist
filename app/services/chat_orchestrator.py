@@ -1122,6 +1122,7 @@ class ChatOrchestrator:
                 if completed_turn is None:
                     raise RuntimeError("Model backend did not complete its turn")
 
+                queued_media = False
                 completed_turn.tool_calls = [
                     self._new_invocation(call, context) for call in completed_turn.tool_calls
                 ]
@@ -1457,6 +1458,7 @@ class ChatOrchestrator:
                         preview=result.preview or tool_preview,
                     )
                     run.record_tool_call(state)
+                    queued_media |= any(a.kind == "media_job" for a in result.artifacts)
                     run.record_artifacts(result.artifacts)
                     for artifact in result.artifacts:
                         yield ChatStreamEvent("artifact", artifact)
@@ -1512,7 +1514,7 @@ class ChatOrchestrator:
                         yield ChatStreamEvent("cancelled", cancelled_payload())
                         return
 
-                if any(a.kind == "media_job" for a in run.artifacts):
+                if queued_media:
                     if runtime:
                         runtime.complete("Media queued", ["Follow the live generation card."])
                         yield ChatStreamEvent("goal", runtime.snapshot())

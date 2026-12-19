@@ -47,6 +47,12 @@ const busy = (j: Job) =>
   ['queued', 'waiting_for_device', 'loading', 'generating', 'encoding'].includes(j.status);
 const gb = (n: number) => (n / 1e9).toFixed(2) + ' GB';
 
+class MediaRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const res = await fetch(base + path, {
     method,
@@ -54,8 +60,8 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
   });
   if (!res.ok) {
     const detail = (await res.json().catch(() => ({}))).detail;
-    throw new Error(
-      typeof detail === 'string' ? detail : 'Check the generation settings and try again.',
+    throw new MediaRequestError(
+      typeof detail === 'string' ? detail : 'Check the generation settings and try again.', res.status,
     );
   }
   return res.status === 204 ? undefined : res.json();
@@ -68,16 +74,22 @@ function useMedia<T>(path: string, active: (data: T) => boolean) {
   const reload = useCallback(() => refresh(), []);
   useEffect(() => {
     let ignore = false;
+    let failures = 0;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
         const value = await request<T>(path);
         if (ignore) return;
         setError('');
+        failures = 0;
         setData(value);
         if (active(value)) timer = setTimeout(poll, document.hidden ? 10000 : 2000);
       } catch (e) {
-        if (!ignore) setError(String(e));
+        if (ignore) return;
+        setError(String(e));
+        if (!(e instanceof MediaRequestError) || e.status >= 500 || [408, 429].includes(e.status)) {
+          timer = setTimeout(poll, Math.min(30000, 2000 * 2 ** failures++));
+        }
       }
     };
     void poll();
@@ -433,7 +445,8 @@ export function MediaCard({
   if (!job) return <p role="status">{error || 'Loading generation…'}</p>;
   const url = base + '/jobs/' + id + '/file/';
   const video = job.kind === 'video';
-  const recipe = job.recipe!;
+  if (!job.recipe) return <p role="alert">{job.error || 'Recipe unavailable'}</p>;
+  const recipe = job.recipe;
   async function action(type: string) {
     if (
       type === 'delete' &&
@@ -478,7 +491,10 @@ export function MediaCard({
       {job.status === 'succeeded' && (
         <>
           {video ? (
-            <video controls preload="none" poster={url + 'jpg'} src={url + 'webm'} />
+            <video controls preload="none" poster={url + 'jpg'}>
+              <source src={url + 'mp4'} type="video/mp4" />
+              <source src={url + 'webm'} type="video/webm" />
+            </video>
           ) : (
             <>
               <button

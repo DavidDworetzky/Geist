@@ -27,6 +27,7 @@ from app.models.database.agent_routine import (
     finish_routine_run,
     get_due_routines,
 )
+from app.services.media import MediaBusyError
 
 
 logger = logging.getLogger(__name__)
@@ -112,6 +113,9 @@ class RoutineScheduler:
                 if not cancellation.is_set():
                     succeeded.append(True)
                     self._record_outcome(routine, "succeeded")
+            except MediaBusyError as exc:
+                if not cancellation.is_set():
+                    self._record_outcome(routine, "failed", str(exc))
             except Exception:
                 logger.exception("Routine %s failed", routine.routine_id)
                 if not cancellation.is_set():
