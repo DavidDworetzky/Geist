@@ -477,9 +477,13 @@ def test_openrouter_mistral_5_nano_metadata_is_explicit_and_server_backed():
     assert nano.performance_note is not None
     assert "OpenRouter ZDR" in nano.performance_note
     assert get_provider_endpoint(nano.provider) == "https://openrouter.ai/api/v1"
+    assert infer_model_spec("mistralai/mistral-5-nano-preview") is nano
+    assert infer_model_spec("mistral-5-0-nano") is nano
     hf_spec = infer_model_spec("mistralai/NemoChonk-Nano-95B-A7B-Preview")
     assert hf_spec is not None
     assert hf_spec.local is False
+    assert hf_spec.provider == "self-hosted"
+    assert hf_spec.parameter_count == "95B"
 
 
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
@@ -995,6 +999,7 @@ def test_existing_llama_id_preserves_optimized_runner():
         "deepseek/deepseek-v4-pro-20260813",
         "mistralai/mistral-5-nano",
         "mistralai/mistral-5-nano-20261217",
+        "mistralai/mistral-5-nano-preview",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -1087,6 +1092,7 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "deepseek/deepseek-v4-pro-20260813",
         "mistralai/mistral-5-nano",
         "mistralai/mistral-5-nano-20261217",
+        "mistralai/mistral-5-nano-preview",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",

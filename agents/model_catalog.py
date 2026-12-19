@@ -1210,6 +1210,8 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
     # trillion-parameter load.
     if "qwen3.8-max" in value:
         return get_model_spec("qwen/qwen3.8-max")
+    if "mistral-5-nano" in value or "mistral-5-0-nano" in value:
+        return get_model_spec("mistralai/mistral-5-nano")
     if "moonshotai/kimi-k2" in value:
         return get_model_spec("kimi-k2.5")
     if "zai-org/glm-5" in value:
