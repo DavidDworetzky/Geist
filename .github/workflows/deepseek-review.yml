@@ -1,9 +1,9 @@
-name: Qwen Review
+name: DeepSeek Review
 
 # Lower-cost reviewer that runs alongside Claude. Requires the
 # OPENROUTER_API_KEY Actions secret. Optional repository variables:
-# QWEN_REVIEW_MODEL (default qwen/qwen3.8-max-0902) and
-# QWEN_REVIEW_REASONING_EFFORT (default high).
+# DEEPSEEK_REVIEW_MODEL (default deepseek/deepseek-v4.1-flash-1214) and
+# DEEPSEEK_REVIEW_REASONING_EFFORT (default high; supported: max, high, low, none).
 on:
   pull_request:
     types: [opened, ready_for_review]
@@ -21,18 +21,18 @@ jobs:
         github.event.pull_request.draft == false) ||
       (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request &&
-        contains(github.event.comment.body, '@qwen') &&
+        contains(github.event.comment.body, '@deepseek') &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
       (github.event_name == 'pull_request_review_comment' &&
-        contains(github.event.comment.body, '@qwen') &&
+        contains(github.event.comment.body, '@deepseek') &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
       (github.event_name == 'pull_request_review' &&
-        contains(github.event.review.body, '@qwen') &&
+        contains(github.event.review.body, '@deepseek') &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
-      group: qwen-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      group: deepseek-review-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: false
     # PR content is fetched through the API as untrusted data and never executed.
     permissions:
@@ -49,18 +49,18 @@ jobs:
     - name: Check reviewer availability
       id: reviewer
       run: |
-        if [[ -f .github/scripts/qwen_review.py ]]; then
+        if [[ -f .github/scripts/deepseek_review.py ]]; then
           echo "available=true" >> "$GITHUB_OUTPUT"
         else
-          echo "::notice::Qwen reviewer will become available after this workflow lands on the default branch."
+          echo "::notice::DeepSeek reviewer will become available after this workflow lands on the default branch."
           echo "available=false" >> "$GITHUB_OUTPUT"
         fi
 
-    - name: Review pull request with Qwen
+    - name: Review pull request with DeepSeek
       if: steps.reviewer.outputs.available == 'true'
       env:
         GITHUB_TOKEN: ${{ github.token }}
         OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-        QWEN_REVIEW_MODEL: ${{ vars.QWEN_REVIEW_MODEL || 'qwen/qwen3.8-max-0902' }}
-        QWEN_REVIEW_REASONING_EFFORT: ${{ vars.QWEN_REVIEW_REASONING_EFFORT || 'high' }}
-      run: python3 .github/scripts/qwen_review.py
+        DEEPSEEK_REVIEW_MODEL: ${{ vars.DEEPSEEK_REVIEW_MODEL || 'deepseek/deepseek-v4.1-flash-1214' }}
+        DEEPSEEK_REVIEW_REASONING_EFFORT: ${{ vars.DEEPSEEK_REVIEW_REASONING_EFFORT || 'high' }}
+      run: python3 .github/scripts/deepseek_review.py
