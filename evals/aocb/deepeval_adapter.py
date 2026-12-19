@@ -7,9 +7,9 @@ runner, caching, and reporting; the default harness in `run_aocb_eval.py`
 needs nothing beyond the standard library.
 
 DeepEval scores one test case at a time against a threshold. The AOCB index
-is a cross-suite weighted harmonic mean, so DeepEval can host the per-case
-grading but cannot produce the composite. Use `summarize_evaluation` for
-that after a DeepEval run.
+is a cross-suite weighted harmonic mean with a Tier 1A gate, so DeepEval can
+host the per-case grading but cannot produce the composite. `Recorder`
+collects the verdicts as they are graded so the AOCB scoring code can.
 """
 
 from __future__ import annotations
@@ -98,7 +98,9 @@ def build_metric(
     return AOCBMetric()
 
 
-def evaluate(cases: list[dict[str, Any]], responses: dict[str, str], judge: Completion) -> Any:
+def evaluate(
+    cases: list[dict[str, Any]], responses: dict[str, str], judge: Completion
+) -> tuple[Any, dict[str, Any]]:
     """Run DeepEval's `evaluate` over AOCB cases and return (result, AOCB summary)."""
     from deepeval import evaluate as deepeval_evaluate
 
