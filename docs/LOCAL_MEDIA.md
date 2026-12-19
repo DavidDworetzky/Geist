@@ -1,6 +1,6 @@
 # Local image and video generation
 
-Open **Settings → Models and Providers**, expand **Files and sources**, and download the desired bundles. Each button requests an optional runtime, encoder and model components. Select the default for each type and save. **Off** is the initial setting. The separate online image tool requires an explicit selection and provider credentials.
+Open **Models → Local**. Filter by **Image** or **Video** to download a model, its optional runtime and the encoder. Each default starts **Off**. Selecting a default here saves it immediately. You can also edit defaults in **Settings → Models and Providers → Local** and select **Save**. Browsing Local and Online leaves the active chat model unchanged. The online image API requires explicit opt-in under **Online** and provider credentials.
 
 **Image** and **Video** in chat run locally, even without a text model. You can opt into an installed model for one request. **Advanced → Reset preset** restores that model's settings while keeping your prompt. Describe both the subject and motion for Wan.
 
@@ -12,6 +12,14 @@ Open **Settings → Models and Providers**, expand **Files and sources**, and do
 Both chat tools use the same profiles as the composer. Ask for “a three-second video of waves breaking, seed 42” to change just the duration and seed. Omitted fields use the preset. A blank negative prompt clears Wan's default. An omitted seed produces a new random seed. The saved recipe includes the actual seed. The same seed can give different results on different hardware or runtime versions.
 
 Local and online tool-capable text models can request a local render when the corresponding model is installed, selected and allowed. Review the resolved arguments when approval is requested. Online chat providers still receive the conversation and their tool calls. Direct creation stores a generic chat entry and keeps the recipe in the media database. Local failures never trigger online generation.
+
+## Video LoRAs
+
+In **Models → Local → Video**, select **Manage video LoRAs**. Choose a downloaded Wan 2.1 T2V 1.3B `.safetensors` file, give it a local name and select **Import LoRA**. Geist keeps its own workspace-specific copy. You can move the original. Each library holds up to 64 files of up to 2 GiB each. Import supports paired down/up or A/B tensors for Wan attention and feed-forward layers in F16, BF16 or F32. Other architectures and adapter formats may be rejected.
+
+Check up to four adapters, set a nonzero strength from −2 to 2 for each, then **Save LoRA defaults**. In chat, **Video → Advanced & LoRAs** opens a dialog with the active stack and generation settings. Apply edits to the next generation, select **Disable LoRAs** for an unmodified render, or restore the saved defaults. Cancel or Escape discards edits. The gallery keeps the resolved adapter IDs and weights. Removing an adapter clears it from defaults and leaves exported clips intact. Reimport the same file to repeat a recipe that needs it.
+
+A local chat model can see compatible names and IDs through `video.generate_local`. Omitting `loras` uses the model defaults, an empty list disables them and a list of `{id, weight}` entries replaces them once. Online models see only the `disable_loras` switch for adapter control. They do receive the conversation, so avoid typing private names into online chats. Tool approval shows the resolved stack on the device. Neither tool mode can import files or change saved defaults.
 
 ## Lifecycle and storage
 

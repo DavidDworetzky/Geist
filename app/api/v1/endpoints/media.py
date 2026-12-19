@@ -158,7 +158,9 @@ def owned(db: Session, operator: OperatorPrincipal, job_id: str) -> MediaJob:
 @router.get("/jobs/{job_id}")
 def detail(job_id: str, operator: OperatorPrincipal = Depends(_read)):
     with SessionLocal() as db:
-        return media.public(owned(db, operator, job_id), detail=True)
+        return media.public(
+            owned(db, operator, job_id), detail=True, local=operator.is_local_operator
+        )
 
 
 @router.post("/jobs/{job_id}/cancel")

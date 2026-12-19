@@ -449,6 +449,11 @@ def test_default_stack_and_direct_overrides(client, monkeypatch):
     job = wait_for(client, queued["id"], "succeeded")
     assert job["recipe"]["loras"] == stack
     assert job["lora_names"][first] == "Private style 0"
+    with media.SessionLocal() as db:
+        remote = media.public(db.get(media.MediaJob, queued["id"]), detail=True, local=False)
+        assert "lora_names" not in remote
+        assert "loras" not in remote["recipe"]
+        assert remote["recipe"]["prompt"] == "Lake"
     disabled = client.post(
         API + "/jobs", json={**body, "loras": [], "request_id": "my-video-2"}
     ).json()

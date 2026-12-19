@@ -225,7 +225,7 @@ def remove_lora(workspace: int, model: str, identifier: str) -> video_loras.Libr
         return video_loras.remove(workspace, model, identifier)
 
 
-def public(row: MediaJob, detail: bool = False) -> dict:
+def public(row: MediaJob, detail: bool = False, *, local: bool = False) -> dict:
     data = {
         "id": row.id,
         "model": row.model,
@@ -241,6 +241,8 @@ def public(row: MediaJob, detail: bool = False) -> dict:
             data["recipe"] = json.loads(row.recipe)
         except (ValueError, RecursionError):
             data["recipe"] = None
+        if isinstance(data["recipe"], dict) and not local:
+            data["recipe"].pop("loras", None)
         if isinstance(data["recipe"], dict) and data["recipe"].get("loras"):
             names = {e.id: e.name for e in video_loras.library(row.user_id, row.model).entries}
             data["lora_names"] = {
