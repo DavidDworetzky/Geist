@@ -1,6 +1,7 @@
 """Native, one-shot diffusion and video encoding. No model code or network server."""
 
 import hashlib
+import logging
 import os
 import platform
 import re
@@ -325,6 +326,9 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
                 process.kill()
                 process.wait()
         if process.returncode:
+            logging.getLogger(__name__).error(
+                "Native media command %s exited with code %d", args[0], process.returncode
+            )
             raise RuntimeError(
                 f"{args[0]} failed ({process.returncode}). Check GPU memory and drivers."
             )

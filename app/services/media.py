@@ -151,6 +151,7 @@ def install(model: str) -> None:
         state = _install[model] = {"installing": True, "received": 0}
 
     def run():
+        key = "manifest"
         total = 0
 
         def progress(done: int):
@@ -168,7 +169,11 @@ def install(model: str) -> None:
             pass
         except native.DeviceUnavailableError as exc:
             state["error"] = str(exc)
-        except Exception:
+        except Exception as exc:
+            # URLs, paths and prompts can appear in exception strings and native output.
+            logging.getLogger(__name__).error(
+                "Media install failed for %s at %s (%s)", model, key, type(exc).__name__
+            )
             state["error"] = (
                 "Download or verification failed. Check storage and network, then retry."
             )
@@ -356,6 +361,9 @@ def _process(job_id: str, spec: dict, cancelled: threading.Event) -> None:
     except InterruptedError:
         stage("interrupted" if _stop.is_set() else "cancelled")
     except Exception as exc:
+        logging.getLogger(__name__).error(
+            "Render %s failed for %s (%s)", job_id, spec.get("model"), type(exc).__name__
+        )
         stage(
             "failed",
             str(exc)
