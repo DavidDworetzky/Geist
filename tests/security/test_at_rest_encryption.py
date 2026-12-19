@@ -175,6 +175,11 @@ def test_legacy_plaintext_rows_read_transparently_and_migrate_in_place(
             (legacy_history, workspace_id),
         )
         legacy_id = cursor.lastrowid
+        conn.execute(
+            "INSERT INTO media_job (id,user_id,model,status,request_key,request_hash,created,recipe) "
+            "VALUES ('legacy',?,'wan-1.3b','failed','key','hash',CURRENT_TIMESTAMP,?)",
+            (workspace_id, '{"prompt":"legacy prompt"}'),
+        )
         conn.commit()
 
     # Legacy plaintext row reads without error even while encryption is active.
@@ -184,8 +189,12 @@ def test_legacy_plaintext_rows_read_transparently_and_migrate_in_place(
     # Running migration encrypts legacy rows idempotently.
     first_pass = encrypt_existing_records()
     assert first_pass["chat_session"] >= 1
+    assert first_pass["media_job"] == 1
+    with sqlite3.connect(db_path) as conn:
+        stored = conn.execute("SELECT recipe FROM media_job WHERE id = 'legacy'").fetchone()[0]
+        assert is_encrypted_text(stored) and "legacy prompt" not in stored
     second_pass = encrypt_existing_records()
-    assert second_pass == {"chat_session": 0, "memory_record": 0, "file_uploads": 0}
+    assert second_pass == {"chat_session": 0, "memory_record": 0, "file_uploads": 0, "media_job": 0}
 
     with sqlite3.connect(db_path) as conn:
         raw_after = conn.execute(

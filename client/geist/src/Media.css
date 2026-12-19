@@ -36,7 +36,64 @@
   cursor: pointer;
   font-size: 13px;
 }
+.media-settings-dialog {
+  width: min(600px, 92vw);
+  padding: 0;
+  border: 0;
+  border-radius: var(--geist-radius-lg);
+  background: var(--geist-color-surface);
+  color: inherit;
+  pointer-events: auto;
+  box-shadow: 0 20px 64px rgb(0 0 0 / 35%);
+}
+.media-settings-dialog::backdrop {
+  background: rgb(0 0 0 / 60%);
+}
+.media-settings-dialog .media-form {
+  max-height: 86dvh;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  padding: 20px;
+  gap: 18px;
+}
+.media-settings-dialog h2 {
+  font-size: 19px;
+  margin: 0;
+}
+.media-settings-dialog p {
+  color: var(--geist-color-text-muted);
+  margin: 4px 0;
+  font-size: 13px;
+}
+.media-settings-body {
+  overflow: auto;
+  padding: 3px;
+}
+.media-advanced-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(146px, 100%), 1fr));
+  gap: 14px;
+}
+.media-advanced-fields label {
+  min-width: 0;
+  font-size: 13px;
+}
+.media-advanced-fields :is(input, textarea, select) {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+.media-negative {
+  grid-column: 1 / -1;
+}
+.media-settings-dialog footer {
+  padding-top: 14px;
+  border-top: 1px solid var(--geist-color-border);
+}
+.media-settings-dialog footer button:first-child {
+  margin-right: auto;
+}
 .media-form {
+  pointer-events: auto;
   max-height: 45vh;
   overflow: auto;
 }

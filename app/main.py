@@ -262,7 +262,7 @@ def _load_local_agent(agent_type: AgentType):
         # active stream to close. Other model switches fail busy, not queued.
         if reusable_agent is None:
             if media.rendering():
-                raise RuntimeError("Wait for local generation before loading a text model.")
+                raise media.MediaBusyError("Wait for local generation before loading a text model.")
             if not _local_agent_creation_lock.acquire(blocking=False):
                 raise LocalModelBusyError(_local_agent_loading_model_id)
             try:
@@ -627,8 +627,16 @@ def stream_chat_events(
     try:
         with media.text_turn(resolve_agent_type(params.agent_type) in _LOCAL_AGENT_TYPES):
             yield from _stream_chat_events(params, chat_id, yield_approval_wait=yield_approval_wait)
-    except RuntimeError as exc:
-        yield ChatStreamEvent("error", {"code": "chat_backend_error", "message": str(exc)})
+    except media.MediaBusyError:
+        yield ChatStreamEvent(
+            "error",
+            {
+                "code": "chat_backend_error",
+                "message": "Local media is using the GPU. Wait or cancel generation.",
+                "chat_id": chat_id,
+            },
+        )
+        yield ChatStreamEvent("done", {"run_id": None, "chat_id": chat_id})
 
 
 def _stream_chat_events(
@@ -1201,6 +1209,10 @@ def create_app(
     )
 
     from app.services.privacy_policy import PrivacyPolicyError
+
+    @app.exception_handler(media.MediaBusyError)
+    async def media_busy_handler(_request, exc: media.MediaBusyError):
+        return JSONResponse(status_code=409, content={"code": "media_busy", "detail": str(exc)})
 
     @app.exception_handler(PrivacyPolicyError)
     async def privacy_policy_error_handler(_request, exc: PrivacyPolicyError):

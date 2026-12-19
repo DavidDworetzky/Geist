@@ -1,8 +1,11 @@
 """Workspace-scoped local generation, independent from the general job worker."""
 
 import contextlib
+import errno
 import hashlib
 import json
+import logging
+import re
 import secrets
 import shutil
 import sys
@@ -12,14 +15,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import defer
 
 from agents.models.chat_result import WorkArtifact
-from app.models.database.chat_session import ChatSession
+from app.models.database.chat_session import ChatSession, lock_chat_for_append
 from app.models.database.database import SessionLocal
 from app.models.database.media import MediaJob
 from app.models.database.user_settings import get_user_settings
 from app.services import media_runtime as native
+from app.services.privacy_policy import get_workspace_privacy_mode
 
 
 ACTIVE = ("waiting_for_device", "loading", "generating", "encoding")
@@ -38,6 +43,10 @@ _rendering = False
 _share_text = False
 
 
+class MediaBusyError(RuntimeError):
+    pass
+
+
 def rendering() -> bool:
     with _device:
         return _rendering
@@ -51,7 +60,7 @@ def text_turn(local: bool):
         return
     with _device:
         if _rendering and not _share_text:
-            raise RuntimeError("Local media is using the GPU. Wait or cancel generation.")
+            raise MediaBusyError("Local media is using the GPU. Wait or cancel generation.")
         _text_users += 1
     try:
         yield
@@ -68,14 +77,13 @@ def reserve_device(cancel: threading.Event):
         while _text_users:
             native.check(cancel)
             _device.wait(0.5)
+        native.check(cancel)
+        _share_text = native.has_text_headroom()
         _rendering = True
     try:
         from app.main import release_idle_text_for_media
 
-        if native.has_text_headroom():
-            with _device:
-                _share_text = True
-        else:
+        if not _share_text:
             release_idle_text_for_media()
         yield
     finally:
@@ -143,6 +151,7 @@ def install(model: str) -> None:
         state = _install[model] = {"installing": True, "received": 0}
 
     def run():
+        key = "manifest"
         total = 0
 
         def progress(done: int):
@@ -160,7 +169,11 @@ def install(model: str) -> None:
             pass
         except native.DeviceUnavailableError as exc:
             state["error"] = str(exc)
-        except Exception:
+        except Exception as exc:
+            # URLs, paths and prompts can appear in exception strings and native output.
+            logging.getLogger(__name__).error(
+                "Media install failed for %s at %s (%s)", model, key, type(exc).__name__
+            )
             state["error"] = (
                 "Download or verification failed. Check storage and network, then retry."
             )
@@ -181,8 +194,11 @@ def remove(model: str) -> None:
     with _lock, SessionLocal() as db:
         if (
             any(m.get("installing") for m in _install.values())
-            or db.query(MediaJob)
-            .filter(MediaJob.model == model, MediaJob.status.in_(PENDING))
+            or db.query(MediaJob.id)
+            .filter(
+                MediaJob.model == model,
+                (MediaJob.status.in_(PENDING) | MediaJob.id.in_(list(_cancel))),
+            )
             .first()
         ):
             raise ValueError("Finish or cancel pending work first")
@@ -204,7 +220,10 @@ def public(row: MediaJob, detail: bool = False) -> dict:
         "bytes": row.size,
     }
     if detail:
-        data["recipe"] = json.loads(row.recipe)
+        try:
+            data["recipe"] = json.loads(row.recipe)
+        except (ValueError, RecursionError):
+            data["recipe"] = None
     return data
 
 
@@ -248,6 +267,7 @@ def submit(
         row.chat_id = chat_id
         row.run_id = run_id
         if run_id is None:
+            local_only = get_workspace_privacy_mode(workspace_id=workspace) == "local_only"
             chat: ChatSession | None
             if chat_id is None:
                 chat = ChatSession(
@@ -256,14 +276,11 @@ def submit(
                 db.add(chat)
                 db.flush()
             else:
-                chat = (
-                    db.query(ChatSession)
-                    .filter_by(user_id=workspace, chat_session_id=chat_id)
-                    .with_for_update()
-                    .first()
-                )
+                chat = lock_chat_for_append(db, chat_id, workspace=workspace)
                 if not chat:
                     raise ValueError("Unknown chat")
+            if local_only:
+                chat.local_only_taint = True
             row.chat_id = chat.chat_session_id
             history = json.loads(chat.chat_history or "[]")
             # Never put a direct creation prompt in subsequent provider context.
@@ -280,7 +297,18 @@ def submit(
             chat.update_date = now
         db.add(row)
         data = public(row)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            winner = (
+                db.query(MediaJob).filter_by(user_id=workspace, request_key=request_key).first()
+            )
+            if not winner:
+                raise
+            if winner.request_hash != digest:
+                raise ValueError("Submission ID was already used") from None
+            return public(winner)
         start()
         _changed.set()
         return data
@@ -327,7 +355,12 @@ def _process(job_id: str, spec: dict, cancelled: threading.Event) -> None:
             stage("succeeded")
     except InterruptedError:
         stage("interrupted" if _stop.is_set() else "cancelled")
+    except TimeoutError:
+        stage("failed", "Native generation timed out. Try fewer steps or a shorter clip.")
     except Exception as exc:
+        logging.getLogger(__name__).error(
+            "Render %s failed for %s (%s)", job_id, spec.get("model"), type(exc).__name__
+        )
         stage(
             "failed",
             str(exc)
@@ -340,44 +373,94 @@ def _process(job_id: str, spec: dict, cancelled: threading.Event) -> None:
             _cancel.pop(job_id, None)
 
 
+def _claim_worker(lock) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def _consume() -> None:
     # The desktop server owns a single worker. A process lock also fences
     # recovery when multiple ASGI processes share the same local data root.
     with (native.root() / "worker.lock").open("a+b") as lock:
-        if sys.platform == "win32":
-            import msvcrt
-
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with _lock, SessionLocal() as db:
-            for row in db.query(MediaJob).filter(MediaJob.status.in_(ACTIVE)):
-                path = output(row.id)
-                if path.is_dir():
-                    row.status = "succeeded"
-                    row.size = sum(p.stat().st_size for p in path.iterdir())
-                else:
-                    row.status = "interrupted"
-                shutil.rmtree(path.with_suffix(".partial"), ignore_errors=True)
-            db.commit()
+        waiting = False
+        while True:
+            try:
+                _claim_worker(lock)
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EAGAIN, errno.EACCES, errno.EDEADLK}:
+                    raise
+                if not waiting:
+                    logging.getLogger(__name__).info("Another process owns the media queue")
+                    waiting = True
+                if _stop.wait(3):
+                    return
+        recovering = True
         while not _stop.is_set():
-            with _lock, SessionLocal() as db:
-                queued = db.scalar(
-                    select(MediaJob).filter_by(status="queued").order_by(MediaJob.created).limit(1)
-                )
-                if queued:
-                    job_id, spec = queued.id, json.loads(queued.recipe)
-                    queued.status = "waiting_for_device"
-                    cancelled = _cancel[job_id] = threading.Event()
-                    db.commit()
-            if queued:
-                _process(job_id, spec, cancelled)
+            try:
+                if recovering:
+                    _recover()
+                    recovering = False
+                if not _consume_next():
+                    _changed.wait(3)
+                    _changed.clear()
+            except Exception:
+                logging.getLogger(__name__).exception("Media worker error, retrying recovery")
+                recovering = True
+                _stop.wait(3)
+
+
+def _recover() -> None:
+    # The process lock excludes any live render under this asset root.
+    for partial in (native.root() / "assets").glob("*.partial"):
+        if re.fullmatch(r"[0-9a-f]{32}\.partial", partial.name) and not partial.is_symlink():
+            shutil.rmtree(partial, ignore_errors=True)
+    with _lock, SessionLocal() as db:
+        for row in (
+            db.query(MediaJob).options(defer(MediaJob.recipe)).filter(MediaJob.status.in_(ACTIVE))
+        ):
+            path = output(row.id)
+            if path.is_dir():
+                row.status = "succeeded"
+                row.size = sum(p.stat().st_size for p in path.iterdir())
             else:
-                _changed.wait(3)
-                _changed.clear()
+                row.status = "interrupted"
+        db.commit()
+
+
+def _consume_next() -> bool:
+    with _lock, SessionLocal() as db:
+        queued = db.scalar(
+            select(MediaJob)
+            .options(defer(MediaJob.recipe))
+            .filter_by(status="queued")
+            .order_by(MediaJob.created)
+            .limit(1)
+        )
+        if not queued:
+            return False
+        job_id = queued.id
+        try:
+            spec = json.loads(queued.recipe)
+            if not isinstance(spec, dict):
+                raise ValueError("Malformed recipe")
+        except (ValueError, RecursionError):
+            queued.status = "failed"
+            queued.error = "Unable to read the saved recipe. Check local storage."
+            db.commit()
+            return True
+        queued.status = "waiting_for_device"
+        db.commit()
+        cancelled = _cancel[job_id] = threading.Event()
+    _process(job_id, spec, cancelled)
+    return True
 
 
 def start() -> None:

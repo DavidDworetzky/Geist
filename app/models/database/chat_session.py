@@ -6,6 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy.orm import Session
 
 from app.models.database.database import Base, SessionLocal
 from app.models.database.encrypted_types import EncryptedString
@@ -102,6 +103,22 @@ def _serialize_chat_extension(value: Any) -> Any:
     return value
 
 
+def lock_chat_for_append(session: Session, chat_id: int, *, workspace: int | None = None):
+    """Read the transcript only after acquiring the writer lock until commit."""
+    connection = session.connection()
+    # SQLite ignores SELECT FOR UPDATE. In legacy transaction mode a SELECT
+    # leaves the underlying connection outside a transaction.
+    if (
+        connection.dialect.name == "sqlite"
+        and not connection.connection.driver_connection.in_transaction
+    ):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    query = session.query(ChatSession).filter_by(chat_session_id=chat_id)
+    if workspace is not None:
+        query = query.filter_by(user_id=workspace)
+    return query.with_for_update().populate_existing().first()
+
+
 def update_chat_history(
     new_user_message: str,
     new_ai_message: str | None,
@@ -126,7 +143,7 @@ def update_chat_history(
     with SessionLocal() as session:
         chat_session = None
         if session_id:
-            chat_session = session.query(ChatSession).filter_by(chat_session_id=session_id).first()
+            chat_session = lock_chat_for_append(session, session_id)
 
         if not session_id or not chat_session:
             from app.services.privacy_policy import get_workspace_privacy_mode

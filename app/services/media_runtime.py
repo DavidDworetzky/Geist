@@ -1,6 +1,7 @@
 """Native, one-shot diffusion and video encoding. No model code or network server."""
 
 import hashlib
+import logging
 import os
 import platform
 import re
@@ -51,6 +52,8 @@ class Prompt(BaseModel):
             return None
         if "\0" in value or (info.field_name == "prompt" and not value.strip()):
             raise ValueError("Invalid prompt")
+        if "<lora:" in value.lower():
+            raise ValueError("Native adapter directives are not allowed in prompts")
         return value.strip()
 
 
@@ -257,7 +260,8 @@ def has_text_headroom() -> bool:
             timeout=4,
             check=True,
         )
-        return int(result.stdout.strip()) >= 16 * 1024
+        devices = result.stdout.splitlines()
+        return len(devices) == 1 and int(devices[0]) >= 16 * 1024
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -323,6 +327,9 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
                 process.kill()
                 process.wait()
         if process.returncode:
+            logging.getLogger(__name__).error(
+                "Native media command %s exited with code %d", args[0], process.returncode
+            )
             raise RuntimeError(
                 f"{args[0]} failed ({process.returncode}). Check GPU memory and drivers."
             )
