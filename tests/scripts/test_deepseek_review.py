@@ -1078,6 +1078,124 @@ def test_run_agentic_review_caps_per_turn_calls_and_cumulative_tool_chars() -> N
     assert outcome.summary == "Bounded."
 
 
+def test_bare_git_repo_fetch_pr_uses_shallow_depth_when_merge_base_provided() -> None:
+    base_sha = "a" * 40
+    head_sha = "b" * 40
+    merge_base_sha = "c" * 40
+    seen_argvs: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_argvs.append(argv)
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+
+    with (
+        mock.patch.object(deepseek.subprocess, "run", side_effect=fake_run),
+        deepseek.BareGitRepo.fetch_pr(
+            repository="DavidDworetzky/Geist",
+            pull_number=467,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            base_ref="main",
+            github_token="ghs_tok",
+            merge_base_sha=merge_base_sha,
+        ) as repo,
+    ):
+        assert repo.diff_base_sha == merge_base_sha
+
+    fetch_cmds = [argv for argv in seen_argvs if "fetch" in argv]
+    assert len(fetch_cmds) == 1
+    assert "--depth" in fetch_cmds[0] and "1" in fetch_cmds[0]
+    assert merge_base_sha in fetch_cmds[0]
+    assert not any("merge-base" in argv for argv in seen_argvs)
+
+
+def test_parse_chat_turn_handles_malformed_choice_and_message_shapes() -> None:
+    for bad in (
+        {"choices": ["not-a-dict"]},
+        {"choices": [{"finish_reason": "stop", "message": "not-a-dict"}]},
+    ):
+        try:
+            deepseek.parse_chat_turn(bad)
+        except deepseek.ReviewError:
+            continue
+        raise AssertionError(f"expected ReviewError for {bad}")
+
+
+def test_execute_agent_tool_call_enforces_budgets_and_json_validation() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        state = deepseek._AgentLoopState(
+            max_tool_calls=2,
+            max_cumulative_tool_chars=500,
+            exploration_deadline=100.0,
+        )
+        out, counted = deepseek._execute_agent_tool_call(
+            repo=repo,
+            name="read_file",
+            args_str="{invalid",
+            executed_this_turn=0,
+            state=state,
+            clock=lambda: 10.0,
+        )
+        assert not counted and "invalid JSON" in out
+
+        out, counted = deepseek._execute_agent_tool_call(
+            repo=repo,
+            name="list_files",
+            args_str="[]",
+            executed_this_turn=0,
+            state=state,
+            clock=lambda: 10.0,
+        )
+        assert not counted and "JSON object" in out
+
+        out, counted = deepseek._execute_agent_tool_call(
+            repo=repo,
+            name="list_files",
+            args_str="{}",
+            executed_this_turn=0,
+            state=state,
+            clock=lambda: 10.0,
+        )
+        assert counted and "app/service.py" in out and state.tool_calls_used == 1
+
+        out, counted = deepseek._execute_agent_tool_call(
+            repo=repo,
+            name="list_files",
+            args_str="{}",
+            executed_this_turn=0,
+            state=state,
+            clock=lambda: 120.0,
+        )
+        assert not counted and "time budget" in out.lower()
+
+
+def test_run_review_with_fallback_catches_timeout_and_redacts_secrets() -> None:
+    files = [changed_file("app/service.py", status="modified")]
+
+    def timing_out_open_repo() -> Any:
+        raise subprocess.TimeoutExpired(cmd=["git", "ghs_secret_tok"], timeout=10)
+
+    outcome = deepseek.run_review_with_fallback(
+        {"number": 19, "title": "Timeout fallback"},
+        files,
+        enable_tools=True,
+        open_repo=timing_out_open_repo,
+        complete_turn=mock.Mock(),
+        fetch_source=lambda _: None,
+        complete_single_pass=mock.Mock(
+            return_value=({"summary": "Fallback after timeout.", "findings": []}, {"cost": 0.01})
+        ),
+        conventions="",
+        secrets=("ghs_secret_tok",),
+    )
+
+    assert outcome.summary == "Fallback after timeout."
+    assert outcome.mode == "single-pass (fallback)"
+    assert "ghs_secret_tok" not in outcome.fallback_reason
+    assert "[REDACTED]" in outcome.fallback_reason
+
+
 def test_run_review_with_fallback_preserves_billed_agentic_cost() -> None:
     with tempfile.TemporaryDirectory() as tmp_dir:
         repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
@@ -1587,6 +1705,7 @@ def test_main_runs_agentic_loop_when_full_shas_are_present() -> None:
                 "base": {"ref": "main", "sha": base_sha},
                 "head": {"ref": "feat", "sha": head_sha},
             },
+            {"merge_base_commit": {"sha": base_sha}},
             None,
         ]
         github.paginate.return_value = [
@@ -1622,8 +1741,9 @@ def test_main_runs_agentic_loop_when_full_shas_are_present() -> None:
             assert deepseek.main() == 0
 
     fetch_pr.assert_called_once()
+    assert fetch_pr.call_args.kwargs["merge_base_sha"] == base_sha
     chat_turn.assert_called_once()
-    review_call = github.request.call_args_list[1].args
+    review_call = github.request.call_args_list[2].args
     assert review_call[0:2] == ("POST", "/repos/o/r/pulls/15/reviews")
     assert review_call[2]["event"] == "COMMENT"
     assert "Mode: agentic (1 turn(s), 0 read-only tool call(s))." in review_call[2]["body"]

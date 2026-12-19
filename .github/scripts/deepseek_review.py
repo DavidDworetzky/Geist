@@ -746,6 +746,7 @@ class BareGitRepo:
         base_ref: str,
         github_token: str,
         server_url: str = "https://github.com",
+        merge_base_sha: str | None = None,
         renamed_from: dict[str, str] | None = None,
         secrets: tuple[str, ...] = (),
     ) -> BareGitRepo:
@@ -754,6 +755,11 @@ class BareGitRepo:
             raise ReviewError(f"Invalid repository name: {repository}")
         if not SHA_PATTERN.match(base_sha) or not SHA_PATTERN.match(head_sha):
             raise ReviewError("Pull request base/head SHA is not a full 40-character commit SHA")
+        valid_merge_base = (
+            merge_base_sha
+            if isinstance(merge_base_sha, str) and SHA_PATTERN.match(merge_base_sha)
+            else None
+        )
         parsed_server = urllib.parse.urlparse(server_url)
         if parsed_server.scheme not in {"http", "https"} or not parsed_server.netloc:
             raise ReviewError(f"Unsupported GitHub server URL: {server_url}")
@@ -766,13 +772,12 @@ class BareGitRepo:
         temp_dir = tempfile.TemporaryDirectory(prefix="geist-pr-git-", dir=base_temp)
         git_dir = os.path.join(temp_dir.name, "repo.git")
         try:
-            init_proc = subprocess.run(  # nosec B603 - argv-only git init
+            init_proc = cls._run_setup_cmd(
                 [git_binary, "init", "--bare", "--quiet", git_dir],
-                capture_output=True,
-                text=True,
                 timeout=GIT_TOOL_TIMEOUT_SECONDS,
                 env=_clean_git_env(),
-                check=False,
+                secrets=all_secrets,
+                label="git init --bare",
             )
             if init_proc.returncode != 0:
                 detail = redact_secrets(init_proc.stderr.strip(), all_secrets)[:300]
@@ -800,53 +805,67 @@ class BareGitRepo:
                     fetch_extra[proxy_var] = os.environ[proxy_var]
             fetch_env = _clean_git_env(extra=fetch_extra)
 
-            refspecs = [f"refs/pull/{pull_number}/head:refs/review/pr-head"]
-            if base_ref and SAFE_BRANCH_REF_PATTERN.match(base_ref) and ".." not in base_ref:
-                refspecs.append(f"refs/heads/{base_ref}:refs/review/pr-base")
-
-            try:
-                cls._run_fetch(git_binary, git_dir, remote_url, refspecs, fetch_env, all_secrets)
-            except ReviewError:
-                if len(refspecs) == 1:
-                    raise
-                cls._run_fetch(
-                    git_binary,
-                    git_dir,
-                    remote_url,
-                    [f"refs/pull/{pull_number}/head:refs/review/pr-head", base_sha],
-                    fetch_env,
-                    all_secrets,
+            if valid_merge_base:
+                cls._fetch_shallow_pair(
+                    git_binary=git_binary,
+                    git_dir=git_dir,
+                    remote_url=remote_url,
+                    pull_number=pull_number,
+                    merge_base_sha=valid_merge_base,
+                    head_sha=head_sha,
+                    fetch_env=fetch_env,
+                    secrets=all_secrets,
                 )
+                diff_base_sha = valid_merge_base
+                required_base = valid_merge_base
+            else:
+                refspecs = [f"refs/pull/{pull_number}/head:refs/review/pr-head"]
+                if base_ref and SAFE_BRANCH_REF_PATTERN.match(base_ref) and ".." not in base_ref:
+                    refspecs.append(f"refs/heads/{base_ref}:refs/review/pr-base")
+                try:
+                    cls._run_fetch(
+                        git_binary, git_dir, remote_url, refspecs, fetch_env, all_secrets
+                    )
+                except ReviewError:
+                    if len(refspecs) == 1:
+                        raise
+                    cls._run_fetch(
+                        git_binary,
+                        git_dir,
+                        remote_url,
+                        [f"refs/pull/{pull_number}/head:refs/review/pr-head", base_sha],
+                        fetch_env,
+                        all_secrets,
+                    )
+                missing = [
+                    sha
+                    for sha in (base_sha, head_sha)
+                    if not cls._has_commit(git_binary, git_dir, sha, all_secrets)
+                ]
+                if missing:
+                    cls._run_fetch(git_binary, git_dir, remote_url, missing, fetch_env, all_secrets)
+                merge_base_proc = cls._run_setup_cmd(
+                    [git_binary, *_git_hardening_args(git_dir), "merge-base", base_sha, head_sha],
+                    timeout=GIT_TOOL_TIMEOUT_SECONDS,
+                    env=_clean_git_env(),
+                    secrets=all_secrets,
+                    label="git merge-base",
+                )
+                candidate_base = merge_base_proc.stdout.strip()
+                diff_base_sha = (
+                    candidate_base
+                    if merge_base_proc.returncode == 0 and SHA_PATTERN.match(candidate_base)
+                    else base_sha
+                )
+                required_base = base_sha
 
-            missing = [
-                sha
-                for sha in (base_sha, head_sha)
-                if not cls._has_commit(git_binary, git_dir, sha)
-            ]
-            if missing:
-                cls._run_fetch(git_binary, git_dir, remote_url, missing, fetch_env, all_secrets)
-
-            for label, sha in (("base", base_sha), ("head", head_sha)):
-                if not cls._has_commit(git_binary, git_dir, sha):
+            for label, sha in (("base", required_base), ("head", head_sha)):
+                if not cls._has_commit(git_binary, git_dir, sha, all_secrets):
                     raise ReviewError(f"Fetched bare repo is missing {label} commit {sha[:12]}")
 
-            merge_base_proc = subprocess.run(  # nosec B603 - argv-only read-only git merge-base
-                [git_binary, *_git_hardening_args(git_dir), "merge-base", base_sha, head_sha],
-                capture_output=True,
-                text=True,
-                timeout=GIT_TOOL_TIMEOUT_SECONDS,
-                env=_clean_git_env(),
-                check=False,
-            )
-            candidate_base = merge_base_proc.stdout.strip()
-            diff_base_sha = (
-                candidate_base
-                if merge_base_proc.returncode == 0 and SHA_PATTERN.match(candidate_base)
-                else base_sha
-            )
             return cls(
                 git_dir=git_dir,
-                base_sha=base_sha,
+                base_sha=required_base,
                 head_sha=head_sha,
                 diff_base_sha=diff_base_sha,
                 renamed_from=renamed_from,
@@ -857,42 +876,102 @@ class BareGitRepo:
             temp_dir.cleanup()
             raise
 
+    @classmethod
+    def _fetch_shallow_pair(
+        cls,
+        *,
+        git_binary: str,
+        git_dir: str,
+        remote_url: str,
+        pull_number: int,
+        merge_base_sha: str,
+        head_sha: str,
+        fetch_env: dict[str, str],
+        secrets: tuple[str, ...],
+    ) -> None:
+        """Fetch only the merge-base and PR head trees at depth 1."""
+        cls._run_fetch(
+            git_binary,
+            git_dir,
+            remote_url,
+            [merge_base_sha, f"refs/pull/{pull_number}/head:refs/review/pr-head"],
+            fetch_env,
+            secrets,
+            depth=1,
+        )
+        missing = [
+            sha
+            for sha in (merge_base_sha, head_sha)
+            if not cls._has_commit(git_binary, git_dir, sha, secrets)
+        ]
+        if missing:
+            cls._run_fetch(
+                git_binary, git_dir, remote_url, missing, fetch_env, secrets, depth=1
+            )
+
     @staticmethod
+    def _run_setup_cmd(
+        argv: list[str],
+        *,
+        timeout: int,
+        env: dict[str, str],
+        secrets: tuple[str, ...],
+        label: str,
+    ) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(  # nosec B603 - argv-only git setup invocation
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise ReviewError(f"{label} timed out after {timeout}s") from error
+        except OSError as error:
+            detail = redact_secrets(str(error), secrets)[:300]
+            raise ReviewError(f"{label} failed: {detail}") from error
+
+    @classmethod
     def _run_fetch(
+        cls,
         git_binary: str,
         git_dir: str,
         remote_url: str,
         refspecs: list[str],
         env: dict[str, str],
         secrets: tuple[str, ...],
+        *,
+        depth: int | None = None,
     ) -> None:
-        try:
-            proc = subprocess.run(  # nosec B603 - argv-only git fetch
-                [
-                    git_binary,
-                    *_git_hardening_args(git_dir),
-                    "fetch",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "--quiet",
-                    remote_url,
-                    *refspecs,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=GIT_FETCH_TIMEOUT_SECONDS,
-                env=env,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise ReviewError(f"git fetch timed out after {GIT_FETCH_TIMEOUT_SECONDS}s") from error
+        argv = [
+            git_binary,
+            *_git_hardening_args(git_dir),
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--quiet",
+        ]
+        if depth is not None:
+            argv.extend(["--depth", str(depth)])
+        argv.extend([remote_url, *refspecs])
+        proc = cls._run_setup_cmd(
+            argv,
+            timeout=GIT_FETCH_TIMEOUT_SECONDS,
+            env=env,
+            secrets=secrets,
+            label="git fetch",
+        )
         if proc.returncode != 0:
             detail = redact_secrets(proc.stderr.strip(), secrets)[:300]
             raise ReviewError(f"git fetch failed: {detail}")
 
-    @staticmethod
-    def _has_commit(git_binary: str, git_dir: str, sha: str) -> bool:
-        proc = subprocess.run(  # nosec B603 - argv-only read-only git rev-parse
+    @classmethod
+    def _has_commit(
+        cls, git_binary: str, git_dir: str, sha: str, secrets: tuple[str, ...] = ()
+    ) -> bool:
+        proc = cls._run_setup_cmd(
             [
                 git_binary,
                 *_git_hardening_args(git_dir),
@@ -901,11 +980,10 @@ class BareGitRepo:
                 "--quiet",
                 f"{sha}^{{commit}}",
             ],
-            capture_output=True,
-            text=True,
             timeout=GIT_TOOL_TIMEOUT_SECONDS,
             env=_clean_git_env(),
-            check=False,
+            secrets=secrets,
+            label="git rev-parse",
         )
         return proc.returncode == 0
 
@@ -1764,12 +1842,16 @@ def parse_review_response(response: Any) -> tuple[dict[str, Any], dict[str, Any]
     if response.get("error"):
         raise ReviewError(f"OpenRouter error: {str(response['error'])[:300]}", usage=usage)
     choices = response.get("choices") or []
-    if not choices:
+    if not isinstance(choices, list) or not choices:
         raise ReviewError("OpenRouter returned no choices", usage=usage)
     choice = choices[0]
+    if not isinstance(choice, dict):
+        raise ReviewError("OpenRouter returned a malformed choice", usage=usage)
     if choice.get("finish_reason") == "length":
         raise ReviewError("the model hit its output-token limit before finishing", usage=usage)
-    content = (choice.get("message") or {}).get("content")
+    raw_message = choice.get("message")
+    message = raw_message if isinstance(raw_message, dict) else {}
+    content = message.get("content")
     if not isinstance(content, str) or not content.strip():
         raise ReviewError("the model returned no review content", usage=usage)
     try:
@@ -1790,13 +1872,20 @@ def parse_chat_turn(response: Any) -> ParsedTurn:
     if response.get("error"):
         raise ReviewError(f"OpenRouter error: {str(response['error'])[:300]}", usage=usage)
     choices = response.get("choices") or []
-    if not choices:
+    if not isinstance(choices, list) or not choices:
         raise ReviewError("OpenRouter returned no choices", usage=usage)
     choice = choices[0]
+    if not isinstance(choice, dict):
+        raise ReviewError("OpenRouter returned a malformed choice", usage=usage)
     finish_reason = str(choice.get("finish_reason") or "")
-    message = choice.get("message") or {}
+    raw_message = choice.get("message")
+    message = raw_message if isinstance(raw_message, dict) else {}
     raw_calls = message.get("tool_calls") or []
-    tool_calls = [call for call in raw_calls if isinstance(call, dict)]
+    tool_calls = (
+        [call for call in raw_calls if isinstance(call, dict)]
+        if isinstance(raw_calls, list)
+        else []
+    )
     content = message.get("content")
     text = content if isinstance(content, str) else ""
     if finish_reason == "length":
@@ -2013,6 +2102,74 @@ def _normalize_tool_call_record(call: dict[str, Any], fallback_index: int) -> tu
     return call_id, name, args_str
 
 
+@dataclass
+class _AgentLoopState:
+    max_tool_calls: int
+    max_cumulative_tool_chars: int
+    exploration_deadline: float
+    tool_calls_used: int = 0
+    cumulative_tool_chars: int = 0
+    call_counts: dict[tuple[str, str], int] = field(default_factory=dict)
+
+
+def _execute_agent_tool_call(
+    *,
+    repo: BareGitRepo,
+    name: str,
+    args_str: str,
+    executed_this_turn: int,
+    state: _AgentLoopState,
+    clock: Callable[[], float],
+) -> tuple[str, bool]:
+    """Run one bounded tool call and return (output_text, counted_as_useful)."""
+    if executed_this_turn >= MAX_TOOL_CALLS_PER_TURN:
+        return (
+            f"Tool budget notice: at most {MAX_TOOL_CALLS_PER_TURN} tool calls may run per turn.",
+            False,
+        )
+    if state.tool_calls_used >= state.max_tool_calls:
+        return (
+            f"Tool budget exhausted ({state.max_tool_calls} calls). "
+            "Conclude and emit the final review.",
+            False,
+        )
+    if state.cumulative_tool_chars >= state.max_cumulative_tool_chars:
+        return (
+            "Tool output character budget exhausted. Conclude and emit the final review.",
+            False,
+        )
+    if clock() >= state.exploration_deadline:
+        return "Exploration time budget reached. Conclude and emit the final review.", False
+
+    try:
+        parsed_args = json.loads(args_str) if args_str.strip() else {}
+    except json.JSONDecodeError as error:
+        return f"Tool error: invalid JSON arguments: {error}", False
+    if not isinstance(parsed_args, dict):
+        return "Tool error: tool arguments must be a JSON object.", False
+
+    key = (name, json.dumps(parsed_args, sort_keys=True))
+    state.call_counts[key] = state.call_counts.get(key, 0) + 1
+    if state.call_counts[key] > MAX_REPEAT_TOOL_CALLS:
+        return (
+            "Tool notice: this exact call was already executed earlier; "
+            "use the previous result or inspect a different location.",
+            False,
+        )
+
+    state.tool_calls_used += 1
+    raw_output = repo.execute_tool(name, parsed_args)
+    remaining_chars = state.max_cumulative_tool_chars - state.cumulative_tool_chars
+    if len(raw_output) > remaining_chars:
+        suffix = "\n... (cumulative tool output budget reached)"
+        cut = max(0, remaining_chars - len(suffix))
+        output = raw_output[:cut].rstrip() + suffix
+    else:
+        output = raw_output
+    state.cumulative_tool_chars += len(output)
+    return output, True
+
+
 def run_agentic_review(
     pull_request: dict[str, Any],
     files: list[dict[str, Any]],
@@ -2049,18 +2206,20 @@ def run_agentic_review(
     deadline = clock() + wall_clock_seconds
     reserve = min(finalization_reserve_seconds, wall_clock_seconds * 0.4)
     exploration_limit = max(1, max_turns - 1)
+    state = _AgentLoopState(
+        max_tool_calls=max_tool_calls,
+        max_cumulative_tool_chars=max_cumulative_tool_chars,
+        exploration_deadline=deadline - reserve,
+    )
 
     usage = Usage()
     turns_used = 0
-    tool_calls_used = 0
-    cumulative_tool_chars = 0
-    call_counts: dict[tuple[str, str], int] = {}
     consecutive_stalled_turns = 0
     final_review: dict[str, Any] | None = None
 
     try:
         while turns_used < exploration_limit:
-            remaining_for_exploration = (deadline - reserve) - clock()
+            remaining_for_exploration = state.exploration_deadline - clock()
             if remaining_for_exploration <= 0:
                 break
             turn = complete_turn(
@@ -2101,70 +2260,25 @@ def run_agentic_review(
             messages.append(assistant_message)
 
             executed_this_turn = 0
-            useful_this_turn = 0
             for call_id, name, args_str in unpacked:
-                output: str
-                if executed_this_turn >= MAX_TOOL_CALLS_PER_TURN:
-                    output = (
-                        f"Tool budget notice: at most {MAX_TOOL_CALLS_PER_TURN} tool calls "
-                        "may run per turn."
-                    )
-                elif tool_calls_used >= max_tool_calls:
-                    output = (
-                        f"Tool budget exhausted ({max_tool_calls} calls). "
-                        "Conclude and emit the final review."
-                    )
-                elif cumulative_tool_chars >= max_cumulative_tool_chars:
-                    output = (
-                        "Tool output character budget exhausted. "
-                        "Conclude and emit the final review."
-                    )
-                elif clock() >= deadline - reserve:
-                    output = (
-                        "Exploration time budget reached. Conclude and emit the final review."
-                    )
-                else:
-                    try:
-                        parsed_args = json.loads(args_str) if args_str.strip() else {}
-                    except json.JSONDecodeError as error:
-                        parsed_args = None
-                        output = f"Tool error: invalid JSON arguments: {error}"
-                    if parsed_args is not None and not isinstance(parsed_args, dict):
-                        output = "Tool error: tool arguments must be a JSON object."
-                        parsed_args = None
-                    if parsed_args is not None:
-                        canonical = json.dumps(parsed_args, sort_keys=True)
-                        key = (name, canonical)
-                        call_counts[key] = call_counts.get(key, 0) + 1
-                        if call_counts[key] > MAX_REPEAT_TOOL_CALLS:
-                            output = (
-                                "Tool notice: this exact call was already executed earlier; "
-                                "use the previous result or inspect a different location."
-                            )
-                        else:
-                            tool_calls_used += 1
-                            executed_this_turn += 1
-                            useful_this_turn += 1
-                            raw_output = repo.execute_tool(name, parsed_args)
-                            remaining_chars = max_cumulative_tool_chars - cumulative_tool_chars
-                            if len(raw_output) > remaining_chars:
-                                suffix = "\n... (cumulative tool output budget reached)"
-                                cut = max(0, remaining_chars - len(suffix))
-                                output = raw_output[:cut].rstrip() + suffix
-                            else:
-                                output = raw_output
-                            cumulative_tool_chars += len(output)
-
+                output, counted = _execute_agent_tool_call(
+                    repo=repo,
+                    name=name,
+                    args_str=args_str,
+                    executed_this_turn=executed_this_turn,
+                    state=state,
+                    clock=clock,
+                )
+                if counted:
+                    executed_this_turn += 1
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
 
-            if useful_this_turn == 0:
-                consecutive_stalled_turns += 1
-            else:
-                consecutive_stalled_turns = 0
-
+            consecutive_stalled_turns = (
+                consecutive_stalled_turns + 1 if executed_this_turn == 0 else 0
+            )
             if (
-                tool_calls_used >= max_tool_calls
-                or cumulative_tool_chars >= max_cumulative_tool_chars
+                state.tool_calls_used >= state.max_tool_calls
+                or state.cumulative_tool_chars >= state.max_cumulative_tool_chars
                 or consecutive_stalled_turns >= MAX_CONSECUTIVE_STALLED_TURNS
             ):
                 break
@@ -2213,7 +2327,7 @@ def run_agentic_review(
         usage=usage,
         mode="agentic",
         turns=turns_used,
-        tool_calls=tool_calls_used,
+        tool_calls=state.tool_calls_used,
     )
 
 
@@ -2293,6 +2407,7 @@ def run_review_with_fallback(
     fetch_source: Callable[[str], str | None],
     complete_single_pass: Callable[[list[dict[str, str]]], tuple[dict[str, Any], dict[str, Any]]],
     conventions: str,
+    secrets: tuple[str, ...] = (),
 ) -> ReviewOutcome:
     """Run the agentic tool loop when enabled and available, falling back to single-pass."""
     prior_usage = Usage()
@@ -2307,12 +2422,13 @@ def run_review_with_fallback(
                     complete_turn=complete_turn,
                     conventions=conventions,
                 )
-        except ReviewError as error:
-            if error.accumulated_usage is not None:
-                prior_usage.merge(error.accumulated_usage)
-            elif error.usage:
-                prior_usage.add(error.usage)
-            fallback_reason = str(error)[:200]
+        except Exception as error:
+            if isinstance(error, ReviewError):
+                if error.accumulated_usage is not None:
+                    prior_usage.merge(error.accumulated_usage)
+                elif error.usage:
+                    prior_usage.add(error.usage)
+            fallback_reason = redact_secrets(str(error), secrets)[:200]
             print(
                 f"::warning::Agentic DeepSeek review unavailable ({fallback_reason}); "
                 "falling back to single-pass review."
@@ -2499,6 +2615,25 @@ def publish_review(
         )
 
 
+def resolve_merge_base(
+    github: GitHubClient, repository: str, base_sha: str, head_sha: str
+) -> str | None:
+    """Return the PR's merge-base SHA from GitHub's compare API so git fetch can stay shallow."""
+    try:
+        data = github.request(
+            "GET", f"/repos/{repository}/compare/{base_sha}...{head_sha}?per_page=1"
+        )
+    except ReviewError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    merge_base = data.get("merge_base_commit")
+    if not isinstance(merge_base, dict):
+        return None
+    sha = merge_base.get("sha")
+    return sha if isinstance(sha, str) and SHA_PATTERN.match(sha) else None
+
+
 def write_step_summary(text: str) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
@@ -2591,6 +2726,7 @@ def main() -> int:
     if enable_tools and SHA_PATTERN.match(base_sha) and SHA_PATTERN.match(head_sha):
 
         def _open_repo() -> BareGitRepo:
+            merge_base_sha = resolve_merge_base(github, repository, base_sha, head_sha)
             return BareGitRepo.fetch_pr(
                 repository=repository,
                 pull_number=pull_number,
@@ -2599,6 +2735,7 @@ def main() -> int:
                 base_ref=base_ref,
                 github_token=github_token,
                 server_url=server_url,
+                merge_base_sha=merge_base_sha,
                 renamed_from=renamed_from,
                 secrets=secrets,
             )
@@ -2632,6 +2769,7 @@ def main() -> int:
             fetch_source=fetch_source,
             complete_single_pass=complete_single_pass,
             conventions=read_conventions(),
+            secrets=secrets,
         )
     except ReviewError as error:
         safe_error = redact_secrets(str(error), secrets)
