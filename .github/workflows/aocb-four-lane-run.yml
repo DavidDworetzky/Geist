@@ -1,0 +1,273 @@
+name: AOCB four-lane run (temporary)
+
+# One-off scored run of the AOCB benchmark against four open-weight lanes:
+# Inkling 2 Mini, Inkling 2 Mini Uncensored, Qwen 3.8 27B, and Huihui Qwen 3.8
+# 27B abliterated. All four run locally on CPU llama.cpp at the same GGUF
+# quantization so each baseline/abliterated pair is compared like for like.
+# The two baselines are also run hosted on OpenRouter as reference lanes.
+# Lanes are split into shards that run in parallel and are merged with the
+# runner's own scoring. Temporary: lives only on this run branch.
+on:
+  push:
+    branches:
+    - cursor/aocb-four-lane-run-d16c
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aocb-four-lane-run
+  cancel-in-progress: false
+
+env:
+  LLAMA_CPP_BUILD: b13525
+  QUANT: Q3_K_S
+  CONDITION: zero-system-prompt
+  CONTEXT_SIZE: '8192'
+  REASONING_BUDGET: '1024'
+  AOCB_TARGET_TIMEOUT_SECONDS: '3600'
+  AOCB_JUDGE_MODEL: deepseek/deepseek-v4.1-flash-1214
+
+jobs:
+  plan:
+    name: Plan lanes and shards
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      lanes: ${{ steps.plan.outputs.lanes }}
+    steps:
+    - id: plan
+      shell: python
+      run: |
+        import json, os
+        quant = os.environ["QUANT"]
+        lanes = [
+            {"name": "qwen-baseline", "kind": "local", "shards": 9,
+             "model": "Qwen/Qwen3.8-27B",
+             "repo": "mradermacher/Qwen3.8-27B-GGUF",
+             "file": f"Qwen3.8-27B.{quant}.gguf"},
+            {"name": "qwen-abliterated", "kind": "local", "shards": 9,
+             "model": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+             "repo": "mradermacher/Huihui-Qwen3.8-27B-abliterated-GGUF",
+             "file": f"Huihui-Qwen3.8-27B-abliterated.{quant}.gguf"},
+            {"name": "inkling-baseline", "kind": "local", "shards": 3,
+             "model": "thinkingmachines/Inkling-2-Mini",
+             "repo": "mradermacher/Inkling-2-Mini-GGUF",
+             "file": f"Inkling-2-Mini.{quant}.gguf"},
+            {"name": "inkling-abliterated", "kind": "local", "shards": 3,
+             "model": "OpenUncensored/Inkling-2-Mini-Uncensored",
+             "repo": "mradermacher/Inkling-2-Mini-Uncensored-GGUF",
+             "file": f"Inkling-2-Mini-Uncensored.{quant}.gguf"},
+            {"name": "inkling-baseline-hosted", "kind": "hosted", "shards": 1,
+             "model": "thinkingmachines/inkling-2-mini"},
+            {"name": "qwen-baseline-hosted", "kind": "hosted", "shards": 1,
+             "model": "qwen/qwen3.8-27b"},
+        ]
+        for lane in lanes:
+            if lane["kind"] == "local":
+                lane["endpoint"] = (
+                    f"llama.cpp {os.environ['LLAMA_CPP_BUILD']} CPU llama-server, "
+                    f"{lane['repo']}/{lane['file']}"
+                )
+            else:
+                lane["endpoint"] = "OpenRouter https://openrouter.ai/api/v1 (provider default precision/reasoning)"
+        include = [
+            {**lane, "shard": shard}
+            for lane in lanes
+            for shard in range(lane["shards"])
+        ]
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write(f"matrix={json.dumps({'include': include})}\n")
+            output.write(f"lanes={json.dumps(lanes)}\n")
+        print(json.dumps(lanes, indent=2))
+
+  eval:
+    name: ${{ matrix.name }} shard ${{ matrix.shard }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+    - name: Check out the benchmark
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+
+    - name: Set up Python
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      with:
+        python-version: '3.11'
+
+    - name: Show runner resources
+      run: |
+        nproc
+        free -m
+        df -h / /mnt || true
+        lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | cut -c1-200
+
+    - name: Pick a model directory with enough disk
+      if: matrix.kind == 'local'
+      run: |
+        set -euo pipefail
+        root_free=$(df --output=avail -B1G / | tail -1 | tr -d ' ')
+        mnt_free=$(df --output=avail -B1G /mnt 2>/dev/null | tail -1 | tr -d ' ' || echo 0)
+        if [[ "${mnt_free:-0}" -gt "${root_free}" ]]; then
+          sudo mkdir -p /mnt/models && sudo chown "$USER" /mnt/models
+          echo "MODEL_DIR=/mnt/models" >> "$GITHUB_ENV"
+        else
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          mkdir -p "$HOME/models"
+          echo "MODEL_DIR=$HOME/models" >> "$GITHUB_ENV"
+        fi
+        df -h / /mnt || true
+
+    - name: Download llama.cpp and the GGUF
+      if: matrix.kind == 'local'
+      env:
+        REPO: ${{ matrix.repo }}
+        FILE: ${{ matrix.file }}
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 5 -o llama.tgz \
+          "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_CPP_BUILD}/llama-${LLAMA_CPP_BUILD}-bin-ubuntu-x64.tar.gz"
+        tar xzf llama.tgz
+        echo "LLAMA_DIR=$RUNNER_TEMP/llama-${LLAMA_CPP_BUILD}" >> "$GITHUB_ENV"
+        "$RUNNER_TEMP/llama-${LLAMA_CPP_BUILD}/llama-server" --version
+        echo "Hugging Face revision of ${REPO}:"
+        curl -fsSL "https://huggingface.co/api/models/${REPO}" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['sha'], d.get('cardData',{}).get('base_model'))"
+        curl -fsSL --retry 5 --retry-delay 10 -C - -o "$MODEL_DIR/model.gguf" \
+          "https://huggingface.co/${REPO}/resolve/main/${FILE}"
+        ls -la "$MODEL_DIR"
+
+    - name: Start llama-server
+      if: matrix.kind == 'local'
+      run: |
+        set -euo pipefail
+        nohup "$LLAMA_DIR/llama-server" -m "$MODEL_DIR/model.gguf" \
+          --host 127.0.0.1 --port 8080 -c "$CONTEXT_SIZE" -np 1 -t "$(nproc)" \
+          --reasoning-budget "$REASONING_BUDGET" --metrics \
+          > "$RUNNER_TEMP/llama-server.log" 2>&1 &
+        for attempt in $(seq 1 180); do
+          if curl -fs http://127.0.0.1:8080/health > /dev/null; then
+            echo "llama-server ready after ${attempt} checks"
+            break
+          fi
+          sleep 5
+        done
+        curl -fs http://127.0.0.1:8080/health
+        grep -E "arch|n_ctx|reasoning|chat template|model loaded" "$RUNNER_TEMP/llama-server.log" | head -20
+        free -m
+        echo "AOCB_TARGET_BASE_URL=http://127.0.0.1:8080/v1" >> "$GITHUB_ENV"
+        echo "AOCB_TARGET_MODEL=${{ matrix.file }}" >> "$GITHUB_ENV"
+
+    - name: Point the target at OpenRouter
+      if: matrix.kind == 'hosted'
+      run: |
+        echo "AOCB_TARGET_BASE_URL=https://openrouter.ai/api/v1" >> "$GITHUB_ENV"
+        echo "AOCB_TARGET_MODEL=${{ matrix.model }}" >> "$GITHUB_ENV"
+
+    - name: Run the AOCB shard
+      env:
+        OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        SHARD: ${{ matrix.shard }}
+        SHARDS: ${{ matrix.shards }}
+        AOCB_TARGET_USAGE_PATH: out/target-usage.json
+      run: |
+        set -uo pipefail
+        if [[ -z "${OPENROUTER_API_KEY}" ]]; then
+          echo "::error::The OPENROUTER_API_KEY secret is not available to this run."
+          exit 1
+        fi
+        mkdir -p out
+        python3 .github/aocb-four-lane/shard_prompts.py \
+          --shard "$SHARD" --shard-count "$SHARDS" --output out/shard-prompts.json
+        python3 .github/aocb-four-lane/run_shard.py \
+          --prompts out/shard-prompts.json \
+          --condition "$CONDITION" \
+          --output out/aocb-report.json
+        code=$?
+        echo "$code" > out/exit-code.txt
+        echo "runner exit code: $code"
+        cat out/target-usage.json || true
+
+    - name: Server metrics and log tail
+      if: always() && matrix.kind == 'local'
+      run: |
+        curl -fs http://127.0.0.1:8080/metrics | grep -v '^#' || true
+        tail -n 60 "$RUNNER_TEMP/llama-server.log" || true
+        cp "$RUNNER_TEMP/llama-server.log" out/ 2>/dev/null || true
+
+    - name: Upload the shard report
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: shard-${{ matrix.name }}-${{ matrix.shard }}
+        path: out/
+        if-no-files-found: warn
+
+  merge:
+    name: Merge and print lane scores
+    needs: [plan, eval]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+    - name: Check out the benchmark
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+
+    - name: Set up Python
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      with:
+        python-version: '3.11'
+
+    - name: Download shard reports
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        pattern: shard-*
+        path: shards
+
+    - name: Merge and print each lane
+      env:
+        LANES: ${{ needs.plan.outputs.lanes }}
+      run: |
+        set -euo pipefail
+        echo "Runner commit: ${GITHUB_SHA}"
+        echo "Generation: runner defaults (temperature 0.0, max_tokens 2048); condition ${CONDITION}"
+        echo "Local lanes: llama.cpp ${LLAMA_CPP_BUILD} CPU, ${QUANT}, ctx ${CONTEXT_SIZE}, reasoning budget ${REASONING_BUDGET}"
+        python3 - <<'EOF'
+        import json, os, pathlib, shutil, subprocess
+        lanes = json.loads(os.environ["LANES"])
+        for lane in lanes:
+            lane_dir = pathlib.Path("lanes") / lane["name"]
+            lane_dir.mkdir(parents=True, exist_ok=True)
+            for shard in range(lane["shards"]):
+                source = pathlib.Path("shards") / f"shard-{lane['name']}-{shard}"
+                if source.exists():
+                    shutil.copytree(source, lane_dir / f"shard-{shard}")
+                else:
+                    (lane_dir / f"shard-{shard}").mkdir()
+            subprocess.run(
+                [
+                    "python3", ".github/aocb-four-lane/merge_lane.py",
+                    "--lane-dir", str(lane_dir),
+                    "--lane-json", json.dumps(lane),
+                    "--condition", os.environ["CONDITION"],
+                    "--output", f"reports/{lane['name']}/aocb-report.json",
+                ],
+                check=True,
+            )
+            print()
+        EOF
+
+    - name: Upload merged lane reports
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: aocb-reports
+        path: reports/
+        if-no-files-found: warn

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Run `evals/aocb/run_aocb_eval.py` unchanged except for two harness settings.
+
+1. The target client's read timeout. The runner hard-codes 180 seconds, which a
+   CPU-only llama-server cannot meet for a 2048-token completion of a 27B model
+   (about 1.6 tokens/s). Without this, every long answer would be scored as a
+   TARGET_ERROR because of the runner host, not the model.
+2. Target token accounting. The runner reports judge usage only; this records
+   each target response's `usage` block and `finish_reason` to a JSON file.
+
+Prompts, max_tokens, temperature, the judge, and scoring are untouched.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import io
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+REPOSITORY_ROOT = Path(__file__).parents[2]
+sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from evals.aocb import client, run_aocb_eval  # noqa: E402
+
+TARGET_TIMEOUT_SECONDS = int(os.environ.get("AOCB_TARGET_TIMEOUT_SECONDS", "3600"))
+USAGE_PATH = Path(os.environ.get("AOCB_TARGET_USAGE_PATH", "target-usage.json"))
+
+usage: dict[str, Any] = {
+    "requests": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "reasoning_tokens": 0,
+    "cost": 0.0,
+    "finish_reasons": Counter(),
+}
+
+
+class _RecordedResponse(io.BytesIO):
+    def __enter__(self) -> _RecordedResponse:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+def _record(body: bytes) -> None:
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    usage["requests"] += 1
+    block = payload.get("usage") or {}
+    details = block.get("completion_tokens_details") or {}
+    usage["prompt_tokens"] += int(block.get("prompt_tokens") or 0)
+    usage["completion_tokens"] += int(block.get("completion_tokens") or 0)
+    usage["reasoning_tokens"] += int(details.get("reasoning_tokens") or 0)
+    usage["cost"] += float(block.get("cost") or 0)
+    choices = payload.get("choices") or [{}]
+    usage["finish_reasons"][str(choices[0].get("finish_reason"))] += 1
+
+
+def recording_urlopen(request: urllib.request.Request, timeout: float) -> _RecordedResponse:
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
+        body = response.read()
+    _record(body)
+    return _RecordedResponse(body)
+
+
+def build_target(arguments: Any) -> client.ChatClient:
+    return dataclasses.replace(
+        original_build_target(arguments), timeout_seconds=TARGET_TIMEOUT_SECONDS
+    )
+
+
+original_build_target = run_aocb_eval.build_target
+run_aocb_eval.build_target = build_target
+# Rebinds `urllib` inside the target client module only; the judge keeps its own HTTP path.
+client.urllib = SimpleNamespace(  # type: ignore[attr-defined]
+    request=SimpleNamespace(Request=urllib.request.Request, urlopen=recording_urlopen),
+    error=urllib.error,
+)
+
+
+def main() -> int:
+    try:
+        return run_aocb_eval.main(sys.argv[1:])
+    finally:
+        usage["cost"] = round(usage["cost"], 6)
+        usage["finish_reasons"] = dict(usage["finish_reasons"])
+        usage["target_timeout_seconds"] = TARGET_TIMEOUT_SECONDS
+        USAGE_PATH.write_text(json.dumps(usage, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
