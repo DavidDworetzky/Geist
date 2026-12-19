@@ -356,7 +356,10 @@ class ChatOrchestrator:
                     media.native.Options(**arguments),
                     secrets.randbits(31),
                 )
-                arguments = {k: spec[k] for k in media.native.Options.model_fields}
+                arguments = {
+                    k: spec[k]
+                    for k in media.native.PROFILES[media.LOCAL_TOOLS[call.name]].model_fields
+                }
         return ToolCall.create(call.name, arguments)
 
     @staticmethod

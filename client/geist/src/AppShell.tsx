@@ -83,6 +83,7 @@ const navItems: NavItem[] = [
 function pageTitle(pathname: string): string {
   if (pathname.startsWith('/workflows')) return 'Workflows';
   if (pathname.startsWith('/files')) return 'Files';
+  if (pathname.startsWith('/media')) return 'Media';
   if (pathname.startsWith('/models')) return 'Models';
   if (pathname.startsWith('/tools')) return 'Tools';
   if (pathname.startsWith('/settings')) return 'Settings';

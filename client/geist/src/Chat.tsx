@@ -230,7 +230,7 @@ const Chat = () => {
   const { processMessage, isProcessing: isProcessingFiles, error: fileError } = useFileContext();
   const routeChatId = chatId ? parseInt(chatId, 10) : null;
   const selectedChatId = routeChatId ?? state_chat_id;
-  const [creationMode, setCreationMode] = useState<'text'|'image'|'video'>('text');
+  const [creationMode, setCreationMode] = useState<'text' | 'image' | 'video'>('text');
   const {
     settings: memorySettings,
     folders,
@@ -1310,19 +1310,33 @@ const Chat = () => {
           {missingSearchMessage && <p role="status">The matching message is no longer available.</p>}
           <div className="chat-composer-dock" aria-hidden={chatDrawerState === 'expanded'}>
             <div className="media-actions creation-mode" role="group" aria-label="Create">
-              {(['text','image','video'] as const).map(mode => <button key={mode} type="button"
-                disabled={isLoading && mode !== 'text'} aria-pressed={creationMode===mode}
-                onClick={()=>setCreationMode(mode)}>{mode[0].toUpperCase()+mode.slice(1)}</button>)}
+              {(['text', 'image', 'video'] as const).map(mode => (
+                <button
+                  key={mode}
+                  type="button"
+                  disabled={isLoading && mode !== 'text'}
+                  aria-pressed={creationMode === mode}
+                  onClick={() => setCreationMode(mode)}
+                >
+                  {mode[0].toUpperCase() + mode.slice(1)}
+                </button>
+              ))}
               <NavLink to="/media">Gallery</NavLink>
             </div>
-            {creationMode !== 'text' ? <MediaComposer key={creationMode+selectedChatId}
-              kind={creationMode} defaults={userSettings} chatId={selectedChatId ?? null}
-              done={id=>{
-                setCreationMode('text');
-                void refreshChatSessions();
-                if (chatId===String(id)) void fetchHistory(1,String(id));
-                else navigate('/chat/'+id);
-              }}/> : <>
+            {creationMode !== 'text' ? (
+              <MediaComposer
+                key={creationMode + selectedChatId}
+                kind={creationMode}
+                defaults={userSettings}
+                chatId={selectedChatId ?? null}
+                done={id => {
+                  setCreationMode('text');
+                  void refreshChatSessions();
+                  if (chatId === String(id)) void fetchHistory(1, String(id));
+                  else navigate('/chat/' + id);
+                }}
+              />
+            ) : <>
             {userSettings?.default_agent_type === 'local' && localArtifactsError && (
               <div className="notice notice-error chat-runtime-notice" role="alert">
                 <strong>Models unavailable</strong>

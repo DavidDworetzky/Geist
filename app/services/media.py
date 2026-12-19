@@ -35,6 +35,12 @@ _install_stop = threading.Event()
 _device = threading.Condition()
 _text_users = 0
 _rendering = False
+_share_text = False
+
+
+def rendering() -> bool:
+    with _device:
+        return _rendering
 
 
 @contextlib.contextmanager
@@ -44,7 +50,7 @@ def text_turn(local: bool):
         yield
         return
     with _device:
-        if _rendering:
+        if _rendering and not _share_text:
             raise RuntimeError("Local media is using the GPU. Wait or cancel generation.")
         _text_users += 1
     try:
@@ -57,7 +63,7 @@ def text_turn(local: bool):
 
 @contextlib.contextmanager
 def reserve_device(cancel: threading.Event):
-    global _rendering
+    global _rendering, _share_text
     with _device:
         while _text_users:
             native.check(cancel)
@@ -66,11 +72,16 @@ def reserve_device(cancel: threading.Event):
     try:
         from app.main import release_idle_text_for_media
 
-        release_idle_text_for_media()
+        if native.has_text_headroom():
+            with _device:
+                _share_text = True
+        else:
+            release_idle_text_for_media()
         yield
     finally:
         with _device:
             _rendering = False
+            _share_text = False
             _device.notify_all()
 
 
@@ -101,7 +112,8 @@ def catalog() -> list[dict]:
                     id=model,
                     kind=kind,
                     title=title,
-                    sizes=native.SIZES[kind],
+                    sizes=native.PROFILES[model].model_json_schema()["properties"]["size"]["enum"],
+                    defaults=native.defaults(model),
                     supported=supported,
                     installed=native.ready(model),
                     bytes=sum(native.PINS[k][1] for k in files),
@@ -140,10 +152,14 @@ def install(model: str) -> None:
         try:
             for key in native.components(model):
                 native.check(_install_stop)
+                if key == native.MODELS[model][2][0]:
+                    native.check_runtime(_install_stop)
                 native.download(key, _install_stop, progress)
                 total += native.PINS[key][1]
         except InterruptedError:
             pass
+        except native.DeviceUnavailableError as exc:
+            state["error"] = str(exc)
         except Exception:
             state["error"] = (
                 "Download or verification failed. Check storage and network, then retry."
@@ -200,7 +216,7 @@ def submit(
     workspace: int,
     key: str,
     model: str,
-    options: native.Options,
+    options: native.Prompt,
     chat_id: int | None,
     run_id: str | None = None,
 ) -> dict:
@@ -220,18 +236,17 @@ def submit(
             raise ValueError("Media queue is full")
         spec = native.recipe(model, options, secrets.randbits(31))
         now = datetime.now(UTC).replace(tzinfo=None)
-        row = MediaJob(
-            id=uuid.uuid4().hex,
-            user_id=workspace,
-            model=model,
-            status="queued",
-            created=now,
-            recipe=json.dumps(spec),
-            request_key=request_key,
-            request_hash=digest,
-            chat_id=chat_id,
-            run_id=run_id,
-        )
+        row = MediaJob()
+        row.id = uuid.uuid4().hex
+        row.user_id = workspace
+        row.model = model
+        row.status = "queued"
+        row.created = now
+        row.recipe = json.dumps(spec)
+        row.request_key = request_key
+        row.request_hash = digest
+        row.chat_id = chat_id
+        row.run_id = run_id
         if run_id is None:
             chat: ChatSession | None
             if chat_id is None:

@@ -42,7 +42,7 @@ from app.services.execution.docker import DockerExecutionEnvironment
 from app.services.execution.session import DockerSessionManager
 from app.services.goal_runtime import GoalRuntimeRegistry
 from app.services.history_search_tool import history_search_definition
-from app.services.media_runtime import Options as MediaOptions
+from app.services.media_runtime import Prompt as MediaOptions
 
 
 logger = logging.getLogger(__name__)
@@ -724,8 +724,12 @@ def build_default_tool_registry(
         registry.register(
             ToolDefinition(
                 name=name,
-                description=f"Queue a local {kind} from text only when the user explicitly asks to create one. Use prompt alone for recommended settings.",
-                arguments_model=MediaOptions,
+                description=(
+                    f"Queue a local {kind} with {media.native.MODELS[model][1]} only on explicit request. "
+                    "Use the curated defaults for omitted fields. Override supported settings when requested "
+                    "for this generation only. Never change the saved model."
+                ),
+                arguments_model=media.native.PROFILES[model],
                 handler=generate,
                 side_effect="filesystem_write",
                 requires_approval=True,

@@ -3,6 +3,7 @@
 import hashlib
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -29,50 +30,77 @@ EXE = ".exe" if SYSTEM == "windows" else ""
 RUNTIME = (SYSTEM, SYSTEM + "_ffmpeg") + (("cuda",) if SYSTEM == "windows" else ())
 CHUNK = 4 * 1024 * 1024
 VERSION = "da36a8e"
+VIDEO_NEGATIVE = (
+    "static shot, still image, bright oversaturated colors, overexposed, blurry details, "
+    "text, subtitles, watermark, painting, illustration, animation, worst quality, low quality, "
+    "JPEG artifacts, distorted, blurry, disfigured, deformed, motionless, messy background, checkerboard, flicker"
+)
 
 
-class Options(BaseModel):
+class Prompt(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     prompt: str = Field(min_length=1, max_length=4000)
-    negative_prompt: str = Field(default="", max_length=4000)
-    size: str | None = None
-    seed: int | None = Field(default=None, ge=0, le=2147483647)
-    steps: int | None = Field(default=None, ge=1, le=50)
-    guidance: float | None = Field(default=None, ge=1, le=12)
-    seconds: Literal[1, 3, 5] | None = None
+    seed: int | None = Field(
+        default=None, ge=0, le=2147483647, description="Omit for a new random seed."
+    )
 
-    @field_validator("prompt", "negative_prompt")
+    @field_validator("prompt", "negative_prompt", check_fields=False)
     @classmethod
-    def clean(cls, value: str, info):
+    def clean(cls, value: str | None, info):
+        if value is None:
+            return None
         if "\0" in value or (info.field_name == "prompt" and not value.strip()):
             raise ValueError("Invalid prompt")
         return value.strip()
 
 
-SIZES = {"image": ["1024x1024", "768x768", "1024x768", "768x1024"], "video": ["832x480", "480x832"]}
+class KleinOptions(Prompt):
+    size: Literal["1024x1024", "768x768", "1024x768", "768x1024"] = "1024x1024"
+    steps: int = Field(4, ge=1, le=50)
+    sampler: Literal["euler", "dpm++2m"] = "euler"
 
 
-def recipe(model: str, options: Options, seed: int) -> dict:
+class WanOptions(Prompt):
+    size: Literal["832x480", "480x832"] = "832x480"
+    seconds: Literal[1, 3, 5] = 5
+    steps: int = Field(28, ge=1, le=50)
+    guidance: float = Field(4.0, ge=1, le=12)
+    negative_prompt: str = Field(VIDEO_NEGATIVE, max_length=4000)
+    sampler: Literal["euler", "dpm++2m"] = "dpm++2m"
+    scheduler: Literal["simple", "discrete"] = "simple"
+    flow_shift: float = Field(5.0, ge=1, le=10)
+
+
+PROFILES: dict[str, type[Prompt]] = {"flux-klein-4b": KleinOptions, "wan-1.3b": WanOptions}
+
+
+class Options(Prompt):
+    """Transport for direct requests. Resolve against the same profiles exposed to tools."""
+
+    negative_prompt: str | None = Field(default=None, max_length=4000)
+    size: str | None = None
+    steps: int | None = None
+    guidance: float | None = None
+    seconds: int | None = None
+    sampler: str | None = None
+    scheduler: str | None = None
+    flow_shift: float | None = None
+
+
+def defaults(model: str) -> dict:
+    return PROFILES[model](prompt="preview").model_dump(exclude={"prompt"})
+
+
+def recipe(model: str, options: Prompt, seed: int) -> dict:
     kind = MODELS[model][0]
-    video = kind == "video"
-    size = options.size or SIZES[kind][0]
-    if size not in SIZES[kind] or (
-        not video
-        and (options.seconds or options.negative_prompt or options.guidance not in (None, 1))
-    ):
-        raise ValueError("Unsupported settings for this model")
+    resolved = PROFILES[model].model_validate(options.model_dump(exclude_none=True))
     return {
-        **options.model_dump(),
+        **resolved.model_dump(),
         "model": model,
         "kind": kind,
-        "size": size,
-        "seed": options.seed if options.seed is not None else seed,
-        "steps": options.steps or (30 if video else 4),
-        "guidance": options.guidance or (6 if video else 1),
-        "seconds": (options.seconds or 5) if video else None,
+        "seed": resolved.seed if resolved.seed is not None else seed,
         "runtime": VERSION,
-        "sampler": "euler",
-        "fps": 16 if video else None,
+        "fps": 16 if kind == "video" else None,
         "components": {k: PINS[k][2] for k in MODELS[model][2]},
     }
 
@@ -193,8 +221,7 @@ def unpack(folder: Path, cancel: threading.Event) -> None:
                 dest.chmod(0o700)
 
 
-def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int) -> None:
-    check(cancel)
+def worker_environment(folder: Path) -> dict[str, str]:
     # Do not pass operator credentials or provider keys to native tools.
     env = {
         k: v
@@ -204,10 +231,81 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
     }
     if SYSTEM == "linux":
         env["LD_LIBRARY_PATH"] = str(folder)
+    return env
+
+
+class DeviceUnavailableError(RuntimeError):
+    pass
+
+
+def has_text_headroom() -> bool:
+    # Only reuse an already-resident text model with a full render budget free.
+    # Multiple GPUs and unified memory need per-runner accounting first.
+    if SYSTEM not in ("windows", "linux"):
+        return False
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return False
+    try:
+        result = subprocess.run(
+            [smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            env=worker_environment(root()),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=4,
+            check=True,
+        )
+        return int(result.stdout.strip()) >= 16 * 1024
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def device(folder: Path) -> str:
+    """Require the selected native backend, even on machines with nvidia-smi but no Vulkan."""
+    backend = {"windows": "cuda", "darwin": "metal", "linux": "vulkan"}[SYSTEM]
+    try:
+        result = subprocess.run(
+            [str(folder / ("sd-cli" + EXE)), "--list-devices"],
+            cwd=folder,
+            env=worker_environment(folder),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=30,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeviceUnavailableError(
+            "Could not start the native GPU runtime. Check system and driver compatibility."
+        ) from exc
+    for line in result.stdout.decode("utf8", errors="replace").splitlines():
+        name, _, description = line.partition("\t")
+        if re.fullmatch(backend + r"[0-9]*", name.lower()) and (
+            SYSTEM == "darwin" or "nvidia" in description.lower()
+        ):
+            return name.lower()
+    raise DeviceUnavailableError(
+        f"No compatible {backend.upper()} GPU found. Check your graphics drivers."
+    )
+
+
+def check_runtime(cancel: threading.Event) -> None:
+    with tempfile.TemporaryDirectory(dir=root()) as tmp:
+        folder = Path(tmp)
+        unpack(folder, cancel)
+        check(cancel)
+        device(folder)
+
+
+def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int) -> None:
+    check(cancel)
     with subprocess.Popen(
         [str(folder / (args[0] + EXE)), *args[1:]],
         cwd=folder,
-        env=env,
+        env=worker_environment(folder),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -232,7 +330,9 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
 
 def render(spec: dict, output: Path, cancel: threading.Event, stage: Callable[[str], None]) -> None:
     model = spec["model"]
-    if spec != recipe(model, Options(**{k: spec[k] for k in Options.model_fields}), spec["seed"]):
+    if spec != recipe(
+        model, Options(**{k: spec[k] for k in PROFILES[model].model_fields}), spec["seed"]
+    ):
         raise ValueError("Model profile changed. Submit a new generation.")
     if shutil.disk_usage(root()).free < 5 * 1024**3:
         raise ValueError("Free at least 5 GB for native generation.")
@@ -241,12 +341,15 @@ def render(spec: dict, output: Path, cancel: threading.Event, stage: Callable[[s
     with tempfile.TemporaryDirectory(dir=root()) as tmp:
         folder = Path(tmp)
         unpack(folder, cancel)
+        backend = device(folder)
         weights, vae, encoder = MODELS[model][2]
         for k in (weights, vae, encoder):
             verify(component(k), k, cancel)
         (folder / "prompt.txt").write_text(spec["prompt"], encoding="utf8")
         args = [
             "sd-cli",
+            "--backend",
+            backend,
             "-M",
             "vid_gen" if video else "img_gen",
             "--diffusion-model",
@@ -266,14 +369,10 @@ def render(spec: dict, output: Path, cancel: threading.Event, stage: Callable[[s
             "--steps",
             str(spec["steps"]),
             "--cfg-scale",
-            str(spec["guidance"]),
+            str(spec.get("guidance", 1)),
             "--sampling-method",
-            "euler",
+            spec["sampler"],
             "--disable-image-metadata",
-            "--offload-to-cpu",
-            "--vae-tiling",
-            "--attn-type",
-            "flash",
             "-o",
             "frame_%03d.png" if video else "image.png",
         ]
@@ -285,12 +384,26 @@ def render(spec: dict, output: Path, cancel: threading.Event, stage: Callable[[s
                     "--fps",
                     "16",
                     "--flow-shift",
-                    "3.0",
+                    str(spec["flow_shift"]),
+                    "--rng",
+                    "cpu",
+                    "--scheduler",
+                    spec["scheduler"],
                 ]
             )
+            if spec["seconds"] > 1:
+                args.extend(
+                    [
+                        "--temporal-tiling",
+                        "--extra-tiling-args",
+                        "temporal_tile_frames=4,temporal_tile_overlap=1",
+                    ]
+                )
             if spec["negative_prompt"]:
                 (folder / "negative.txt").write_text(spec["negative_prompt"], encoding="utf8")
                 args.extend(["--negative-prompt-file", "negative.txt"])
+        else:
+            args.extend(["--offload-to-cpu", "--vae-tiling", "--attn-type", "flash"])
         stage("generating")
         execute(folder, args, cancel, 3600)
         stage("encoding")

@@ -1,5 +1,6 @@
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,6 +25,7 @@ API = "/api/v1/media"
 def client(workspace_client, tmp_path, monkeypatch):
     monkeypatch.setenv("GEIST_DATA_DIR", str(tmp_path))
     native.root().mkdir(exist_ok=True)
+    monkeypatch.setattr(native, "has_text_headroom", lambda: False)
     monkeypatch.setattr(native, "ready", lambda model: model in native.MODELS)
     monkeypatch.setattr("app.main.release_idle_text_for_media", lambda: None)
     yield workspace_client
@@ -141,6 +143,126 @@ def test_model_defaults_and_tool_turn(client, monkeypatch):
     assert events[-1].event == "done"
     assert len(client.get(API + "/jobs").json()) == 1
     registry.shutdown()
+
+
+def test_tool_presets_are_model_specific_and_overrides_are_ephemeral(client, monkeypatch):
+    monkeypatch.setattr(native, "render", fake_render)
+    client.put(
+        "/api/v1/user-settings/", json={"image_model": "flux-klein-4b", "video_model": "wan-1.3b"}
+    )
+    registry = build_default_tool_registry()
+    context = ToolContext(
+        workspace_id=1, chat_id=None, run_id="custom", permission_mode="auto_approve"
+    )
+    profiles = {p["id"]: p["defaults"] for p in client.get(API + "/models").json()}
+    image = registry.get("image.generate_local", context).parameters_schema()["properties"]
+    video = registry.get("video.generate_local", context).parameters_schema()["properties"]
+    assert "seconds" not in image and "negative_prompt" not in image
+    assert video["seconds"]["default"] == 5
+    assert video["steps"]["default"] == profiles["wan-1.3b"]["steps"]
+    assert (
+        registry.execute(
+            ToolCall.create("image.generate_local", {"prompt": "boat", "seconds": 3}), context
+        ).error
+        == "invalid_arguments"
+    )
+    result = registry.execute(
+        ToolCall.create(
+            "video.generate_local",
+            {"prompt": "boat", "seconds": 3, "seed": 42, "steps": 22, "flow_shift": 4.5},
+        ),
+        context,
+    )
+    assert result.succeeded
+    job = client.get(f"{API}/jobs/{result.artifacts[0].id}").json()
+    assert job["recipe"]["seconds"] == 3 and job["recipe"]["steps"] == 22
+    assert job["recipe"]["seed"] == 42 and job["recipe"]["flow_shift"] == 4.5
+    assert job["recipe"]["negative_prompt"] == profiles["wan-1.3b"]["negative_prompt"]
+    assert job["recipe"]["guidance"] == profiles["wan-1.3b"]["guidance"]
+    assert profiles == {p["id"]: p["defaults"] for p in client.get(API + "/models").json()}
+    registry.shutdown()
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_resident_text_can_continue_only_with_headroom(monkeypatch, shared):
+    evictions = []
+    monkeypatch.setattr(native, "has_text_headroom", lambda: shared)
+    monkeypatch.setattr("app.main.release_idle_text_for_media", lambda: evictions.append(1))
+    with media.reserve_device(threading.Event()):
+        assert media.rendering()
+        with media.text_turn(False):
+            pass
+        if shared:
+            with media.text_turn(True):
+                assert not evictions
+        else:
+            assert evictions
+            with pytest.raises(RuntimeError), media.text_turn(True):
+                pass
+    with media.text_turn(True):
+        assert not media.rendering()
+
+
+@pytest.mark.parametrize(
+    ("system", "devices", "expected"),
+    [
+        ("windows", b"CUDA0\tNVIDIA GeForce\nCPU\tIntel", "cuda0"),
+        ("linux", b"Vulkan0\tIntel\nVulkan1\tNVIDIA RTX", "vulkan1"),
+        ("darwin", b"Metal\tApple M3", "metal"),
+        ("linux", b"CPU\tIntel", None),
+    ],
+)
+def test_device_selection(tmp_path, monkeypatch, system, devices, expected):
+    monkeypatch.setattr(native, "SYSTEM", system)
+    monkeypatch.setattr(
+        native.subprocess,
+        "run",
+        lambda *a, **kw: native.subprocess.CompletedProcess([], 0, devices),
+    )
+    if expected:
+        assert native.device(tmp_path) == expected
+    else:
+        with pytest.raises(native.DeviceUnavailableError):
+            native.device(tmp_path)
+
+
+@pytest.mark.parametrize("model", ["flux-klein-4b", "wan-1.3b"])
+def test_curated_native_command(tmp_path, monkeypatch, model):
+    commands = []
+    spec = native.recipe(model, native.Options(prompt="A private prompt", seed=0), 11)
+
+    def record(folder, args, cancel, timeout):
+        commands.append(args)
+        if args[0] == "sd-cli":
+            assert (folder / "prompt.txt").read_text() == spec["prompt"]
+            if model == "wan-1.3b":
+                assert (folder / "negative.txt").read_text() == spec["negative_prompt"]
+                for frame in range(81):
+                    (folder / f"frame_{frame:03}.png").touch()
+            else:
+                (folder / "image.png").touch()
+
+    monkeypatch.setattr(native, "root", lambda: tmp_path)
+    monkeypatch.setattr(native.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+    monkeypatch.setattr(native, "unpack", lambda *_: None)
+    monkeypatch.setattr(native, "device", lambda _: "cuda0")
+    monkeypatch.setattr(native, "verify", lambda *_: None)
+    monkeypatch.setattr(native, "execute", record)
+    native.render(spec, tmp_path / "result", threading.Event(), lambda _: None)
+    args = commands[0]
+    assert spec["prompt"] not in args and args[args.index("--seed") + 1] == "0"
+    assert args[args.index("--backend") + 1] == "cuda0"
+    if model == "wan-1.3b":
+        assert args[args.index("--sampling-method") + 1] == "dpm++2m"
+        assert args[args.index("--scheduler") + 1] == "simple"
+        assert args[args.index("--steps") + 1] == "28"
+        assert args[args.index("--video-frames") + 1] == "81"
+        assert "--vae-tiling" not in args
+        assert "libx264" in commands[1] and "libvpx-vp9" in commands[1]
+    else:
+        assert args[args.index("--sampling-method") + 1] == "euler"
+        assert args[args.index("--steps") + 1] == "4"
+        assert "--video-frames" not in args
 
 
 def test_component_verification_and_cancel(tmp_path):
