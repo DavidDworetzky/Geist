@@ -46,8 +46,8 @@ MAX_CHUNKS = 3
 MAX_PR_BODY_CHARS = 4_000
 MAX_CONVENTIONS_CHARS = 8_000
 MAX_LISTED_OMISSIONS = 50
-# Reasoning counts toward this cap, and a part that hits it fails. At the
-# roughly 220 tokens/s DeepSeek V4.1 Flash produced in CI, 40k tokens finish
+# Reasoning counts toward this cap, and a part that hits it is not reviewed at all. At
+# the roughly 220 tokens/s DeepSeek V4.1 Flash produced in CI, 40k tokens finish
 # inside OPENROUTER_TIMEOUT_SECONDS.
 MAX_OUTPUT_TOKENS = 40_000
 MAX_AGENT_TURN_OUTPUT_TOKENS = 16_000
