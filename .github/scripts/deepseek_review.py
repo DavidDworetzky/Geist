@@ -2581,9 +2581,7 @@ def fit_finding_item(
     return None
 
 
-def format_finding_list(
-    placed: list[tuple[Finding, bool]], *, budget: int
-) -> list[str]:
+def format_finding_list(placed: list[tuple[Finding, bool]], *, budget: int) -> list[str]:
     """Render severity-ordered summary items, stopping before the body outgrows `budget`."""
     lines = ["", "#### Findings"]
     remaining = budget - len("\n".join(lines)) - SUMMARY_OMISSION_RESERVE_CHARS
