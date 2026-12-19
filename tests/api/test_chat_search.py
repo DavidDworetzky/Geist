@@ -66,3 +66,39 @@ def test_search_skips_unreadable_histories_and_preserves_turn_indexes(workspace_
     assert [(hit["turn_index"], hit["title"], hit["snippet"]) for hit in matches] == [
         (2, "", "find me")
     ]
+
+
+def test_drawer_resumes_at_first_unreturned_speaker_and_detects_exact_cap(workspace_client):
+    from app.models.database.chat_session import update_chat_history
+
+    route = "/agent/chat_sessions/search"
+    older = update_chat_history("old blue", None, user_id=1)
+    chat = update_chat_history("blue", "blue", user_id=1)
+    for _ in range(24):
+        update_chat_history("blue", "blue", session_id=chat.chat_session_id)
+    body = {"query": "blue"}
+    exact = workspace_client.post(route, json=body).json()
+    assert len(exact["matches"]) == 50 and exact["truncated"]
+    last = workspace_client.post(route, json={**body, "resume_at": exact["resume_at"]}).json()
+    assert [hit["chat_id"] for hit in last["matches"]] == [older.chat_session_id]
+    assert not last["truncated"] and last["resume_at"] is None
+    first = workspace_client.post(route, json={**body, "page_size": 1}).json()
+    assert first["matches"][0]["role"] == "user"
+    assert first["resume_at"] == {"chat_id": chat.chat_session_id, "turn_index": 24, "role": "ai"}
+    remaining = workspace_client.post(route, json={**body, "resume_at": first["resume_at"]}).json()
+    assert len(remaining["matches"]) == 50 and not remaining["truncated"]
+    assert remaining["matches"][0]["role"] == "ai"
+    assert remaining["matches"][-1]["chat_id"] == older.chat_session_id
+    assert remaining["resume_at"] is None
+
+
+def test_ranked_overflow_never_advances_past_unreturned_hits(workspace_client):
+    from app.models.database.chat_session import update_chat_history
+    from app.schemas.conversation_search import RecallParams
+    from app.services.conversation_search import search_for_recall
+
+    for i in range(33):
+        chat = update_chat_history(f"blue {i}", None, user_id=1)
+    page = search_for_recall(1, chat.chat_session_id, RecallParams(query="blue", limit=5))
+    assert page.scanned_chats == 32 and len(page.matches) == 5
+    assert page.truncated and page.before_chat_id is None and page.resume_at is None
