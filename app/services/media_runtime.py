@@ -281,7 +281,8 @@ def has_text_headroom() -> bool:
             timeout=4,
             check=True,
         )
-        return int(result.stdout.strip()) >= 16 * 1024
+        devices = result.stdout.splitlines()
+        return len(devices) == 1 and int(devices[0]) >= 16 * 1024
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 

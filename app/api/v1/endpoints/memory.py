@@ -1,13 +1,22 @@
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from app.models.database.geist_user import get_default_workspace
+from app.schemas.conversation_search import CitationPreview
 from app.schemas.memory import (
     ChatMemoryUpdate,
     FolderCreate,
     FolderUpdate,
     MemoryRecordUpdate,
     MemorySearchRequest,
+    MemorySourceRequest,
 )
+from app.security.crypto import DecryptionError
+from app.security.operator import (
+    OperatorCapability,
+    OperatorPrincipal,
+    require_operator_capability,
+)
+from app.services.memory_provenance import resolve_memory_source
 from app.services.memory_service import (
     create_folder,
     delete_folder,
@@ -106,6 +115,26 @@ def edit_memory_record(memory_id: int, payload: MemoryRecordUpdate):
 def remove_memory_record(memory_id: int):
     if not delete_memory_record(_workspace_id(), memory_id):
         raise HTTPException(status_code=404, detail="Memory not found")
+
+
+@router.post("/source")
+def memory_source(
+    payload: MemorySourceRequest,
+    response: Response,
+    operator: OperatorPrincipal = Depends(
+        require_operator_capability(OperatorCapability.WORKSPACE_READ)
+    ),
+) -> CitationPreview:
+    try:
+        preview = resolve_memory_source(operator.workspace_id, payload)
+    except DecryptionError:
+        preview = None
+    if preview is None:
+        raise HTTPException(
+            status_code=404, detail="Source unavailable", headers={"Cache-Control": "no-store"}
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return preview
 
 
 @router.post("/search")

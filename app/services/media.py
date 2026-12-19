@@ -19,7 +19,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import defer
 
 from agents.models.chat_result import WorkArtifact
-from app.models.database.chat_session import ChatSession
+from app.models.database.chat_session import ChatSession, lock_chat_for_append
 from app.models.database.database import SessionLocal
 from app.models.database.media import MediaJob
 from app.models.database.user_settings import get_user_settings
@@ -303,12 +303,7 @@ def submit(
                 db.add(chat)
                 db.flush()
             else:
-                chat = (
-                    db.query(ChatSession)
-                    .filter_by(user_id=workspace, chat_session_id=chat_id)
-                    .with_for_update()
-                    .first()
-                )
+                chat = lock_chat_for_append(db, chat_id, workspace=workspace)
                 if not chat:
                     raise ValueError("Unknown chat")
             if local_only:
@@ -390,6 +385,8 @@ def _process(job_id: str, spec: dict, cancelled: threading.Event, workspace: int
             stage("succeeded")
     except InterruptedError:
         stage("interrupted" if _stop.is_set() else "cancelled")
+    except TimeoutError:
+        stage("failed", "Native generation timed out. Try fewer steps or a shorter clip.")
     except Exception as exc:
         logging.getLogger(__name__).error(
             "Render %s failed for %s (%s)", job_id, spec.get("model"), type(exc).__name__

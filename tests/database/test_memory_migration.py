@@ -13,6 +13,7 @@ from sqlalchemy import (
     Text,
     create_engine,
     inspect,
+    text,
 )
 
 from app.models.database.database import DATABASE_CONFIG, Session, configure_database
@@ -81,6 +82,18 @@ def test_memory_migration_round_trip_from_job_revision(tmp_path):
 
     try:
         command.stamp(config, "c3a1f5e7d9b2")
+        command.upgrade(config, "e4816b7a3c20")
+        engine = create_engine(database_url)
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO memory_record (user_id, scope, record_type, content, importance, "
+                    "confidence, active, content_hash, created_at, updated_at) VALUES "
+                    "(1, 'user', 'user_fact', 'legacy content', 1, 1, 1, 'hash', "
+                    "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                )
+            )
+        engine.dispose()
         command.upgrade(config, "head")
 
         engine = create_engine(database_url)
@@ -108,6 +121,17 @@ def test_memory_migration_round_trip_from_job_revision(tmp_path):
         assert "agentic_mode_enabled" in {
             column["name"] for column in inspector.get_columns("user_settings")
         }
+        assert "media_job" in inspector.get_table_names()
+        assert {"image_model", "video_model"}.issubset(
+            column["name"] for column in inspector.get_columns("user_settings")
+        )
+        assert {"source_message_id", "user_edited"}.issubset(
+            column["name"] for column in inspector.get_columns("memory_record")
+        )
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT content, source_message_id, user_edited FROM memory_record")
+            ).one() == ("legacy content", None, 0)
         assert "agent_goal" in inspector.get_table_names()
         assert "checkpoint_json" in {
             column["name"] for column in inspector.get_columns("agent_goal")

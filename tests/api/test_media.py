@@ -114,6 +114,38 @@ def test_submit_recovers_when_a_concurrent_insert_wins(client, monkeypatch):
         assert db.query(media.ChatSession).count() == 1
 
 
+def test_chat_and_media_append_both_survive(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.models.database.chat_session import update_chat_history
+
+    monkeypatch.setattr(media, "start", lambda: None)
+    chat_id = update_chat_history("First", "OK", user_id=1).chat_session_id
+    ready = threading.Barrier(2)
+
+    def turn():
+        ready.wait(timeout=5)
+        update_chat_history("Second", "Reply", session_id=chat_id, user_id=1)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(turn)
+        ready.wait(timeout=5)
+        media.submit(1, "card", "flux-klein-4b", native.Options(prompt="Lake"), chat_id)
+        future.result(timeout=10)
+    with media.SessionLocal() as db:
+        entries = json.loads(db.get(media.ChatSession, chat_id).chat_history)
+        assert sorted(item["user"] for item in entries) == ["Create local image", "First", "Second"]
+
+
+def test_native_timeout_is_actionable(client, monkeypatch):
+    def slow(*args):
+        raise TimeoutError("Native worker timed out")
+
+    monkeypatch.setattr(native, "render", slow)
+    job = media.submit(1, "slow", "flux-klein-4b", native.Options(prompt="Lake"), None)
+    assert "timed out" in wait_for(client, job["id"], "failed")["error"]
+
+
 def test_busy_stream_has_terminal_event(monkeypatch):
     from app import main
 

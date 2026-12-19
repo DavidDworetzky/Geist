@@ -95,7 +95,7 @@ function useMedia<T>(path: string, active: (data: T) => boolean) {
         if (active(value)) timer = setTimeout(poll, document.hidden ? 10000 : 2000);
       } catch (e) {
         if (ignore) return;
-        setError(String(e));
+        setError(e instanceof Error ? e.message : String(e));
         if (!(e instanceof MediaRequestError) || e.status >= 500 || [408, 429].includes(e.status)) {
           timer = setTimeout(poll, Math.min(30000, 2000 * 2 ** failures++));
         }
@@ -173,7 +173,7 @@ export function MediaSettings({
       await request('/models/' + model.id + '/' + action, 'POST');
       reload();
     } catch (e) {
-      setError(String(e));
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setPending(false);
     }
@@ -357,7 +357,7 @@ export function MediaComposer({
       setOverride(false);
       done(job.chat_id);
     } catch (err) {
-      setError(String(err));
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -639,7 +639,7 @@ export function MediaCard({
       }
       refresh?.();
     } catch (e) {
-      setError(String(e));
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setPending(false);
     }
@@ -719,7 +719,7 @@ export function MediaCard({
         </p>
         {!busy(job) && (
           <button disabled={pending} onClick={() => void action('repeat')}>
-            {job.status === 'succeeded' ? 'Regenerate' : 'Retry'} in a new chat
+            {job.status === 'succeeded' ? 'Repeat same seed' : 'Retry'} in a new chat
           </button>
         )}
       </details>
