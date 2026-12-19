@@ -429,7 +429,7 @@ function GenerationSettings({
       >
         <header>
           <h2 id="generation-title">Advanced {profile.kind} settings</h2>
-          <p>{profile.title} � This generation only</p>
+          <p>{profile.title} · This generation only</p>
         </header>
         <div className="media-settings-body">
           <div className="media-advanced-fields">
