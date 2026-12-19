@@ -573,7 +573,7 @@ def test_local_deepseek_v41_flash_1214_metadata_and_curated_repo_routing(monkeyp
     assert local_ds.activated_parameters == "16B"
     assert local_ds.supports_function_calling is True
     assert local_ds.supports_reasoning is True
-    assert local_ds.min_transformers_version == "5.6.0"
+    assert local_ds.min_transformers_version is None
     assert infer_model_spec("ggml-org/DeepSeek-V4.1-Flash-1214-GGUF") is local_ds
 
     monkeypatch.setattr("agents.factory.sys.platform", "linux")

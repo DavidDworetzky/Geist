@@ -379,7 +379,6 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         max_output_tokens=393216,
         supports_function_calling=True,
         supports_reasoning=True,
-        min_transformers_version="5.6.0",
         parameter_count="748B",
         activated_parameters="16B",
         performance_note=(

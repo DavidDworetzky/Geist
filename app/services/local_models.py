@@ -906,8 +906,14 @@ class LocalModelManager:
         if artifact.format in DIRECTORY_FORMATS:
             return path.is_dir()
         if cls._is_sharded_gguf(artifact):
-            return any(shard_path.is_file() for _, shard_path in cls._shard_paths(artifact, path))
+            return all(shard_path.is_file() for _, shard_path in cls._shard_paths(artifact, path))
         return path.is_file()
+
+    @classmethod
+    def _has_any_artifact_files(cls, artifact: LocalModelArtifact, path: Path) -> bool:
+        if cls._is_sharded_gguf(artifact):
+            return any(shard_path.is_file() for _, shard_path in cls._shard_paths(artifact, path))
+        return cls._artifact_exists(artifact, path)
 
     def _remove_artifact_target(self, artifact: LocalModelArtifact) -> None:
         target = self._artifact_path(artifact)
@@ -1046,8 +1052,8 @@ class LocalModelManager:
         if artifact.format == "bundle":
             return self._verify_bundle(artifact, path)
         if self._is_sharded_gguf(artifact):
-            first_checksum: str | None = None
-            for shard, shard_path in self._shard_paths(artifact, path):
+            shard_paths = self._shard_paths(artifact, path)
+            for shard, shard_path in shard_paths:
                 if not shard_path.is_file():
                     raise ValueError(f"Missing GGUF shard {shard.filename}")
                 _validate_gguf(shard_path)
@@ -1057,6 +1063,8 @@ class LocalModelManager:
                         f"Local GGUF shard {shard.filename} size {stats.st_size} "
                         f"does not match expected {shard.size_bytes}"
                     )
+            first_checksum: str | None = None
+            for shard, shard_path in shard_paths:
                 cache_key = self._shard_cache_key(artifact, shard)
                 checksum = self._file_sha256(cache_key, shard_path)
                 if checksum.casefold() != shard.sha256.casefold():
@@ -1371,7 +1379,7 @@ class LocalModelManager:
             if another_download is not None:
                 raise RuntimeError("Another model is already installing.")
             target = self._artifact_path(artifact)
-            if self._artifact_exists(artifact, target):
+            if self._has_any_artifact_files(artifact, target):
                 try:
                     self._remove_artifact_target(artifact)
                 except OSError as error:
@@ -1588,6 +1596,7 @@ class LocalModelManager:
             return actual_sha256
 
         download_complete = False
+        all_shards_verified = False
         try:
             self._require_download_capacity(artifact)
             progress(partial_size, total_bytes)
@@ -1656,18 +1665,28 @@ class LocalModelManager:
                     progress(completed_bytes, total_bytes)
                 download_complete = True
 
+            all_shards_verified = True
+            expected_filenames = {shard.filename for shard in shards}
+            for entry in list(temporary.iterdir()):
+                if entry.name not in expected_filenames:
+                    if entry.is_dir():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink(missing_ok=True)
+
             with self._lock:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                for shard, shard_partial, actual_sha256 in verified_shards:
+                target.parent.parent.mkdir(parents=True, exist_ok=True)
+                if target.parent.exists():
+                    shutil.rmtree(target.parent)
+                os.replace(temporary, target.parent)
+                for shard, _, actual_sha256 in verified_shards:
                     shard_target = target.parent / shard.filename
-                    os.replace(shard_partial, shard_target)
                     shard_stats = shard_target.stat()
                     self._verified_files[self._shard_cache_key(artifact, shard)] = (
                         shard_stats.st_mtime_ns,
                         shard_stats.st_size,
                         actual_sha256,
                     )
-                shutil.rmtree(temporary, ignore_errors=True)
                 actual_total = sum(shard.size_bytes for shard in shards)
                 first_sha256 = verified_shards[0][2]
                 state = self._states[artifact.id]
@@ -1695,7 +1714,7 @@ class LocalModelManager:
                     path=None,
                 )
                 self._save_index_locked()
-            if download_complete:
+            if download_complete and not all_shards_verified:
                 shutil.rmtree(temporary, ignore_errors=True)
             raise
 

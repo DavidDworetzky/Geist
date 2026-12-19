@@ -1351,3 +1351,79 @@ def test_sharded_gguf_resumes_skipping_verified_shards(tmp_path: Path, managers,
     assert installed_path.read_bytes() == shard1
     assert (installed_path.parent / artifact.shards[1].filename).read_bytes() == shard2
     assert manager.status(artifact.id)["status"] == "installed"
+
+
+def test_sharded_gguf_partial_install_does_not_hash_on_status(tmp_path: Path, managers, monkeypatch):
+    shard1 = b"GGUF" + b"partial-shard-one"
+    shard2 = b"GGUF" + b"missing-shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    target = manager._artifact_path(artifact)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(shard1)
+
+    def fail_if_hashed(_path: Path) -> str:
+        raise AssertionError("SHA-256 should not run when a sibling shard is missing")
+
+    monkeypatch.setattr("app.services.local_models._sha256_file", fail_if_hashed)
+
+    assert manager.status(artifact.id)["status"] == "not_installed"
+    assert manager.list_artifacts()[0]["status"] == "not_installed"
+
+
+def test_sharded_gguf_failed_promotion_preserves_verified_shards_for_retry(
+    tmp_path: Path, managers, monkeypatch
+):
+    shard1 = b"GGUF" + b"verified-shard-one"
+    shard2 = b"GGUF" + b"verified-shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    fetched: list[str] = []
+
+    def fake_hf_download(
+        shard_artifact: LocalModelArtifact,
+        destination: Path,
+        progress,
+    ) -> None:
+        fetched.append(shard_artifact.filename)
+        payload = shard1 if shard_artifact.filename == artifact.shards[0].filename else shard2
+        destination.write_bytes(payload)
+        progress(len(payload), len(payload))
+
+    monkeypatch.setattr(manager, "_download_hugging_face_artifact", fake_hf_download)
+
+    real_replace = os.replace
+    fail_once = {"remaining": True}
+
+    def flaky_replace(src, dst):
+        if fail_once["remaining"] and Path(dst) == manager._artifact_path(artifact).parent:
+            fail_once["remaining"] = False
+            raise OSError("Simulated transient promotion failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("app.services.local_models.os.replace", flaky_replace)
+
+    with pytest.raises(OSError, match="Simulated transient promotion failure"):
+        manager.download_artifact(artifact.id)
+    assert manager.status(artifact.id)["status"] == "failed"
+    assert not manager._artifact_path(artifact).exists()
+
+    installed_path = manager.download_artifact(artifact.id)
+    assert fetched == [artifact.shards[0].filename, artifact.shards[1].filename]
+    assert installed_path.read_bytes() == shard1
+    assert (installed_path.parent / artifact.shards[1].filename).read_bytes() == shard2
+    assert manager.status(artifact.id)["status"] == "installed"
