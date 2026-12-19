@@ -38,7 +38,10 @@ MAX_CHUNKS = 3
 MAX_PR_BODY_CHARS = 4_000
 MAX_CONVENTIONS_CHARS = 8_000
 MAX_LISTED_OMISSIONS = 50
-MAX_OUTPUT_TOKENS = 24_000
+# Reasoning counts toward this cap, and a part that hits it is not reviewed at all. At
+# the roughly 220 tokens/s DeepSeek V4.1 Flash produced in CI, 40k tokens finish
+# inside OPENROUTER_TIMEOUT_SECONDS.
+MAX_OUTPUT_TOKENS = 40_000
 MAX_FINDINGS = 20
 MAX_INLINE_COMMENTS = 12
 MAX_FINDING_CHARS = 4_000
@@ -83,8 +86,12 @@ Input format: each file appears in a <file> block. Diff lines start with the \
 new-file line number, then "+" for an added line, "-" for a removed line (which has \
 no new-file line number), or a space for unchanged context. An optional <context> \
 block shows nearby unchanged lines from the head revision with their line numbers. \
-Files listed as skipped or not reviewed were not sent to you; do not speculate \
-about their contents.
+A file with status="removed" was deleted by the pull request: its diff shows the \
+removed content. Review whether deleting it loses behavior, safeguards, or tests, \
+and whether code elsewhere in the diff still references it. Do not claim that \
+other files still depend on it unless the reference appears in the input. Use \
+line 0 for findings about a deleted file. Files listed as skipped or not reviewed \
+were not sent to you; do not speculate about their contents.
 
 Review in depth along three axes:
 1. Correctness: logic errors, off-by-one and boundary mistakes, unhandled edge \
@@ -170,9 +177,17 @@ REVIEW_SCHEMA: dict[str, Any] = {
 class ReviewError(RuntimeError):
     """Raised when the review cannot complete."""
 
-    def __init__(self, message: str, *, retryable: bool = False):
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        usage: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.retryable = retryable
+        # A completion that fails after the model ran is still billed.
+        self.usage = usage or {}
 
 
 @dataclass(frozen=True)
@@ -187,6 +202,7 @@ class PreparedFile:
     path: str
     section: str
     commentable_lines: frozenset[int]
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -235,6 +251,8 @@ class ReviewOutcome:
     reviewed_paths: list[str]
     skipped: list[tuple[str, str]]
     unreviewed: list[str]
+    failed: list[str] = field(default_factory=list)
+    truncated: list[str] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
 
 
@@ -338,8 +356,6 @@ def review_target(event_name: str, event: dict[str, Any]) -> int | None:
 
 def skip_reason(file: dict[str, Any]) -> str | None:
     path = str(file.get("filename", ""))
-    if file.get("status") == "removed":
-        return "deleted"
     if SKIPPED_PATH_PATTERN.search(path):
         return "lock, generated, or binary file"
     if not file.get("patch"):
@@ -347,12 +363,16 @@ def skip_reason(file: dict[str, Any]) -> str | None:
     return None
 
 
-def review_priority(path: str) -> int:
+def review_priority(file: dict[str, Any]) -> tuple[bool, int]:
+    """Order code before tests before docs, with deleted files after changed ones."""
+    path = str(file.get("filename", ""))
     if DOC_PATH_PATTERN.search(path):
-        return 2
-    if TEST_PATH_PATTERN.search(path):
-        return 1
-    return 0
+        kind = 2
+    elif TEST_PATH_PATTERN.search(path):
+        kind = 1
+    else:
+        kind = 0
+    return file.get("status") == "removed", kind
 
 
 def truncate_patch(patch: str, limit: int = MAX_FILE_PATCH_CHARS) -> tuple[str, bool]:
@@ -444,7 +464,7 @@ def prepare_files(
     prepared: list[PreparedFile] = []
     skipped: list[tuple[str, str]] = []
     context_fetches = 0
-    for file in sorted(files, key=lambda item: review_priority(str(item.get("filename", "")))):
+    for file in sorted(files, key=review_priority):
         path = str(file.get("filename", ""))
         reason = skip_reason(file)
         if reason:
@@ -463,6 +483,7 @@ def prepare_files(
                 path,
                 format_file_section(file, parsed, context, truncated),
                 parsed.commentable_lines,
+                truncated,
             )
         )
     return prepared, skipped
@@ -569,24 +590,25 @@ def parse_review_response(response: Any) -> tuple[dict[str, Any], dict[str, Any]
     """Return the structured review and the usage block from a chat completion."""
     if not isinstance(response, dict):
         raise ReviewError("OpenRouter returned an invalid response")
+    usage = response.get("usage") or {}
     if response.get("error"):
-        raise ReviewError(f"OpenRouter error: {str(response['error'])[:300]}")
+        raise ReviewError(f"OpenRouter error: {str(response['error'])[:300]}", usage=usage)
     choices = response.get("choices") or []
     if not choices:
-        raise ReviewError("OpenRouter returned no choices")
+        raise ReviewError("OpenRouter returned no choices", usage=usage)
     choice = choices[0]
     if choice.get("finish_reason") == "length":
-        raise ReviewError("the model hit its output-token limit before finishing")
+        raise ReviewError("the model hit its output-token limit before finishing", usage=usage)
     content = (choice.get("message") or {}).get("content")
     if not isinstance(content, str) or not content.strip():
-        raise ReviewError("the model returned no review content")
+        raise ReviewError("the model returned no review content", usage=usage)
     try:
         review = json.loads(strip_code_fence(content))
     except json.JSONDecodeError as error:
-        raise ReviewError(f"the model returned invalid JSON: {error}") from error
+        raise ReviewError(f"the model returned invalid JSON: {error}", usage=usage) from error
     if not isinstance(review, dict):
-        raise ReviewError("the model returned JSON that is not an object")
-    return review, response.get("usage") or {}
+        raise ReviewError("the model returned JSON that is not an object", usage=usage)
+    return review, usage
 
 
 def request_review(
@@ -677,9 +699,11 @@ def run_review(
             review, chunk_usage = complete(messages)
         except ReviewError as error:
             first_error = first_error or error
+            if error.usage:
+                usage.add(error.usage)
             failed_paths.extend(item.path for item in chunk)
             summaries.append(
-                f"**Part {index}/{len(chunks)}:** Review unavailable; "
+                f"**Part {index}/{len(chunks)}:** Review unavailable ({str(error)[:200]}); "
                 "the files in this part were not reviewed."
             )
             print(f"::warning::DeepSeek review part {index}/{len(chunks)} failed: {error}")
@@ -703,7 +727,9 @@ def run_review(
         },
         reviewed_paths=[item.path for chunk in completed_chunks for item in chunk],
         skipped=skipped,
-        unreviewed=unreviewed + failed_paths,
+        unreviewed=unreviewed,
+        failed=failed_paths,
+        truncated=[item.path for chunk in completed_chunks for item in chunk if item.truncated],
         usage=usage,
     )
 
@@ -804,10 +830,20 @@ def format_review_body(
         scope.append(
             "- Skipped: " + ", ".join(f"`{path}` ({reason})" for path, reason in outcome.skipped)
         )
+    if outcome.truncated:
+        scope.append(
+            f"- Partially reviewed (diff cut at {MAX_FILE_PATCH_CHARS:,} characters): "
+            + ", ".join(f"`{path}`" for path in outcome.truncated)
+        )
     if outcome.unreviewed:
         scope.append(
             "- Not reviewed (over the size budget): "
             + ", ".join(f"`{path}`" for path in outcome.unreviewed)
+        )
+    if outcome.failed:
+        scope.append(
+            "- Not reviewed (review request failed): "
+            + ", ".join(f"`{path}`" for path in outcome.failed)
         )
     sections.extend(
         [

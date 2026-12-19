@@ -35,6 +35,7 @@ PATCH = "\n".join(
         "\\ No newline at end of file",
     ]
 )
+DELETED_PATCH = "@@ -1,3 +0,0 @@\n-name: Claude Code\n-\n-on: issue_comment"
 
 
 def changed_file(path: str, patch: str = PATCH, status: str = "modified") -> dict[str, Any]:
@@ -118,14 +119,24 @@ def test_review_target_handles_auto_and_mention_events() -> None:
     assert deepseek.review_target("issues", {"issue": {"number": 1}}) is None
 
 
-def test_skip_reason_filters_lock_generated_binary_and_deleted_files() -> None:
+def test_skip_reason_filters_lock_generated_and_binary_files() -> None:
     assert deepseek.skip_reason(changed_file("uv.lock")) == "lock, generated, or binary file"
     assert deepseek.skip_reason(changed_file("client/geist/package-lock.json")) is not None
     assert deepseek.skip_reason(changed_file("client/geist/build/main.js")) is not None
     assert deepseek.skip_reason(changed_file("assets/logo.png")) is not None
-    assert deepseek.skip_reason(changed_file("app/a.py", status="removed")) == "deleted"
     assert deepseek.skip_reason({"filename": "app/a.py", "status": "modified"}) == "no textual diff"
     assert deepseek.skip_reason(changed_file("app/services/build_info.py")) is None
+
+
+def test_skip_reason_reviews_deleted_files_but_keeps_other_skip_reasons() -> None:
+    assert deepseek.skip_reason(changed_file("app/a.py", DELETED_PATCH, "removed")) is None
+    assert (
+        deepseek.skip_reason(changed_file("uv.lock", DELETED_PATCH, "removed"))
+        == "lock, generated, or binary file"
+    )
+    assert (
+        deepseek.skip_reason({"filename": "app/a.py", "status": "removed"}) == "no textual diff"
+    )
 
 
 def test_parse_patch_numbers_new_lines_and_tracks_commentable_lines() -> None:
@@ -205,6 +216,32 @@ def test_prepare_files_orders_code_first_and_fetches_context_for_modified_files(
     assert "<context>" not in prepared[0].section
 
 
+def test_prepare_files_includes_deleted_files_after_changed_files_without_context() -> None:
+    files = [
+        changed_file(".github/workflows/claude.yml", DELETED_PATCH, "removed"),
+        changed_file("docs/guide.md"),
+        changed_file("app/a.py"),
+    ]
+    fetch_source = mock.Mock(return_value="src")
+
+    prepared, skipped = deepseek.prepare_files(files, fetch_source)
+
+    assert [item.path for item in prepared] == [
+        "app/a.py",
+        "docs/guide.md",
+        ".github/workflows/claude.yml",
+    ]
+    assert skipped == []
+    deleted = prepared[2]
+    assert '<file path=".github/workflows/claude.yml" status="removed"' in deleted.section
+    assert "       - name: Claude Code" in deleted.section
+    assert "<context>" not in deleted.section
+    assert deleted.commentable_lines == frozenset()
+    assert ".github/workflows/claude.yml" not in [
+        call.args[0] for call in fetch_source.call_args_list
+    ]
+
+
 def test_prepare_files_marks_truncated_patches() -> None:
     huge_patch = "@@ -1,1 +1,5000 @@\n" + "\n".join(f"+{'y' * 20}" for _ in range(5000))
 
@@ -263,6 +300,8 @@ def test_system_prompt_covers_the_three_review_axes_and_injection_guard() -> Non
         "untrusted data",
         "Do not praise",
         "Order findings from most to least severe",
+        'status="removed" was deleted',
+        "unless the reference appears in the input",
     ):
         assert phrase in prompt
 
@@ -291,6 +330,25 @@ def test_parse_review_response_rejects_truncated_errors_and_invalid_json() -> No
         except deepseek.ReviewError:
             continue
         raise AssertionError(f"expected ReviewError for {response}")
+
+
+def test_parse_review_response_keeps_billed_usage_on_failure() -> None:
+    try:
+        deepseek.parse_review_response(
+            completion('{"summary": "', finish_reason="length", usage={"cost": 0.05})
+        )
+    except deepseek.ReviewError as error:
+        assert error.usage == {"cost": 0.05}
+        assert "output-token limit" in str(error)
+    else:
+        raise AssertionError("expected ReviewError")
+
+
+def test_output_token_cap_fits_the_request_timeout() -> None:
+    observed_tokens_per_second = 220
+    seconds_at_cap = deepseek.MAX_OUTPUT_TOKENS / observed_tokens_per_second
+
+    assert seconds_at_cap < deepseek.OPENROUTER_TIMEOUT_SECONDS
 
 
 def test_post_with_retries_retries_transient_failures_only() -> None:
@@ -429,6 +487,8 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
         reviewed_paths=["app/a.py"],
         skipped=[("uv.lock", "lock, generated, or binary file")],
         unreviewed=["docs/big.md"],
+        failed=["app/b.py"],
+        truncated=["app/a.py"],
         usage=usage,
     )
 
@@ -449,6 +509,8 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
     assert "completion 3,000 tokens (2,000 reasoning); cost $0.0420" in body
     assert "`uv.lock` (lock, generated, or binary file)" in body
     assert "Not reviewed (over the size budget): `docs/big.md`" in body
+    assert "Not reviewed (review request failed): `app/b.py`" in body
+    assert "Partially reviewed (diff cut at 12,000 characters): `app/a.py`" in body
 
 
 def test_run_review_chunks_requests_and_aggregates_results() -> None:
@@ -483,6 +545,48 @@ def test_run_review_chunks_requests_and_aggregates_results() -> None:
     assert "app/m2.py" in complete.call_args_list[0].args[0][1]["content"]
 
 
+def test_run_review_reviews_a_deletion_only_pull_request() -> None:
+    files = [
+        changed_file(".github/workflows/claude-auto-review.yml", DELETED_PATCH, "removed"),
+        changed_file(".github/workflows/claude.yml", DELETED_PATCH, "removed"),
+        changed_file("plans/151-CLAUDE-READY-FOR-REVIEW.md", DELETED_PATCH, "removed"),
+    ]
+    complete = mock.Mock(
+        return_value=(
+            {
+                "summary": "Removes the Claude workflows.",
+                "findings": [
+                    {
+                        "severity": "medium",
+                        "path": ".github/workflows/claude.yml",
+                        "line": 0,
+                        "title": "Removes the only mention-triggered reviewer",
+                    }
+                ],
+            },
+            {"cost": 0.002},
+        )
+    )
+
+    outcome = deepseek.run_review(
+        {"number": 460, "title": "Remove Claude workflows"},
+        files,
+        fetch_source=lambda _: None,
+        complete=complete,
+        conventions="",
+    )
+
+    assert complete.call_count == 1
+    assert outcome.summary == "Removes the Claude workflows."
+    assert outcome.reviewed_paths == [file["filename"] for file in files]
+    assert outcome.skipped == []
+    user_message = complete.call_args.args[0][1]["content"]
+    assert user_message.count('status="removed"') == 3
+    inline, general = deepseek.split_findings(outcome.findings, outcome.commentable_lines)
+    assert inline == []
+    assert [item.title for item in general] == ["Removes the only mention-triggered reviewer"]
+
+
 def test_run_review_preserves_completed_chunks_when_a_later_chunk_fails() -> None:
     files = [changed_file(f"app/m{index}.py", status="added") for index in range(2)]
     complete = mock.Mock(
@@ -503,9 +607,49 @@ def test_run_review_preserves_completed_chunks_when_a_later_chunk_fails() -> Non
         )
 
     assert outcome.reviewed_paths == ["app/m0.py"]
-    assert outcome.unreviewed == ["app/m1.py"]
-    assert "Review unavailable" in outcome.summary
+    assert outcome.unreviewed == []
+    assert outcome.failed == ["app/m1.py"]
+    assert "**Part 2/2:** Review unavailable (timed out)" in outcome.summary
     assert [item.title for item in outcome.findings] == ["a"]
+
+
+def test_run_review_counts_billed_usage_from_failed_parts() -> None:
+    files = [changed_file(f"app/m{index}.py", status="added") for index in range(2)]
+    complete = mock.Mock(
+        side_effect=[
+            deepseek.ReviewError("the model hit its output-token limit", usage={"cost": 0.04}),
+            ({"summary": "second", "findings": []}, {"cost": 0.01}),
+        ]
+    )
+
+    small_chunks = functools.partial(deepseek.pack_chunks, limit=400, max_chunks=2)
+    with mock.patch.object(deepseek, "pack_chunks", small_chunks):
+        outcome = deepseek.run_review(
+            {"number": 1, "title": "t"},
+            files,
+            fetch_source=lambda _: None,
+            complete=complete,
+            conventions="",
+        )
+
+    assert outcome.failed == ["app/m0.py"]
+    assert outcome.usage.requests == 2
+    assert round(outcome.usage.cost, 4) == 0.05
+
+
+def test_run_review_reports_truncated_files() -> None:
+    huge_patch = "@@ -1,1 +1,5000 @@\n" + "\n".join(f"+{'y' * 20}" for _ in range(5000))
+    files = [changed_file("app/big.py", huge_patch, "added"), changed_file("app/a.py")]
+
+    outcome = deepseek.run_review(
+        {"number": 1, "title": "t"},
+        files,
+        fetch_source=lambda _: None,
+        complete=mock.Mock(return_value=({"summary": "ok", "findings": []}, {})),
+        conventions="",
+    )
+
+    assert outcome.truncated == ["app/big.py"]
 
 
 def test_run_review_raises_when_every_chunk_fails() -> None:
