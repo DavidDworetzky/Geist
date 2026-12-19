@@ -555,6 +555,35 @@ def test_openrouter_deepseek_v41_flash_1017_metadata_is_explicit_and_server_back
     assert resolve_request_spec("deepseek/deepseek-v4.1-flash") is flash
 
 
+def test_local_deepseek_v41_flash_1214_metadata_and_curated_repo_routing(monkeypatch):
+    local_ds = get_model_spec("deepseek-ai/DeepSeek-V4.1-Flash-1214")
+    hosted_ds = get_model_spec("deepseek/deepseek-v4.1-flash-1017")
+
+    assert local_ds is not None
+    assert hosted_ds is not None
+    assert local_ds is not hosted_ds
+    assert local_ds.provider == "offline"
+    assert local_ds.backend == "llama_server"
+    assert local_ds.local is True
+    assert local_ds.family == "deepseek"
+    assert local_ds.gated is False
+    assert local_ds.context_window == 1048576
+    assert local_ds.max_output_tokens == 393216
+    assert local_ds.parameter_count == "748B"
+    assert local_ds.activated_parameters == "16B"
+    assert local_ds.supports_function_calling is True
+    assert local_ds.supports_reasoning is True
+    assert local_ds.min_transformers_version == "5.6.0"
+    assert infer_model_spec("ggml-org/DeepSeek-V4.1-Flash-1214-GGUF") is local_ds
+
+    monkeypatch.setattr("agents.factory.sys.platform", "linux")
+    assert AgentFactory._infer_runner_type("deepseek-ai/DeepSeek-V4.1-Flash-1214") == "llama_server"
+
+    monkeypatch.setattr("agents.factory.sys.platform", "darwin")
+    monkeypatch.setattr("agents.factory.platform.machine", lambda: "arm64")
+    assert AgentFactory._infer_runner_type("deepseek-ai/DeepSeek-V4.1-Flash-1214") == "llama_server"
+
+
 def test_openrouter_hy4_metadata_is_explicit_and_server_backed():
     hy4 = get_model_spec("tencent/hy4")
 

@@ -205,6 +205,13 @@ def test_curated_local_artifacts_integrity() -> None:
         if artifact.format == "gguf":
             assert artifact.sha256 is not None and HEX64_RE.match(artifact.sha256)
             assert artifact.size_bytes is not None and artifact.size_bytes > 0
+            if artifact.shards:
+                assert artifact.shards[0].filename == artifact.filename
+                assert artifact.shards[0].sha256 == artifact.sha256
+                assert sum(shard.size_bytes for shard in artifact.shards) == artifact.size_bytes
+                for shard in artifact.shards:
+                    assert HEX64_RE.match(shard.sha256)
+                    assert shard.size_bytes > 0
 
     for artifact_id in ABLITERATED_ARTIFACT_IDS:
         artifact = by_id[artifact_id]

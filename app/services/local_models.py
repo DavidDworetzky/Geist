@@ -52,6 +52,15 @@ DIRECTORY_FORMATS = {"snapshot", "bundle"}
 
 
 @dataclass(frozen=True)
+class LocalModelShard:
+    """One pinned file inside a split GGUF artifact."""
+
+    filename: str
+    size_bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True)
 class LocalModelComponent:
     """One pinned Hugging Face source inside a composite artifact."""
 
@@ -90,6 +99,7 @@ class LocalModelArtifact:
     runtime: str | None = None
     validation_profile: str = "causal_lm"
     components: tuple[LocalModelComponent, ...] = ()
+    shards: tuple[LocalModelShard, ...] = ()
     sample_rate: int | None = None
     default_voice: str | None = None
     license_url: str | None = None
@@ -452,6 +462,54 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
         license="Apache-2.0",
         supports_tool_calling=True,
     ),
+    LocalModelArtifact(
+        id="deepseek-v4.1-flash-1214-q2-k-gguf",
+        model_id="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        display_name="DeepSeek V4.1 Flash 1214 Q2_K (GGUF)",
+        format="gguf",
+        backend="llama_server",
+        repo_id="ggml-org/DeepSeek-V4.1-Flash-1214-GGUF",
+        revision="82dd7161eb985b16fb3035f434a359398c3888fa",
+        filename="DeepSeek-V4.1-Flash-1214-Q2_K-00001-of-00006.gguf",
+        size_bytes=334_819_290_272,
+        sha256="219a2ffa33dafb68fe1fb4c354e947cba79c08b13d350955b22bfc2074d3a0b0",
+        quantization="Q2_K",
+        license="MIT",
+        license_url="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        supports_tool_calling=True,
+        shards=(
+            LocalModelShard(
+                filename="DeepSeek-V4.1-Flash-1214-Q2_K-00001-of-00006.gguf",
+                size_bytes=5_779_040,
+                sha256="219a2ffa33dafb68fe1fb4c354e947cba79c08b13d350955b22bfc2074d3a0b0",
+            ),
+            LocalModelShard(
+                filename="DeepSeek-V4.1-Flash-1214-Q2_K-00002-of-00006.gguf",
+                size_bytes=73_822_374_976,
+                sha256="a70e2e97824019eed29303c524e797e16a075cd32fdb8b62ccf3182e88b07946",
+            ),
+            LocalModelShard(
+                filename="DeepSeek-V4.1-Flash-1214-Q2_K-00003-of-00006.gguf",
+                size_bytes=72_902_249_568,
+                sha256="beab81dc695f054e572981d00e70f0e8aab55028ae45fc1afb4fefda0c2253af",
+            ),
+            LocalModelShard(
+                filename="DeepSeek-V4.1-Flash-1214-Q2_K-00004-of-00006.gguf",
+                size_bytes=68_443_179_904,
+                sha256="490ab4fc405534b103598a9cf3056b686a4e8bf9f4f4d55df5366327abe7bf3e",
+            ),
+            LocalModelShard(
+                filename="DeepSeek-V4.1-Flash-1214-Q2_K-00005-of-00006.gguf",
+                size_bytes=110_595_290_592,
+                sha256="3cdd2f60798e829eb1c826ed78ce6b93b8406de0c12e3ac6b3649706b673bbe8",
+            ),
+            LocalModelShard(
+                filename="DeepSeek-V4.1-Flash-1214-Q2_K-00006-of-00006.gguf",
+                size_bytes=9_050_416_192,
+                sha256="6c3ec8d115d69901d59e28e44c455a25ef0bd122d780b8b2dfcc265ad04cd9af",
+            ),
+        ),
+    ),
 )
 
 
@@ -715,7 +773,16 @@ class LocalModelManager:
 
         for raw in payload.get("custom_artifacts", []):
             try:
-                artifact = LocalModelArtifact(**raw)
+                normalized = dict(raw)
+                if isinstance(normalized.get("shards"), list):
+                    normalized["shards"] = tuple(
+                        LocalModelShard(**item) for item in normalized["shards"]
+                    )
+                if isinstance(normalized.get("components"), list):
+                    normalized["components"] = tuple(
+                        LocalModelComponent(**item) for item in normalized["components"]
+                    )
+                artifact = LocalModelArtifact(**normalized)
             except (TypeError, ValueError):
                 logger.warning("Ignoring malformed custom local-model artifact")
                 continue
@@ -746,6 +813,47 @@ class LocalModelManager:
         temporary.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(temporary, self.index_path)
 
+    @staticmethod
+    def _is_sharded_gguf(artifact: LocalModelArtifact) -> bool:
+        return artifact.format == "gguf" and bool(artifact.shards)
+
+    @staticmethod
+    def _validate_gguf_shards(artifact: LocalModelArtifact) -> tuple[LocalModelShard, ...]:
+        shards = artifact.shards
+        seen: set[str] = set()
+        total_size = 0
+        for shard in shards:
+            safe_name = str(_safe_relative_filename(shard.filename))
+            if safe_name != shard.filename or not safe_name.lower().endswith(".gguf"):
+                raise ValueError(f"Unsafe GGUF shard filename for artifact {artifact.id}")
+            if safe_name in seen:
+                raise ValueError(f"Duplicate GGUF shard filename {safe_name} for {artifact.id}")
+            if shard.size_bytes <= 0:
+                raise ValueError(f"Invalid GGUF shard size for {artifact.id}: {safe_name}")
+            seen.add(safe_name)
+            total_size += shard.size_bytes
+        if shards[0].filename != artifact.filename:
+            raise ValueError(f"Primary GGUF filename does not match first shard for {artifact.id}")
+        if artifact.size_bytes is not None and total_size != artifact.size_bytes:
+            raise ValueError(
+                f"Combined GGUF shard size {total_size} does not match expected "
+                f"{artifact.size_bytes} for {artifact.id}"
+            )
+        return shards
+
+    @classmethod
+    def _shard_paths(
+        cls,
+        artifact: LocalModelArtifact,
+        target: Path,
+    ) -> list[tuple[LocalModelShard, Path]]:
+        shards = cls._validate_gguf_shards(artifact)
+        return [(shard, target.parent / shard.filename) for shard in shards]
+
+    @staticmethod
+    def _shard_cache_key(artifact: LocalModelArtifact, shard: LocalModelShard) -> str:
+        return f"{artifact.id}:{shard.filename}"
+
     def _artifact_path(self, artifact: LocalModelArtifact) -> Path:
         filename = Path(artifact.filename).name
         if artifact.format in DIRECTORY_FORMATS:
@@ -759,9 +867,13 @@ class LocalModelManager:
             or not filename.lower().endswith(".gguf")
         ):
             raise ValueError(f"Unsafe GGUF filename for artifact {artifact.id}")
+        if self._is_sharded_gguf(artifact):
+            self._validate_gguf_shards(artifact)
         return self.artifacts_dir / _safe_component(artifact.id) / filename
 
     def _partial_path(self, artifact: LocalModelArtifact) -> Path:
+        if self._is_sharded_gguf(artifact):
+            return self.downloads_dir / f"{_safe_component(artifact.id)}.partial.gguf-shards"
         suffix = (
             f"partial.{artifact.format}" if artifact.format in DIRECTORY_FORMATS else "partial.gguf"
         )
@@ -789,14 +901,22 @@ class LocalModelManager:
                 f"{_format_size(required)} needed; {_format_size(available)} available."
             )
 
-    @staticmethod
-    def _artifact_exists(artifact: LocalModelArtifact, path: Path) -> bool:
-        return path.is_dir() if artifact.format in DIRECTORY_FORMATS else path.is_file()
+    @classmethod
+    def _artifact_exists(cls, artifact: LocalModelArtifact, path: Path) -> bool:
+        if artifact.format in DIRECTORY_FORMATS:
+            return path.is_dir()
+        if cls._is_sharded_gguf(artifact):
+            return any(shard_path.is_file() for _, shard_path in cls._shard_paths(artifact, path))
+        return path.is_file()
 
     def _remove_artifact_target(self, artifact: LocalModelArtifact) -> None:
         target = self._artifact_path(artifact)
         if target.is_dir():
             shutil.rmtree(target)
+        elif self._is_sharded_gguf(artifact):
+            for shard, shard_path in self._shard_paths(artifact, target):
+                shard_path.unlink(missing_ok=True)
+                self._verified_files.pop(self._shard_cache_key(artifact, shard), None)
         else:
             target.unlink(missing_ok=True)
         self._verified_files.pop(artifact.id, None)
@@ -817,6 +937,17 @@ class LocalModelManager:
                 self._verify_snapshot(artifact, target, verify_weights=False)
             elif artifact.format == "bundle":
                 self._verify_bundle(artifact, target, verify_weights=False)
+            elif self._is_sharded_gguf(artifact):
+                for shard, shard_path in self._shard_paths(artifact, target):
+                    if not shard_path.is_file():
+                        return f"Missing GGUF shard {shard.filename}"
+                    _validate_gguf(shard_path)
+                    actual_size = shard_path.stat().st_size
+                    if actual_size != shard.size_bytes:
+                        return (
+                            f"Local GGUF shard {shard.filename} size {actual_size} "
+                            f"does not match expected {shard.size_bytes}"
+                        )
             else:
                 _validate_gguf(target)
                 if artifact.size_bytes is not None and target.stat().st_size != artifact.size_bytes:
@@ -876,7 +1007,7 @@ class LocalModelManager:
             except (OSError, ValueError):
                 self._mark_not_installed(state, artifact)
             else:
-                installed_size = self._payload_size(target)
+                installed_size = self._artifact_payload_size(artifact, target)
                 state.update(
                     status="installed",
                     bytes_downloaded=installed_size,
@@ -897,6 +1028,16 @@ class LocalModelManager:
             return path.stat().st_size
         return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
+    @classmethod
+    def _artifact_payload_size(cls, artifact: LocalModelArtifact, target: Path) -> int:
+        if cls._is_sharded_gguf(artifact):
+            return sum(
+                shard_path.stat().st_size
+                for _, shard_path in cls._shard_paths(artifact, target)
+                if shard_path.is_file()
+            )
+        return cls._payload_size(target)
+
     def _verify_artifact_file(self, artifact: LocalModelArtifact, path: Path) -> str:
         """Validate the exact managed bytes before exposing them to inference."""
 
@@ -904,6 +1045,30 @@ class LocalModelManager:
             return self._verify_snapshot(artifact, path)
         if artifact.format == "bundle":
             return self._verify_bundle(artifact, path)
+        if self._is_sharded_gguf(artifact):
+            first_checksum: str | None = None
+            for shard, shard_path in self._shard_paths(artifact, path):
+                if not shard_path.is_file():
+                    raise ValueError(f"Missing GGUF shard {shard.filename}")
+                _validate_gguf(shard_path)
+                stats = shard_path.stat()
+                if stats.st_size != shard.size_bytes:
+                    raise ValueError(
+                        f"Local GGUF shard {shard.filename} size {stats.st_size} "
+                        f"does not match expected {shard.size_bytes}"
+                    )
+                cache_key = self._shard_cache_key(artifact, shard)
+                checksum = self._file_sha256(cache_key, shard_path)
+                if checksum.casefold() != shard.sha256.casefold():
+                    self._verified_files.pop(cache_key, None)
+                    raise ValueError(
+                        f"Local GGUF shard {shard.filename} SHA-256 does not match the "
+                        "managed artifact"
+                    )
+                if first_checksum is None:
+                    first_checksum = checksum
+            assert first_checksum is not None
+            return first_checksum
 
         _validate_gguf(path)
         stats = path.stat()
@@ -1255,6 +1420,8 @@ class LocalModelManager:
             return self._download_snapshot_artifact(artifact)
         if artifact.format == "bundle":
             return self._download_bundle_artifact(artifact)
+        if self._is_sharded_gguf(artifact):
+            return self._download_sharded_gguf_artifact(artifact)
         target = self._artifact_path(artifact)
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
         temporary = self._partial_path(artifact)
@@ -1359,6 +1526,177 @@ class LocalModelManager:
             # Completed-but-invalid artifacts are never retained.
             if download_complete:
                 temporary.unlink(missing_ok=True)
+            raise
+
+    def _download_sharded_gguf_artifact(self, artifact: LocalModelArtifact) -> Path:
+        shards = self._validate_gguf_shards(artifact)
+        target = self._artifact_path(artifact)
+        self.downloads_dir.mkdir(parents=True, exist_ok=True)
+        temporary = self._partial_path(artifact)
+        temporary.mkdir(parents=True, exist_ok=True)
+        total_bytes = artifact.size_bytes or sum(shard.size_bytes for shard in shards)
+        partial_size = self._payload_size(temporary)
+        with self._lock:
+            state = self._state_for_locked(artifact)
+            if (
+                state.get("status") == "installed"
+                and self._installed_artifact_error(artifact, target) is None
+            ):
+                return target
+            state.update(
+                status="downloading",
+                bytes_downloaded=partial_size,
+                total_bytes=total_bytes,
+                progress_unit="bytes",
+                progress_completed=partial_size,
+                progress_total=total_bytes,
+                error=None,
+                path=None,
+            )
+            self._save_index_locked()
+
+        def progress(downloaded: int, total: int | None) -> None:
+            with self._lock:
+                cancel_event = self._cancel_events.setdefault(artifact.id, threading.Event())
+                if cancel_event.is_set():
+                    raise ModelDownloadCancelledError("Model download was cancelled")
+                state = self._state_for_locked(artifact)
+                state["bytes_downloaded"] = downloaded
+                state["progress_completed"] = downloaded
+                if total is not None:
+                    state["total_bytes"] = total
+                    state["progress_total"] = total
+                if downloaded == total or downloaded % (16 * 1024 * 1024) < COPY_CHUNK_SIZE:
+                    self._save_index_locked()
+
+        def verify_shard_file(shard: LocalModelShard, shard_path: Path) -> str:
+            if not shard_path.is_file():
+                raise ValueError(f"Downloaded GGUF shard is missing: {shard.filename}")
+            _validate_gguf(shard_path)
+            actual_size = shard_path.stat().st_size
+            if actual_size != shard.size_bytes:
+                raise ValueError(
+                    f"Downloaded GGUF shard {shard.filename} size {actual_size} "
+                    f"does not match expected {shard.size_bytes}"
+                )
+            actual_sha256 = _sha256_file(shard_path)
+            if actual_sha256.casefold() != shard.sha256.casefold():
+                raise ValueError(
+                    f"Downloaded GGUF shard {shard.filename} SHA-256 does not match "
+                    "the curated artifact"
+                )
+            return actual_sha256
+
+        download_complete = False
+        try:
+            self._require_download_capacity(artifact)
+            progress(partial_size, total_bytes)
+            verified_shards: list[tuple[LocalModelShard, Path, str]] = []
+            if self._downloader is not None:
+                self._downloader(artifact, temporary, progress)
+                if self._cancel_events.setdefault(artifact.id, threading.Event()).is_set():
+                    raise ModelDownloadCancelledError("Model download was cancelled")
+                download_complete = True
+                for shard in shards:
+                    shard_partial = temporary / shard.filename
+                    actual_sha256 = verify_shard_file(shard, shard_partial)
+                    verified_shards.append((shard, shard_partial, actual_sha256))
+            else:
+                completed_bytes = 0
+                for shard in shards:
+                    shard_partial = temporary / shard.filename
+                    if shard_partial.is_file():
+                        existing_size = shard_partial.stat().st_size
+                        if existing_size > shard.size_bytes:
+                            shard_partial.unlink()
+                        elif existing_size == shard.size_bytes:
+                            try:
+                                existing_sha = verify_shard_file(shard, shard_partial)
+                            except (OSError, ValueError):
+                                shard_partial.unlink(missing_ok=True)
+                            else:
+                                verified_shards.append((shard, shard_partial, existing_sha))
+                                completed_bytes += shard.size_bytes
+                                progress(completed_bytes, total_bytes)
+                                continue
+                    shard_artifact = LocalModelArtifact(
+                        id=self._shard_cache_key(artifact, shard),
+                        model_id=artifact.model_id,
+                        display_name=f"{artifact.display_name}: {shard.filename}",
+                        format="gguf",
+                        backend=artifact.backend,
+                        filename=shard.filename,
+                        repo_id=artifact.repo_id,
+                        revision=artifact.revision,
+                        sha256=shard.sha256,
+                        size_bytes=shard.size_bytes,
+                    )
+
+                    def shard_progress(
+                        shard_downloaded: int,
+                        _shard_total: int | None,
+                        offset: int = completed_bytes,
+                    ) -> None:
+                        progress(offset + shard_downloaded, total_bytes)
+
+                    self._download_hugging_face_artifact(
+                        shard_artifact,
+                        shard_partial,
+                        shard_progress,
+                    )
+                    if self._cancel_events.setdefault(artifact.id, threading.Event()).is_set():
+                        raise ModelDownloadCancelledError("Model download was cancelled")
+                    try:
+                        actual_sha256 = verify_shard_file(shard, shard_partial)
+                    except (OSError, ValueError):
+                        shard_partial.unlink(missing_ok=True)
+                        raise
+                    verified_shards.append((shard, shard_partial, actual_sha256))
+                    completed_bytes += shard.size_bytes
+                    progress(completed_bytes, total_bytes)
+                download_complete = True
+
+            with self._lock:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                for shard, shard_partial, actual_sha256 in verified_shards:
+                    shard_target = target.parent / shard.filename
+                    os.replace(shard_partial, shard_target)
+                    shard_stats = shard_target.stat()
+                    self._verified_files[self._shard_cache_key(artifact, shard)] = (
+                        shard_stats.st_mtime_ns,
+                        shard_stats.st_size,
+                        actual_sha256,
+                    )
+                shutil.rmtree(temporary, ignore_errors=True)
+                actual_total = sum(shard.size_bytes for shard in shards)
+                first_sha256 = verified_shards[0][2]
+                state = self._states[artifact.id]
+                state.update(
+                    status="installed",
+                    bytes_downloaded=actual_total,
+                    total_bytes=actual_total,
+                    progress_unit="bytes",
+                    progress_completed=actual_total,
+                    progress_total=actual_total,
+                    sha256=first_sha256,
+                    path=str(target),
+                    error=None,
+                )
+                self._save_index_locked()
+            return target
+        except Exception as error:
+            with self._lock:
+                state = self._state_for_locked(artifact)
+                cancelled = isinstance(error, ModelDownloadCancelledError)
+                state.update(
+                    status="cancelled" if cancelled else "failed",
+                    bytes_downloaded=(self._payload_size(temporary) if temporary.exists() else 0),
+                    error=None if cancelled else self._download_error_message(error),
+                    path=None,
+                )
+                self._save_index_locked()
+            if download_complete:
+                shutil.rmtree(temporary, ignore_errors=True)
             raise
 
     def _download_snapshot_artifact(self, artifact: LocalModelArtifact) -> Path:

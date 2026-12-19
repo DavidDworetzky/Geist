@@ -511,6 +511,37 @@ behavior may change. OpenRouter identifies the Tencent endpoint as zero
 retention and not used for training. Enforce ZDR routing and re-check the
 endpoint policy before sending confidential workloads.
 
+## Local DeepSeek V4.1 Flash 1214 (GGUF)
+
+`deepseek-ai/DeepSeek-V4.1-Flash-1214` is the December 14, 2026 MIT-licensed
+DeepSeek V4.1 Flash checkpoint (~748B total parameters across the 552B MoE
+backbone, 196B Engram conditional-memory n-gram tables, and DSpark/vision
+components; ~8B prefill / 16B decode active parameters, 1,048,576-token
+context window, 393,216-token maximum output, native function calling, and
+reasoning).
+
+Geist curates one pinned multi-shard GGUF artifact for text-only local
+inference on Linux/Windows x64 through `llama-server` (requires `llama.cpp`
+`b11870`+ for `deepseek41`; the Docker image bundles `b13368` / `v1.2.0`):
+
+- Cross-platform (`llama_server`, Linux/Windows x64):
+  `ggml-org/DeepSeek-V4.1-Flash-1214-GGUF` `Q2_K` (6 split shards, ~334.8 GB /
+  311.8 GiB, pinned revision `82dd7161eb985b16fb3035f434a359398c3888fa`).
+  `Q2_K` preserves the routed down experts in native `MXFP4` with `Q8_0`
+  Engram KV tensors and `IQ4_NL` PLE tables (`ggml-org` also publishes a
+  smaller 6-shard `Q2_K_S` ~298.0 GB variant in the same repository).
+  Workstation-class host RAM/NVMe storage is required to download and run it.
+
+Apple Silicon / MLX limitation: Geist pins `mlx-lm==0.32.2`, which adds the
+`deepseek_v41` text backbone, but stock `mlx-lm 0.32.2` drops `.engram.`
+weights and does not implement Engram lookup/attention or the `omlx_deepseek_v41`
+(`oQ`) checkpoint layout used by published 1214 MLX quantizations
+(`mlx-community/DeepSeek-V4.1-Flash-1214-oQ*`, `Xylolabs/DeepSeek-V4.1-Flash-1214-MLX-*`).
+Accordingly, no curated MLX artifact is registered for this model.
+
+See the [DeepSeek-V4.1-Flash-1214 model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+and [ggml-org GGUF repository](https://huggingface.co/ggml-org/DeepSeek-V4.1-Flash-1214-GGUF).
+
 ## OpenRouter-hosted DeepSeek V4.1 Flash 1017
 
 Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
