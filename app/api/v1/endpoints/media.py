@@ -42,7 +42,10 @@ def local_manager(model: str, operator: OperatorPrincipal = Depends(_manage)) ->
 
 @router.get("/loras/{model}")
 def loras(model: str, operator: OperatorPrincipal = Depends(local_manager)):
-    return video_loras.library(operator.workspace_id, model)
+    try:
+        return video_loras.library(operator.workspace_id, model)
+    except video_loras.LibraryUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @router.post("/loras/{model}", status_code=201)
@@ -80,6 +83,8 @@ def delete_adapter(
 ):
     try:
         return media.remove_lora(operator.workspace_id, model, identifier)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 

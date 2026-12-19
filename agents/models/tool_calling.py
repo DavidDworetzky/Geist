@@ -189,7 +189,7 @@ class ToolContext:
     disabled_tools: frozenset[str] = frozenset()
     local_operator: bool = False
     local_video_library: bool = False
-    video_stacks: dict[str, list[dict[str, Any]]] = field(default_factory=dict, repr=False)
+    video_stacks: dict[str, list[dict[str, Any]] | None] = field(default_factory=dict, repr=False)
 
 
 class InvocationApproval:

@@ -353,7 +353,7 @@ class ChatOrchestrator:
             arguments["seed"] = secrets.randbits(31)
         invocation = ToolCall.create(call.name, arguments)
         if call.name == "video.generate_local" and definition and definition.arguments_model:
-            with suppress(ValidationError):
+            try:
                 validated = definition.arguments_model.model_validate(arguments)
                 requested = getattr(validated, "loras", None)
                 if getattr(validated, "disable_loras", False):
@@ -361,6 +361,9 @@ class ChatOrchestrator:
                 if requested is None:
                     requested = video_loras.library(context.workspace_id).defaults.loras
                 context.video_stacks[invocation.id] = [a.model_dump() for a in requested]
+            except (ValidationError, video_loras.LibraryUnavailableError):
+                # Never substitute later defaults for a failed approval snapshot.
+                context.video_stacks[invocation.id] = None
         return invocation
 
     @staticmethod
@@ -636,13 +639,17 @@ class ChatOrchestrator:
 
     def _build_tool_preview(self, call: ToolCall, context: ToolContext) -> dict[str, Any] | None:
         if call.id in context.video_stacks:
-            if not context.local_operator:
+            stack = context.video_stacks[call.id]
+            if not context.local_operator or stack is None:
                 return None
-            names = {e.id: e.name for e in video_loras.library(context.workspace_id).entries}
+            names = {
+                e.id: e.name
+                for e in video_loras.library(context.workspace_id, display_only=True).entries
+            }
             return {
                 "loras": [
                     {"name": names.get(a["id"], "Unavailable"), "weight": a["weight"]}
-                    for a in context.video_stacks[call.id]
+                    for a in stack
                 ]
             }
         if call.name not in {"workspace.write_file", "workspace.edit_file"}:

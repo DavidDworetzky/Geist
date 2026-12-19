@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -68,11 +69,23 @@ def directory(workspace: int, model: str) -> Path:
     return default_data_dir() / "media" / "loras" / str(int(workspace)) / model
 
 
-def library(workspace: int, model: str = MODEL) -> Library:
+class LibraryUnavailableError(ValueError):
+    pass
+
+
+def library(workspace: int, model: str = MODEL, *, display_only: bool = False) -> Library:
     path = directory(workspace, model) / "library.json"
-    if not path.exists():
+    try:
+        return Library.model_validate_json(path.read_bytes())
+    except FileNotFoundError:
         return Library()
-    return Library.model_validate_json(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Cannot read LoRA library (%s)", type(exc).__name__)
+        if display_only:
+            return Library()
+        raise LibraryUnavailableError(
+            "Cannot read the LoRA library. Check local storage or disable LoRAs."
+        ) from None
 
 
 def save(folder: Path, data: Library) -> None:
@@ -96,7 +109,7 @@ def remove(workspace: int, model: str, identifier: str) -> Library:
         data = library(workspace, model)
         entry = next((e for e in data.entries if e.id == identifier), None)
         if entry is None:
-            raise ValueError("Unknown LoRA")
+            raise LookupError("Unknown LoRA")
         data.entries.remove(entry)
         data.defaults.loras = [a for a in data.defaults.loras if a.id != identifier]
         folder = directory(workspace, model)
@@ -218,11 +231,21 @@ def import_file(workspace: int, model: str, name: str, source: BinaryIO) -> Libr
         identifier = digest.hexdigest()
         with _lock:
             data = library(workspace, model)
-            if not any(e.id == identifier for e in data.entries):
+            known = any(e.id == identifier for e in data.entries)
+            if not known:
                 if len(data.entries) >= 64:
                     raise ValueError("The model library already contains 64 LoRAs")
                 data.entries.append(Entry(id=identifier, name=name.strip(), size=size))
-            path.replace(folder / (identifier + ".safetensors"))
+            destination = folder / (identifier + ".safetensors")
+            if destination.is_file() and not destination.is_symlink():
+                # Keep a healthy copy in place while a worker may have it open.
+                # A re-import can still repair a damaged copy.
+                with destination.open("rb") as stored:
+                    if hashlib.file_digest(stored, "sha256").hexdigest() == identifier:
+                        if not known:
+                            save(folder, data)
+                        return data
+            path.replace(destination)
             save(folder, data)
             return data
 

@@ -339,7 +339,7 @@ class ToolRegistry:
         self, definition: ToolDefinition, context: ToolContext | None
     ) -> ToolDefinition:
         if definition.name == "video.generate_local" and context and context.local_video_library:
-            library = video_loras.library(context.workspace_id)
+            library = video_loras.library(context.workspace_id, display_only=True)
             choices = [{"id": e.id, "name": e.name} for e in library.entries]
             definition = replace(
                 definition,
@@ -533,6 +533,17 @@ class ToolRegistry:
                 )
             arguments = call.arguments
 
+        if (
+            call.name == "video.generate_local"
+            and call.id in context.video_stacks
+            and context.video_stacks[call.id] is None
+        ):
+            return ToolResult(
+                call=call,
+                status="failed",
+                error="tool_unavailable",
+                content="Could not resolve the video settings. Retry or disable LoRAs.",
+            )
         handler = definition.handler
         assert handler is not None  # guaranteed by ToolDefinition.__post_init__
         handler_context = replace(context, current_call_id=call.id)

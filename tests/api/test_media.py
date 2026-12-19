@@ -1,5 +1,6 @@
 import errno
 import json
+import os
 import struct
 import threading
 import time
@@ -468,7 +469,11 @@ def test_adapter_import_and_validation(client, tmp_path):
         == 422
     )
     first = add_adapter(client)
-    assert add_adapter(client) == first
+    original = video_loras.directory(1, video_loras.MODEL) / (first + ".safetensors")
+    with original.open("rb") as active:
+        assert add_adapter(client) == first
+        assert original.stat().st_ino == os.fstat(active.fileno()).st_ino
+    assert client.delete(LORAS + "/" + "b" * 64).status_code == 404
     assert len(client.get(LORAS).json()["entries"]) == 1
     assert not video_loras.library(2).entries
     selected = {"id": first, "weight": 0.7}
@@ -490,6 +495,63 @@ def test_adapter_import_and_validation(client, tmp_path):
     retry.mkdir()
     with pytest.raises(ValueError, match="changed"):
         video_loras.stage(1, video_loras.MODEL, stack, retry, threading.Event())
+
+
+def test_unreadable_library_isolated_from_chat_and_gallery(client, monkeypatch):
+    identifier = add_adapter(client)
+    client.put(LORAS, json={"loras": [{"id": identifier}]})
+    client.put("/api/v1/user-settings/", json={"video_model": video_loras.MODEL})
+    monkeypatch.setattr(native, "render", fake_render)
+    job = media.submit(1, "good", video_loras.MODEL, native.Options(prompt="Lake"), None)
+    wait_for(client, job["id"], "succeeded")
+    path = video_loras.directory(1, video_loras.MODEL) / "library.json"
+    saved = path.read_bytes()
+    path.write_bytes(b"{")
+    assert client.get(LORAS).status_code == 503
+    assert client.put(LORAS, json={"loras": []}).status_code == 422
+    assert path.read_bytes() == b"{"
+    assert client.get(API + "/jobs/" + job["id"]).json()["lora_names"][identifier] == "Missing LoRA"
+    context = ToolContext(
+        workspace_id=1,
+        chat_id=None,
+        run_id="broken",
+        permission_mode="auto_approve",
+        local_operator=True,
+        local_video_library=True,
+    )
+    registry = build_default_tool_registry()
+    try:
+        name = "video.generate_local"
+        assert registry.definitions_for_context(context)
+        orchestrator = ChatOrchestrator(registry)
+        invalid = orchestrator._new_invocation(
+            ToolCall.create(name, {"prompt": "Lake", "loras": [{"id": identifier, "weight": 4}]}),
+            context,
+        )
+        assert registry.execute(invalid, context).error == "invalid_arguments"
+        pending = orchestrator._new_invocation(ToolCall.create(name, {"prompt": "Lake"}), context)
+        assert orchestrator._build_tool_preview(pending, context) is None
+        off = orchestrator._new_invocation(
+            ToolCall.create(name, {"prompt": "Lake", "loras": []}), context
+        )
+        assert registry.execute(off, context).succeeded
+        path.write_bytes(saved)
+        assert registry.execute(pending, context).error == "tool_unavailable"
+    finally:
+        registry.shutdown()
+
+
+def test_corrupt_pending_recipe_prevents_deletion(client, monkeypatch):
+    identifier = add_adapter(client)
+    monkeypatch.setattr(media, "start", lambda: None)
+    job = media.submit(1, "pending", video_loras.MODEL, native.Options(prompt="Lake"), None)
+    with media.SessionLocal() as db:
+        db.get(media.MediaJob, job["id"]).recipe = "null"
+        db.commit()
+    result = client.delete(LORAS + "/" + identifier)
+    assert result.status_code == 409
+    assert "pending recipe" in result.json()["detail"]
+    assert client.get(LORAS).json()["entries"]
 
 
 def test_default_stack_and_direct_overrides(client, monkeypatch):

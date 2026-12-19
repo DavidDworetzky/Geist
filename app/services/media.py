@@ -216,12 +216,18 @@ def remove_lora(workspace: int, model: str, identifier: str) -> video_loras.Libr
             .filter_by(user_id=workspace, model=model)
             .filter(MediaJob.status.in_(PENDING))
         )
-        if any(
-            a["id"] == identifier
-            for row in pending
-            for a in json.loads(row.recipe).get("loras", [])
-        ):
-            raise ValueError("Finish or cancel jobs using this LoRA first")
+        for row in pending:
+            try:
+                recipe = json.loads(row.recipe)
+                if not isinstance(recipe, dict):
+                    raise ValueError("Invalid recipe")
+                stack = video_loras.Stack(loras=recipe.get("loras", []))
+            except (ValueError, TypeError, RecursionError):
+                raise ValueError(
+                    "Cannot verify a pending recipe. Finish or cancel the job first."
+                ) from None
+            if any(a.id == identifier for a in stack.loras):
+                raise ValueError("Finish or cancel jobs using this LoRA first")
         return video_loras.remove(workspace, model, identifier)
 
 
@@ -244,7 +250,10 @@ def public(row: MediaJob, detail: bool = False, *, local: bool = False) -> dict:
         if isinstance(data["recipe"], dict) and not local:
             data["recipe"].pop("loras", None)
         if isinstance(data["recipe"], dict) and data["recipe"].get("loras"):
-            names = {e.id: e.name for e in video_loras.library(row.user_id, row.model).entries}
+            names = {
+                e.id: e.name
+                for e in video_loras.library(row.user_id, row.model, display_only=True).entries
+            }
             data["lora_names"] = {
                 a["id"]: names.get(a["id"], "Missing LoRA") for a in data["recipe"]["loras"]
             }
@@ -277,7 +286,7 @@ def submit(
             raise ValueError("Install this local model first")
         if db.query(MediaJob).filter(MediaJob.status.in_(PENDING)).count() >= 8:
             raise ValueError("Media queue is full")
-        if model == video_loras.MODEL:
+        if model == video_loras.MODEL and getattr(options, "loras", None) != []:
             stack = video_loras.library(workspace, model).resolve(getattr(options, "loras", None))
             options = options.model_copy(update={"loras": stack})
         spec = native.recipe(model, options, secrets.randbits(31))
