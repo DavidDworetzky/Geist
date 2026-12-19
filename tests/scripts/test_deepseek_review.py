@@ -1422,6 +1422,42 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
     assert "Mode: agentic (3 turn(s), 5 read-only tool call(s))." in agentic_body
 
 
+def test_sanitize_markdown_escapes_mentions_in_a_code_span_split_by_the_cut() -> None:
+    sanitized = deepseek.sanitize_markdown("intro `call @Org/team " + "x" * 50 + "`", 30)
+
+    assert "@\u200bOrg/team" in sanitized
+    assert len(sanitized) <= 30
+
+
+def test_close_open_fence_matches_tilde_and_longer_backtick_fences() -> None:
+    assert deepseek.close_open_fence("~~~python\nx = 1") == "~~~python\nx = 1\n~~~"
+    assert deepseek.close_open_fence("````\n```\nx") == "````\n```\nx\n````"
+    assert deepseek.close_open_fence("```py\nx\n```") == "```py\nx\n```"
+    assert deepseek.close_open_fence("~~~\nx\n```") == "~~~\nx\n```\n~~~"
+
+
+def test_format_review_body_stays_under_the_comment_limit_and_keeps_details() -> None:
+    outcome = deepseek.ReviewOutcome(
+        summary="Large review.",
+        findings=[],
+        commentable_lines={},
+        reviewed_paths=["app/a.py"],
+        skipped=[],
+        unreviewed=[],
+    )
+    detail = "\n".join(["line"] * 2_000)
+    findings = [finding(title=f"Finding {index}", detail=detail) for index in range(20)]
+
+    body = deepseek.format_review_body(
+        outcome, inline=[], general=findings, model="m", reasoning_effort="high", head_sha="abc"
+    )
+
+    assert len(body) <= deepseek.MAX_COMMENT_CHARS
+    assert body.rstrip().endswith("</details>")
+    assert "more finding(s) omitted to fit GitHub's comment size limit." in body
+    assert "1. **High · correctness:** Finding 0" in body
+
+
 def test_format_review_body_lists_inline_and_unattached_findings_by_severity() -> None:
     outcome = deepseek.ReviewOutcome(
         summary="Adds a cache.",
