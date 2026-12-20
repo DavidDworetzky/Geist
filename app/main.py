@@ -36,6 +36,7 @@ from app.api.v1.endpoints.files import router as files_router
 from app.api.v1.endpoints.jobs import router as jobs_router
 from app.api.v1.endpoints.mcp import router as mcp_router
 from app.api.v1.endpoints.memory import router as memory_router
+from app.api.v1.endpoints.memory_sync import router as memory_sync_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
 from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
@@ -1123,6 +1124,7 @@ def create_app(
     app.include_router(models_router, prefix="/api/v1/models", tags=["models"])
     app.include_router(jobs_router, prefix="/api/v1/jobs", tags=["jobs"])
     app.include_router(memory_router, prefix="/api/v1/memory", tags=["memory"])
+    app.include_router(memory_sync_router, prefix="/api/v1/internal/memory-sync", tags=["memory"])
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
     app.include_router(security_router, prefix="/api/v1/security", tags=["security"])
