@@ -64,7 +64,7 @@ def _check(cancel: Event | None) -> None:
         raise CancelledError
 
 
-def verify_files(directory: Path, cancel: Event | None = None) -> None:
+def verify_files(directory: Path, cancel: Event | None = None, *, digests: bool = True) -> None:
     """Validate all inputs before Transformers can discover configuration or weights."""
     if not directory.is_dir() or directory.is_symlink():
         raise ValueError("Missing local encoder directory")
@@ -76,6 +76,8 @@ def verify_files(directory: Path, cancel: Event | None = None) -> None:
         path = directory / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
             raise ValueError("Incomplete local encoder snapshot")
+        if not digests:
+            continue
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             while chunk := stream.read(4 * 1024 * 1024):
@@ -100,15 +102,16 @@ def _load(directory: Path) -> _Batch:
         .eval()
     )
 
-    @torch.inference_mode()
     def encode(texts: list[str]) -> list[list[float]]:
         batch = tokenizer(texts, padding=True, truncation=False, return_tensors="pt")
         if batch.input_ids.shape[1] > _MAX_TOKENS:
             raise InputTooLongError("Encoder input exceeds the token budget")
-        hidden = model(**batch).last_hidden_state
-        mask = batch.attention_mask.unsqueeze(-1)
-        pooled = (hidden * mask).sum(1) / mask.sum(1)
-        return torch.nn.functional.normalize(pooled, dim=1).tolist()
+        with torch.inference_mode():
+            hidden = model(**batch).last_hidden_state
+            mask = batch.attention_mask.unsqueeze(-1)
+            pooled = (hidden * mask).sum(1) / mask.sum(1)
+            vectors: list[list[float]] = torch.nn.functional.normalize(pooled, dim=1).tolist()
+        return vectors
 
     return encode
 
@@ -140,13 +143,20 @@ class HistoryEncoder:
         if self._batch is None:
             try:
                 verify_files(self._directory, cancel)
-                _check(cancel)
+            except (OSError, ValueError):
+                raise EncoderUnavailableError(
+                    "Invalid encoder files. Remove and download again."
+                ) from None
+            _check(cancel)
+            try:
                 batch = _load(self._directory)
                 _check(cancel)
             except CancelledError:
                 raise
             except Exception:
-                raise EncoderUnavailableError("Local history encoder could not load") from None
+                raise EncoderUnavailableError(
+                    "Cannot load encoder. Check local-transformers."
+                ) from None
             self._batch = batch
         return self._batch
 

@@ -187,8 +187,17 @@ def _doctor_command(args: argparse.Namespace) -> int:
 
 
 def _history_encoder_command(args: argparse.Namespace) -> int:
-    from app.services.history_encoder import HistoryEncoder
-    from app.services.local_models import HISTORY_ENCODER, history_encoder_store
+    from app.services.history_encoder import EncoderUnavailableError, HistoryEncoder
+
+    try:
+        from app.services.local_models import (
+            HISTORY_ENCODER,
+            InsufficientStorageError,
+            history_encoder_store,
+        )
+    except ImportError:
+        print("History encoder requires Geist's model management dependencies.", file=sys.stderr)
+        return 1
 
     store = None
     try:
@@ -206,7 +215,7 @@ def _history_encoder_command(args: argparse.Namespace) -> int:
             "runtime_available": state["runtime_ready"],
         }
         if args.action == "download" and state["status"] != "installed":
-            raise RuntimeError("Encoder verification failed")
+            raise ValueError("Encoder verification failed")
         if args.action == "check":
             if state["status"] != "installed" or not state["runtime_ready"]:
                 print(json.dumps(report))
@@ -221,12 +230,27 @@ def _history_encoder_command(args: argparse.Namespace) -> int:
         return 0
     except KeyboardInterrupt:
         return 130
+    except InsufficientStorageError:
+        message = "Insufficient storage for the history encoder. Free disk space and retry."
+    except EncoderUnavailableError as error:
+        # Only the provider's fixed diagnostics are safe to expose.
+        message = str(error)
+    except (ValueError, KeyError, TypeError):
+        message = "Invalid encoder files or metadata. Remove the snapshot and download again."
+    except ImportError:
+        message = "Missing encoder dependencies. Check the local-transformers installation."
     except Exception:
-        print("History encoder operation failed. Check the local installation.", file=sys.stderr)
-        return 1
+        # Hub and filesystem exceptions may contain private URLs or paths.
+        message = (
+            "Encoder download failed. Check connectivity and storage, then retry."
+            if args.action == "download"
+            else "Encoder operation failed. Check model storage and permissions."
+        )
     finally:
         if store is not None:
             store.shutdown()
+    print(message, file=sys.stderr)
+    return 1
 
 
 def _history_index_command(args: argparse.Namespace) -> int:

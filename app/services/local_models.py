@@ -950,7 +950,7 @@ class LocalModelManager:
         if artifact.revision and manifest.get("revision") != artifact.revision:
             raise ValueError("Managed MLX snapshot revision does not match the curated artifact")
         if artifact.validation_profile == "history_e5":
-            history_encoder.verify_files(path)
+            history_encoder.verify_files(path, digests=verify_weights)
         elif artifact.validation_profile == "kokoro_tts_mlx":
             kokoro_required = (
                 "config.json",
@@ -1388,6 +1388,8 @@ class LocalModelManager:
         with self._lock:
             state = self._state_for_locked(artifact)
             if state.get("status") == "installed" and target.is_dir():
+                if artifact.validation_profile == "history_e5":
+                    self._verify_snapshot(artifact, target)
                 return target
             state.update(
                 status="downloading",
@@ -1893,7 +1895,7 @@ class LocalModelManager:
 
         token = (
             False
-            if artifact == HISTORY_ENCODER
+            if artifact.id == HISTORY_ENCODER.id
             else os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
         )
 

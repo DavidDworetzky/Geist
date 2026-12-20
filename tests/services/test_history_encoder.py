@@ -4,7 +4,9 @@ import hashlib
 import json
 import math
 import sys
+import traceback
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -130,13 +132,14 @@ def test_failures_do_not_include_input(snapshot, monkeypatch):
         raise RuntimeError(str(texts))
 
     monkeypatch.setattr(encoder, "_load", lambda _: fail)
+    private = "private message"
     with pytest.raises(encoder.EncoderUnavailableError) as caught:
-        encoder.HistoryEncoder(snapshot).encode(["private message"], "query")
-    assert "private message" not in str(caught.value)
+        encoder.HistoryEncoder(snapshot).encode([private], "query")
+    assert private not in "".join(traceback.format_exception(caught.value))
     monkeypatch.setattr(encoder, "_load", fail)
     with pytest.raises(encoder.EncoderUnavailableError) as caught:
         encoder.HistoryEncoder(snapshot).load()
-    assert str(snapshot) not in str(caught.value)
+    assert str(snapshot) not in "".join(traceback.format_exception(caught.value))
 
 
 def test_local_only_loader_rejects_token_overflow_before_inference(snapshot, monkeypatch):
@@ -172,7 +175,7 @@ def test_local_only_loader_rejects_token_overflow_before_inference(snapshot, mon
         def __call__(self, **kwargs):
             pytest.fail("no inference on truncated passages")
 
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(inference_mode=lambda: lambda fn: fn))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(inference_mode=nullcontext))
     monkeypatch.setitem(
         sys.modules, "transformers", SimpleNamespace(AutoModel=Model, AutoTokenizer=Tokenizer)
     )
@@ -214,11 +217,55 @@ def test_cli_lifecycle_only_download_fetches(snapshot, tmp_path, monkeypatch, ca
     assert invoke("check")["dimensions"] == 384
     monkeypatch.setattr(encoder, "runtime_available", lambda: False)
     assert not invoke("check", 1)["runtime_available"]
+    monkeypatch.setattr(encoder, "runtime_available", lambda: True)
     weights = next(home.rglob("model.safetensors"))
     weights.write_bytes(b"!" * weights.stat().st_size)
+    assert invoke("status")["status"] == "installed"  # Size check only.
+    for action in ("check", "download"):
+        assert cli.main(["history-encoder", action]) == 1
+        error = capsys.readouterr().err
+        assert "Invalid encoder files" in error and str(home) not in error
+    weights.write_bytes(b"short")
     assert invoke("status")["status"] == "not_installed"
     assert invoke("remove")["status"] == "not_installed"
     assert not weights.exists()
     assert len(requests) == 1
     assert not (home / "index.json").exists()
     assert (snapshot / "model.safetensors").exists()
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (models.InsufficientStorageError, "Free disk space"),
+        (ConnectionError, "connectivity"),
+        (ValueError, "Invalid encoder files"),
+    ],
+)
+def test_cli_sanitizes_download_errors(tmp_path, monkeypatch, capsys, failure, message):
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(tmp_path))
+
+    def fail(*args):
+        raise failure("private server URL")
+
+    monkeypatch.setattr(models.LocalModelManager, "download_artifact", fail)
+    assert cli.main(["history-encoder", "download"]) == 1
+    output = capsys.readouterr()
+    assert not output.out and message in output.err
+    assert "private server" not in output.err
+
+
+def test_public_download_does_not_depend_on_display_metadata(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    import huggingface_hub
+
+    requests = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **kw: requests.append(kw))
+    artifact = replace(models.HISTORY_ENCODER, display_name="Renamed")
+    manager = models.LocalModelManager(tmp_path, artifacts=(artifact,))
+    try:
+        manager._download_hugging_face_snapshot(artifact, tmp_path, lambda *_: None)
+    finally:
+        manager.shutdown()
+    assert requests[0]["token"] is False
