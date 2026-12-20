@@ -117,11 +117,17 @@ def remove(workspace: int, model: str, identifier: str) -> Library:
         entry = next((e for e in data.entries if e.id == identifier), None)
         if entry is None:
             raise LookupError("Unknown LoRA")
+        previous = data.model_copy(deep=True)
         data.entries.remove(entry)
         data.defaults.loras = [a for a in data.defaults.loras if a.id != identifier]
         folder = directory(workspace, model)
         save(folder, data)
-        (folder / (entry.id + ".safetensors")).unlink(missing_ok=True)
+        try:
+            (folder / (entry.id + ".safetensors")).unlink(missing_ok=True)
+        except OSError:
+            # A locked adapter must stay discoverable so the operator can retry.
+            save(folder, previous)
+            raise
         return data
 
 

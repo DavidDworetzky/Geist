@@ -5,6 +5,8 @@ import os
 import struct
 import threading
 import time
+from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -437,6 +439,24 @@ def test_adapter_capture_drains_after_limit(monkeypatch):
     assert not stream.read()
 
 
+def test_inherited_output_handle_cannot_stall_worker(tmp_path, monkeypatch):
+    read_fd, write_fd = os.pipe()
+    reader = os.fdopen(read_fd, "rb")
+    process = SimpleNamespace(stdout=reader, returncode=0, poll=lambda: 0)
+    monkeypatch.setattr(native.subprocess, "Popen", lambda *a, **kw: nullcontext(process))
+    # An inherited write handle stays open even though the direct child exited.
+    # The timer bounds this regression test if the join ever becomes unbounded.
+    with os.fdopen(write_fd, "wb") as writer:
+        timer = threading.Timer(6, writer.close)
+        timer.start()
+        try:
+            with pytest.raises(TimeoutError, match="verification output"):
+                native.execute(tmp_path, ["sd-cli", "--lora-model-dir"], threading.Event(), 60)
+            assert process.stdout is None
+        finally:
+            timer.cancel()
+
+
 def test_adapter_import_limit(client, monkeypatch):
     from fastapi import HTTPException, UploadFile
 
@@ -583,6 +603,28 @@ def test_unreadable_library_isolated_from_chat_and_gallery(client, monkeypatch):
         registry.shutdown()
 
 
+def test_locked_adapter_delete_preserves_library_for_retry(client, monkeypatch):
+    identifier = add_adapter(client)
+    stack = {"loras": [{"id": identifier, "weight": 0.5}]}
+    before = client.put(LORAS, json=stack).json()
+    path = video_loras.directory(1, video_loras.MODEL) / (identifier + ".safetensors")
+    original = Path.unlink
+
+    def locked(file, *args, **kwargs):
+        if file == path:
+            raise PermissionError("locked")
+        return original(file, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", locked)
+        result = client.delete(LORAS + "/" + identifier)
+        assert result.status_code == 409
+        assert client.get(LORAS).json() == before
+        assert path.exists()
+    assert client.delete(LORAS + "/" + identifier).status_code == 200
+    assert not path.exists()
+
+
 def test_corrupt_pending_recipe_prevents_deletion(client, monkeypatch):
     identifier = add_adapter(client)
     monkeypatch.setattr(media, "start", lambda: None)
@@ -679,6 +721,54 @@ def test_preview_locality_is_bound_to_request_and_not_persisted(
         with media.SessionLocal() as db:
             history = db.query(media.ChatSession).one().chat_history
             assert identifier not in history and "Private style" not in history
+    finally:
+        registry.shutdown()
+
+
+def test_nonstreaming_invalid_video_stacks_skip_approval(client, monkeypatch):
+    identifier = add_adapter(client)
+    client.put("/api/v1/user-settings/", json={"video_model": video_loras.MODEL})
+    stacks = [
+        [{"id": "f" * 64}],
+        [{"id": identifier, "weight": 0}],
+        [{"id": identifier}, {"id": identifier}],
+    ]
+
+    class Backend:
+        supports_native_tool_calling = True
+        turns = 0
+
+        def stream_model_turn(self, messages, tools, config):
+            self.turns += 1
+            if self.turns <= len(stacks):
+                tool = next(t for t in tools if t.name == "video.generate_local")
+                assert "loras" in tool.parameters_schema()["properties"]
+                call = ToolCall.create(
+                    tool.name, {"prompt": "Lake", "loras": stacks[self.turns - 1]}
+                )
+                yield ModelEvent.turn_complete(ModelTurn(tool_calls=[call]))
+            else:
+                yield ModelEvent.turn_complete(ModelTurn(text="Check the stack."))
+
+    monkeypatch.setattr("agents.local_agent.LocalAgent", Backend)
+    registry = build_default_tool_registry()
+    orchestrator = ChatOrchestrator(
+        registry, permissions_loader=lambda _: AgentPermissions(mode="require_approval")
+    )
+    try:
+        completion = orchestrator.complete(
+            backend=Backend(),
+            prompt="Generate a video",
+            workspace_id=1,
+            chat_id=None,
+            config=ModelRequestConfig(),
+            system_prompt=None,
+            memory_enabled=False,
+            local_operator=True,
+        )
+        assert [t.error for t in completion.tool_calls] == ["invalid_arguments"] * 3
+        assert all(not t.requires_approval for t in completion.tool_calls)
+        assert client.get(API + "/jobs").json() == []
     finally:
         registry.shutdown()
 

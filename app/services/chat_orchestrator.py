@@ -360,10 +360,10 @@ class ChatOrchestrator:
                 requested = getattr(validated, "loras", None)
                 if getattr(validated, "disable_loras", False):
                     requested = []
-                if requested is None:
-                    requested = video_loras.library(context.workspace_id).defaults.loras
+                if requested != []:
+                    requested = video_loras.library(context.workspace_id).resolve(requested)
                 context.video_stacks[invocation.id] = [a.model_dump() for a in requested]
-            except video_loras.LibraryUnavailableError:
+            except ValueError:
                 # Never substitute later defaults for a failed approval snapshot.
                 context.video_stacks[invocation.id] = None
         return invocation
@@ -1253,8 +1253,12 @@ class ChatOrchestrator:
                     session_approved = can_grant and self.grants.allows(
                         grant_scope, call.name, fingerprint
                     )
+                    invalid_video = (
+                        call.id in context.video_stacks and context.video_stacks[call.id] is None
+                    )
                     requires_approval = bool(
                         definition
+                        and not invalid_video
                         and tool_requires_approval(definition, context)
                         and not session_approved
                     )
@@ -1282,6 +1286,13 @@ class ChatOrchestrator:
                             status="failed",
                             content=f"BLOCKED: tool was not offered to this model turn: {call.name}",
                             error="tool_not_offered",
+                        )
+                    elif invalid_video:
+                        security_block = ToolResult(
+                            call=call,
+                            status="failed",
+                            content="Invalid or unavailable video settings. Check the arguments or disable LoRAs.",
+                            error="invalid_arguments",
                         )
                     if (
                         security_block is None

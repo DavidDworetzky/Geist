@@ -85,6 +85,10 @@ def delete_adapter(
 ):
     try:
         return media.remove_lora(operator.workspace_id, model, identifier)
+    except OSError as exc:
+        raise HTTPException(
+            409, "Cannot remove LoRA. Check local storage and close any open file before retrying."
+        ) from exc
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:

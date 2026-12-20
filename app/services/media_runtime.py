@@ -335,6 +335,11 @@ def _capture_adapter_report(stream: BinaryIO, report: bytearray) -> None:
             report.extend(chunk[: MAX_ADAPTER_REPORT - len(report)])
 
 
+def _read_adapter_pipe(stream: BinaryIO, report: bytearray) -> None:
+    with stream:
+        _capture_adapter_report(stream, report)
+
+
 def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int) -> None:
     check(cancel)
     verify_adapters = args[0] == "sd-cli" and "--lora-model-dir" in args
@@ -351,9 +356,12 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
         report = bytearray()
         if verify_adapters and process.stdout is not None:
             reader = threading.Thread(
-                target=_capture_adapter_report, args=(process.stdout, report), daemon=True
+                target=_read_adapter_pipe, args=(process.stdout, report), daemon=True
             )
             reader.start()
+            # The reader owns the pipe. Popen.__exit__ must not block closing
+            # a stream still held open by an inherited writer.
+            process.stdout = None
         deadline = time.monotonic() + timeout
         try:
             while process.poll() is None:
@@ -366,7 +374,9 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
                 process.kill()
                 process.wait()
             if reader is not None:
-                reader.join()
+                reader.join(timeout=2)
+        if reader is not None and reader.is_alive():
+            raise TimeoutError("Timed out waiting for LoRA verification output.")
         if process.returncode:
             logging.getLogger(__name__).error(
                 "Native media command %s exited with code %d", args[0], process.returncode
