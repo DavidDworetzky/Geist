@@ -448,7 +448,7 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
 )
 
 
-# Separate from chat and voice inventories. Only the operator CLI manages this snapshot.
+# Separate from chat and voice inventories. The local recall controls and operator CLI manage this snapshot.
 HISTORY_ENCODER = LocalModelArtifact(
     id="multilingual-e5-small",
     model_id=history_encoder.MODEL_ID,

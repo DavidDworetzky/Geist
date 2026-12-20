@@ -143,6 +143,7 @@ def build_semantic_index(
     *,
     after: int = 0,
     cancel: Event | None = None,
+    incremental: bool = False,
 ) -> Iterator[Progress]:
     def seal(history: str, key: bytes, workspace: int, chat: int, generation: bytes) -> bytes:
         # Reject obviously oversized chats before spending CPU on the first batch.
@@ -164,6 +165,7 @@ def build_semantic_index(
         seal=seal,
         after=after,
         cancel=cancel,
+        incremental=incremental,
     )
 
 

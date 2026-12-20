@@ -3,12 +3,13 @@
 import hmac
 import json
 import os
+import re
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from threading import Event, Lock
 from typing import Literal
 
-from sqlalchemy import case, column, func, table
+from sqlalchemy import Connection, case, column, func, table
 from sqlalchemy.orm import Query
 
 from app.models.database.chat_session import ChatSession
@@ -37,20 +38,42 @@ _lock = Lock()
 _encoder: history_encoder.HistoryEncoder | None = None
 
 
-def enabled() -> bool:
-    return os.environ.get("GEIST_SEMANTIC_RECALL") == "1"
+def preference(conn: Connection, workspace: int) -> bool | None:
+    """Keep opt-in local to the SQLite workspace, outside synchronized UI preferences."""
+    if conn.dialect.name != "sqlite":
+        return False
+    if not conn.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_recall_setting'"
+    ).first():
+        return None
+    value = conn.exec_driver_sql(
+        "SELECT enabled FROM history_recall_setting WHERE workspace_id = ?", (workspace,)
+    ).scalar_one_or_none()
+    return None if value is None else value == 1
+
+
+def enabled(conn: Connection, workspace: int) -> bool:
+    saved = preference(conn, workspace)
+    return os.environ.get("GEIST_SEMANTIC_RECALL") == "1" if saved is None else saved
 
 
 def eligible(params: RecallParams) -> bool:
     # Single tokens, codes and mixed punctuation need literal evidence.
     terms = params.query.split()
     return (
-        enabled()
-        and params.match == "keywords"
+        params.match == "keywords"
         and len(terms) >= 2
         and _NEGATIONS.isdisjoint(params.query.casefold().split())
         and all(term.isalpha() and not (len(term) > 1 and term.isupper()) for term in terms)
     )
+
+
+def near_miss(query: str, excerpt: str) -> bool:
+    """High word overlap can hide a changed subject, action or qualifier."""
+    words = set(query.casefold().split())
+    shared = words.intersection(re.findall(r"\w+", excerpt.casefold()))
+    # If most of the query was copied, require the remaining terms too.
+    return len(shared) >= 3 and len(words) / 2 < len(shared) < len(words)
 
 
 def close_encoder() -> None:
@@ -66,7 +89,7 @@ def _check(cancel: Event | None) -> None:
         raise CancelledError()
 
 
-def _query_vector(query: str, cancel: Event | None) -> list[float]:
+def shared_encoder(cancel: Event | None) -> history_encoder.HistoryEncoder:
     global _encoder
     while not _lock.acquire(timeout=0.1):
         _check(cancel)
@@ -74,9 +97,13 @@ def _query_vector(query: str, cancel: Event | None) -> list[float]:
         _check(cancel)
         if _encoder is None:
             _encoder = semantic_history_index.managed_encoder()
-        return _encoder.encode([query], "query", cancel)[0]
+        return _encoder
     finally:
         _lock.release()
+
+
+def _query_vector(query: str, cancel: Event | None) -> list[float]:
+    return shared_encoder(cancel).encode([query], "query", cancel)[0]
 
 
 @dataclass(frozen=True)
@@ -101,6 +128,8 @@ def select(
     """Score independent of lexical negatives, within the same scoped page."""
     if not covered:
         return None, False
+    if not enabled(rows.session.connection(), workspace):
+        return None, True
     try:
         vector = _query_vector(params.query, cancel)
     except (history_encoder.EncoderUnavailableError, history_encoder.InputTooLongError):

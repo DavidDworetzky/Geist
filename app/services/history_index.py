@@ -155,12 +155,23 @@ def _check_cancelled(cancel: Event | None) -> None:
         raise CancelledError()
 
 
+def eligible_count(engine: Engine, workspace: int) -> int:
+    with engine.connect() as conn:
+        return int(
+            conn.execute(
+                text(f"SELECT count(*) FROM chat_session c WHERE {_ELIGIBLE}"),
+                {"workspace": workspace},
+            ).scalar_one()
+        )
+
+
 def build_index(
     engine: Engine,
     workspace: int,
     *,
     after: int = 0,
     cancel: Event | None = None,
+    incremental: bool = False,
 ) -> Iterator[Progress]:
     """Yield committed batches. Restart from zero to repair gaps behind a saved cursor."""
 
@@ -177,6 +188,7 @@ def build_index(
         seal=seal,
         after=after,
         cancel=cancel,
+        incremental=incremental,
     )
 
 
@@ -191,13 +203,17 @@ def maintain_index(
     seal: Callable[[str, bytes, int, int, bytes], bytes],
     after: int,
     cancel: Event | None,
+    incremental: bool,
 ) -> Iterator[Progress]:
     """Share eligibility and generation-guarded publication across disposable caches."""
+    # Triggers delete changed entries. Background sweeps can skip intact blobs
+    # after a full verification on startup, explicit rebuild or key change.
+    missing = "AND (h.payload IS NULL OR h.version != :version)" if incremental else ""
     page = text(f"""
         SELECT c.chat_session_id, h.generation, h.version, h.payload
         FROM chat_session c LEFT JOIN {cache.value} h
             ON h.chat_id = c.chat_session_id AND h.workspace_id = c.user_id
-        WHERE {_ELIGIBLE} AND c.chat_session_id > :cursor
+        WHERE {_ELIGIBLE} AND c.chat_session_id > :cursor {missing}
         ORDER BY c.chat_session_id LIMIT :limit
     """)
     reserve = text(f"""
@@ -227,7 +243,13 @@ def maintain_index(
             raise RuntimeError("Storage key changed during history indexing")
         with engine.connect() as conn:
             rows = conn.execute(
-                page, {"workspace": workspace, "cursor": after, "limit": batch_size}
+                page,
+                {
+                    "workspace": workspace,
+                    "cursor": after,
+                    "limit": batch_size,
+                    "version": target_version,
+                },
             ).all()
         if not rows:
             return

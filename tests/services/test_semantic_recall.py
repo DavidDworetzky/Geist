@@ -587,6 +587,47 @@ HELD_OUT = [
 ]
 
 
+# New probes written after the E3e shared-phrase guard.
+ADDITIONAL = [
+    (
+        "The spare cables are in the storage cabinet.",
+        "where are the backup cords",
+        "chargers in the storage cabinet",
+    ),
+    (
+        "The neighbors are watering our plants while we travel.",
+        "garden care during vacation",
+        "feeding our pets while we travel",
+    ),
+    (
+        "The heating system failed during the storm.",
+        "heater broke in bad weather",
+        "power failed during the storm",
+    ),
+    (
+        "Children travel for free on weekends.",
+        "weekend fares for kids",
+        "adults travel for free on weekends",
+    ),
+    (
+        "El vuelo se cancelo por la niebla.",
+        "flight cancelled because of fog",
+        "flight delayed due to wind",
+    ),
+    ("We now send receipts by email.", "electronic receipts", "we now send invoices by email"),
+    (
+        "The winter coats are in the attic.",
+        "warm jackets stored upstairs",
+        "sleeping bags in the attic",
+    ),
+    (
+        "Call the building manager if the lift breaks.",
+        "who handles a broken elevator",
+        "who handles broken plumbing",
+    ),
+]
+
+
 @pytest.mark.skipif(not os.getenv("GEIST_E5_DIR"), reason="requires the pinned local E5 snapshot")
 def test_hybrid_with_real_encoder(corpus, monkeypatch):
     from app.services import semantic_history_index, semantic_recall
@@ -601,7 +642,7 @@ def test_hybrid_with_real_encoder(corpus, monkeypatch):
             start = perf_counter()
             results.append(_retrieve(probe))
             timings.append((perf_counter() - start) * 1000)
-        first = _report("E3d", results, timings)
+        first = _report("E3e", results, timings)
         assert first.get("paraphrase", 0) and first.get("cross_language", 0)
         assert not any(
             hits for probe, hits in zip(PROBES, results, strict=True) if not probe.target
@@ -609,7 +650,8 @@ def test_hybrid_with_real_encoder(corpus, monkeypatch):
         for name, data in [
             ("calibration", CALIBRATION),
             ("follow-up", FOLLOW_UP),
-            ("holdout", HELD_OUT),
+            ("E3d holdout", HELD_OUT),
+            ("E3e new", ADDITIONAL),
         ]:
             with corpus.begin() as conn:
                 conn.execute(
@@ -642,7 +684,11 @@ def test_hybrid_with_real_encoder(corpus, monkeypatch):
                 name, "positive hits", hits, "wrong sources", wrong, "false returns", false_returns
             )
             assert hits > 0 and not wrong
-            # Preserve the measured failure bound on the independently written near misses.
-            assert false_returns <= (2 if name == "holdout" else 0)
+            # The new multilingual probes measure generalization beyond copied
+            # phrases. Report any false hits, including the cross-language flight case.
+            if name == "E3e new":
+                assert hits >= 4 and false_returns <= 1
+            else:
+                assert not false_returns
     finally:
         encoder.close()

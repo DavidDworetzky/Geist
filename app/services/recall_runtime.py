@@ -1,0 +1,202 @@
+"""Device-local recall preference and one cancellable maintenance worker."""
+
+from concurrent.futures import CancelledError
+from threading import Event, Lock, Thread
+from typing import NamedTuple
+
+from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.models.database.geist_user import DEFAULT_WORKSPACE_KEY
+from app.security import storage_key
+from app.services import history_index, local_models, semantic_history_index, semantic_recall
+
+
+_MODEL = local_models.HISTORY_ENCODER
+_INTERVAL = 30
+
+
+class Progress(NamedTuple):
+    phase: str
+    completed: int = 0
+    total: int = 0
+    deferred: int = 0
+
+
+class RecallConflictError(RuntimeError):
+    pass
+
+
+class RecallRuntime:
+    def __init__(self, engine: Engine):
+        self.engine = engine
+        self._lock = Lock()
+        self._store: local_models.LocalModelManager | None = None
+        self._worker: Thread | None = None
+        self._cancel = Event()
+        self._progress = Progress("idle")
+
+    def start(self) -> None:
+        # A legacy environment opt-in enables retrieval only. Never silently
+        # backfill a database until the local operator has enabled maintenance.
+        if self.engine.dialect.name != "sqlite":
+            return
+        try:
+            with self.engine.connect() as conn:
+                if not conn.exec_driver_sql(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_recall_setting'"
+                ).first():
+                    return
+                workspace = conn.exec_driver_sql(
+                    "SELECT user_id FROM geist_user WHERE workspace_key=?", (DEFAULT_WORKSPACE_KEY,)
+                ).scalar_one_or_none()
+                if workspace is None or not semantic_recall.preference(conn, workspace):
+                    return
+            self._start(workspace)
+        except SQLAlchemyError:
+            # An optional cache must not block application startup.
+            self._progress = Progress("error")
+
+    def _start(self, workspace: int) -> None:
+        self._cancel = Event()
+        self._progress = Progress("starting")
+        self._worker = Thread(
+            target=self._maintain, args=(workspace, self._cancel), name="history-index", daemon=True
+        )
+        self._worker.start()
+
+    def _stop(self) -> None:
+        self._cancel.set()
+        if self._worker is not None:
+            self._worker.join()
+            self._worker = None
+        semantic_recall.close_encoder()
+        self._progress = Progress("idle")
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._stop()
+            if self._store is not None:
+                self._store.shutdown()
+                self._store = None
+
+    def _maintain(self, workspace: int, cancel: Event) -> None:
+        previous = None
+        while not cancel.is_set():
+            try:
+                key = storage_key.get_column_subkey(history_index.Cache.SEMANTIC.purpose)
+                if key is None:
+                    self._progress = Progress("locked")
+                else:
+                    self._sweep(workspace, cancel, incremental=key == previous)
+                previous = key
+            except CancelledError:
+                return
+            except Exception:
+                # No paths, transcript data or native runtime errors in diagnostics.
+                self._progress = Progress("error")
+                previous = None
+            if cancel.wait(_INTERVAL):
+                return
+
+    def _sweep(self, workspace: int, cancel: Event, *, incremental: bool) -> None:
+        encoder = semantic_recall.shared_encoder(cancel)
+        total = history_index.eligible_count(self.engine, workspace)
+        if not incremental:
+            self._progress = Progress("filtering", total=total)
+        for _ in history_index.build_index(
+            self.engine, workspace, cancel=cancel, incremental=incremental
+        ):
+            pass
+        completed = deferred = 0
+        for batch in semantic_history_index.build_semantic_index(
+            self.engine, workspace, encoder, cancel=cancel, incremental=incremental
+        ):
+            completed += batch.built + batch.current
+            deferred += batch.deferred
+            self._progress = Progress(
+                "updating" if incremental else "indexing", completed, total, deferred
+            )
+        self._progress = Progress(
+            "partial" if deferred else "ready", max(0, total - deferred), total, deferred
+        )
+
+    def _save(self, workspace: int, enabled: bool) -> None:
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE IF NOT EXISTS history_recall_setting ("
+                "workspace_id INTEGER PRIMARY KEY REFERENCES geist_user(user_id) ON DELETE CASCADE,"
+                "enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)))"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO history_recall_setting VALUES (?, ?) "
+                "ON CONFLICT(workspace_id) DO UPDATE SET enabled=excluded.enabled",
+                (workspace, int(enabled)),
+            )
+
+    def _model(self, action: str) -> dict:
+        try:
+            if self._store is None:
+                self._store = local_models.history_encoder_store()
+            store = self._store
+            if action == "download":
+                store.request_download(_MODEL.id)
+            elif action == "cancel":
+                store.cancel_download(_MODEL.id)
+            elif action == "remove":
+                store.remove_artifact(_MODEL.id)
+            return store.status(_MODEL.id)
+        except Exception:
+            # Broken inventory must not strand the operator with recall enabled.
+            if action not in {"disable", "clear", "status"}:
+                raise
+            return {"status": "unavailable", "runtime_ready": False}
+
+    def control(self, workspace: int, action: str = "status") -> dict:
+        # Serialize model operations with stopping or replacing the worker.
+        with self._lock:
+            if self.engine.dialect.name != "sqlite":
+                raise RecallConflictError("Semantic recall requires local SQLite.")
+            with self.engine.connect() as conn:
+                enabled = semantic_recall.enabled(conn, workspace)
+                automatic = semantic_recall.preference(conn, workspace) is True
+            if action == "disable":
+                self._save(workspace, False)
+                self._stop()
+                enabled = automatic = False
+            if action in {"remove", "clear", "download"} and enabled:
+                raise RecallConflictError("Turn off semantic recall first.")
+            if action == "clear":
+                history_index.clear_index(self.engine, history_index.Cache.SEMANTIC)
+
+            state = self._model(action)
+            unlocked = storage_key.get_storage_master_key() is not None
+            if action in {"enable", "rebuild"}:
+                if not unlocked or state["status"] != "installed" or not state["runtime_ready"]:
+                    raise RecallConflictError(
+                        "Unlock storage and install the local encoder and runtime first."
+                    )
+                if action == "rebuild" and not enabled:
+                    raise RecallConflictError("Enable semantic recall before rebuilding.")
+                self._stop()
+                try:
+                    if action == "rebuild":
+                        history_index.clear_index(self.engine, history_index.Cache.SEMANTIC)
+                    self._save(workspace, True)
+                except Exception:
+                    if automatic:
+                        self._start(workspace)
+                    raise
+                self._start(workspace)
+                enabled = automatic = True
+            return {
+                "enabled": enabled,
+                "automatic": automatic,
+                "unlocked": unlocked,
+                "model": _MODEL.display_name,
+                "size": _MODEL.size_bytes,
+                "runtime_ready": bool(state["runtime_ready"]),
+                "status": state["status"],
+                "downloaded": state.get("bytes_downloaded") or 0,
+                **self._progress._asdict(),
+            }

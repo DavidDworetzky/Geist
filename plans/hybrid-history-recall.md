@@ -1,25 +1,50 @@
-# E3d hybrid conversation recall
+# E3e hybrid conversation recall
 
-## Operator controls
+## Using recall
 
-This experimental backend option is off by default. It affects only approved
-`history.search` evidence. It leaves drawer search, memory retrieval, tool
-arguments and standing-grant policy unchanged. It adds no settings UI.
+In Settings, open **Privacy & Data Protection** and find **Conversation
+recall**. The feature is experimental and off by default. Each search
+still requires approval before sharing excerpts with the active model.
 
-1. Provision and check [the local E5 encoder](local-history-encoder.md).
-2. With the application storage key unlocked, run
-   `geist history-index build --semantic --data-dir /path/to/geist-data`.
-   See [index maintenance](semantic-history-index.md) for exclusions, retry
-   and storage costs. Also build the ordinary lexical index to cover more
-   than the newest 128 eligible chats.
-3. Start Geist with `GEIST_SEMANTIC_RECALL=1`. The approval notice explains
-   that keyword searches may share a related passage with the active model.
-   Each invocation still requires its own approval. There is no network
-   embedding service, automatic download or automatic indexing.
-4. Rebuild after changes. Unset the variable and restart to disable and
-   release the encoder. Stop the service before removing model files.
-   Clearing vectors and removing the model are independent operations.
-   Neither removes previously saved references.
+1. Use a local SQLite workspace with encrypted storage unlocked and the
+   existing `local-transformers` runtime. Choose **Download model** and
+   confirm to fetch the pinned [multilingual E5 model](local-history-encoder.md)
+   (about 488 MB) from Hugging Face. Downloading does not enable indexing.
+   You can cancel the download. An existing managed installation works too.
+2. Turn on **Semantic recall**. The switch applies immediately and starts
+   local keyword and vector indexing. Watch the progress in Settings.
+   No conversation goes to an embedding service. See
+   [index maintenance](semantic-history-index.md) for exclusions and storage.
+3. Ask Geist to recall an earlier decision and review the proposed query.
+   A semantic source is marked in the answer's sources list and preview.
+   Check the original wording before relying on it.
+4. **Rebuild index** regenerates semantic data and verifies keyword filters.
+   Turn recall off to stop automatic maintenance and release the encoder.
+   **Clear semantic index** and **Remove model** are separate actions.
+   Neither removes chats, keyword filters or saved citation references.
+   The original keyword search still works. To also remove keyword filters,
+   stop Geist and run `geist history-index clear --data-dir /path/to/geist-data`.
+
+## Ownership and maintenance
+
+The local settings operator can read status or issue a validated command
+at `/api/v1/recall`. Download requires explicit consent. The API exposes
+progress and installation state without raw errors, paths or chat content.
+Only the pinned model is managed. Run CLI maintenance with the app stopped.
+
+The SQLite table `history_recall_setting` stores the local workspace choice
+outside synced UI preferences. Existing manual setups using
+`GEIST_SEMANTIC_RECALL=1` retain retrieval only until explicitly switched
+to automatic maintenance. A saved choice takes precedence over that flag.
+
+Each enabled server runs one cancellable background worker. It shares the
+serialized CPU encoder with queries. The worker verifies both indexes on
+startup, rebuild and storage key change. Every 30 seconds after a pass it
+checks for missing or outdated rows, including interrupted reservations.
+Triggers invalidate edits and revocations immediately. Failed or locked
+passes retry after the same delay. The default workspace can include private
+chats and owned folders. Eligibility for indexing never grants access for
+a particular destination.
 
 ## Selection and verification
 
@@ -43,6 +68,10 @@ negation in every language. For exact wording, use phrase mode.
   character span and UTC dates. The strongest candidate can be outside
   the date range. In that case report partial coverage and abstain.
   No lower-ranked neighbor replaces an unverifiable original.
+- Abstain on a semantic-only passage if it contains at least three distinct
+  query words and more than half the terms, but misses one or more others.
+  Near copies can hide changed subjects or conditions. This check does not
+  affect lexical matches or the replay of already saved citations.
 - Keep lexical evidence first and deduplicate by speaker and normalized
   full message. The model gets a bounded original excerpt labeled
   `match: semantic`. It never gets embeddings, internal IDs or signatures.
@@ -74,17 +103,19 @@ python -m pytest -q -s tests/services/test_semantic_recall.py -k hybrid
 On the original E3a corpus the opt-in path ranked 12 of 20 target messages
 first, including all eight lexical targets. All five absent probes returned
 nothing. Lexical search alone found eight targets. The real encoder test
-also exercises three disjoint synthetic sets. Each message has a paraphrase
+also exercises four disjoint synthetic sets. Each message has a paraphrase
 and an intentionally misleading near miss.
 
 | Dataset | Paraphrases found | Wrong source on positive query | Near misses with results |
 | --- | ---: | ---: | ---: |
 | Calibration | 1/12 | 0 | 0/12 |
 | Follow-up used during tuning | 2/16 | 0 | 0/16 |
-| Held out until after tuning | 5/16 | 0 | 2/16 |
+| E3d holdout after the wording check | 5/16 | 0 | 0/16 |
+| Additional E3e cases | 4/8 | 0 | 1/8 |
 
-The two false returns confused employee records with customer records and
-a parking level with a meeting location. The score and lead are experimental
-heuristics. Similarity does not establish that the excerpt answers the
-question. This small sample shows both missed paraphrases and incorrect
-matches. Keep the feature opt-in pending broader evaluation.
+The new check rejects the previous employee versus customer records and
+parking versus meeting level mix-ups. It also rejects a near copy swapping
+invoices for receipts. It still confuses a flight delay due to wind with a
+cancellation due to fog across languages. The E3d holdout is now a regression
+set. These small synthetic results do not establish accuracy on real chats.
+A semantic match can be related without supporting the answer.

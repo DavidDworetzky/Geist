@@ -40,6 +40,7 @@ from app.api.v1.endpoints.memory import router as memory_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
 from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
+from app.api.v1.endpoints.recall import router as recall_router
 from app.api.v1.endpoints.routines import router as routines_router
 from app.api.v1.endpoints.security import router as security_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
@@ -822,7 +823,12 @@ def create_app(
 ):
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        from app.models.database import database
+        from app.services.recall_runtime import RecallRuntime
+
+        app.state.recall = RecallRuntime(database.Engine)
         try:
+            await run_in_threadpool(app.state.recall.start)
             chat_orchestrator.registry.startup()
             app.state.job_worker = start_worker()
             media.start()
@@ -831,6 +837,10 @@ def create_app(
             yield
         finally:
             app.state.ready = False
+            try:
+                await run_in_threadpool(app.state.recall.shutdown)
+            except Exception:
+                logger.exception("Failed to stop conversation recall")
             media.stop()
             _stop_runtime_services()
 
@@ -1194,6 +1204,7 @@ def create_app(
     app.include_router(models_router, prefix="/api/v1/models", tags=["models"])
     app.include_router(jobs_router, prefix="/api/v1/jobs", tags=["jobs"])
     app.include_router(memory_router, prefix="/api/v1/memory", tags=["memory"])
+    app.include_router(recall_router, prefix="/api/v1/recall", tags=["recall"])
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
     app.include_router(security_router, prefix="/api/v1/security", tags=["security"])
@@ -1511,13 +1522,6 @@ def _stop_runtime_services() -> None:
         stop_worker()
     except Exception:
         logger.exception("Failed to stop the job worker")
-
-    try:
-        from app.services.semantic_recall import close_encoder
-
-        close_encoder()
-    except Exception:
-        logger.exception("Failed to close the history encoder")
 
     try:
         from app.services.local_models import shutdown_local_model_manager

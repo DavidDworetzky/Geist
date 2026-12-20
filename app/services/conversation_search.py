@@ -270,10 +270,12 @@ def _scan(
             yield from _message_hits(row, history, params, phrase, terms, cancellation)
             if passage and passage.chat == row.chat_session_id and isinstance(params, RecallParams):
                 semantic = _semantic_hit(row, history, params, passage, cancellation)
-                if semantic:
-                    yield semantic
-                else:
+                if semantic is None:
                     unverified = True
+                elif not semantic_recall.near_miss(
+                    params.query, semantic.message[passage.start : passage.end]
+                ):
+                    yield semantic
 
     resume_at = None
     if isinstance(params, RecallParams):
@@ -329,6 +331,7 @@ def _indexed_recall(
         return None
     with SessionLocal() as session:
         conn = session.connection()
+        hybrid = hybrid and semantic_recall.enabled(conn, workspace_id)
         passage = None
         partial = False
         try:
@@ -426,7 +429,11 @@ def search_for_recall(
         if collect_evidence or not include_local_only:
             rows = rows.filter_by(local_only_taint=False)
         page = _scan(rows, params, cancellation, collect_evidence=collect_evidence)
-        if collect_evidence and semantic_recall.eligible(params):
+        if (
+            collect_evidence
+            and semantic_recall.eligible(params)
+            and semantic_recall.enabled(session.connection(), workspace_id)
+        ):
             page.truncated = True
         return page
 

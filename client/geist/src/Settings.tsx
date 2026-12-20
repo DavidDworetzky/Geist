@@ -11,6 +11,7 @@ import RAGSettingsSection from './Components/RAGSettingsSection';
 import SecuritySettingsSection from './Components/SecuritySettingsSection';
 import AgentPermissionsSection from './Components/AgentPermissionsSection';
 import PrivacySettingsSection from './Components/PrivacySettingsSection';
+import RecallSettingsSection from './Components/RecallSettingsSection';
 import RoutinesSection from './Components/RoutinesSection';
 import UIPreferencesSection from './Components/UIPreferencesSection';
 import SettingsSelect from './Components/SettingsSelect';
@@ -513,6 +514,8 @@ const Settings: React.FC = () => {
               }}
             />
           )}
+
+          {activeTab === 'privacy' && <RecallSettingsSection />}
 
           {activeTab === 'routines' && <RoutinesSection />}
 

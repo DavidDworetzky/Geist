@@ -112,7 +112,7 @@ function AnswerSources({ answer, chatId, runId, sources, onOpen }: {
         <div className="citation-options">
           {sources.map(source => <button type="button" key={source.number}
             aria-pressed={selected === source.number} onClick={() => void resolve(source)}>
-            Source {source.number}
+            Source {source.number}{source.version === 'semantic-v1' && ' (semantic)'}
           </button>)}
         </div>
         {selected && <div className="citation-preview" aria-live="polite">
@@ -126,6 +126,9 @@ function AnswerSources({ answer, chatId, runId, sources, onOpen }: {
                   {' · '}{new Date(preview.timestamp).toLocaleString()}
                 </time>}
               </div>
+              {sources[selected - 1]?.version === 'semantic-v1' && (
+                <p className="citation-meta">Semantic match. Check the original wording and details.</p>
+              )}
               <blockquote>{preview.snippet}</blockquote>
               <button type="button" className="button"
                 onClick={() => void resolve(sources[selected - 1], true)}>

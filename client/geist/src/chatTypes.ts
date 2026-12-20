@@ -7,6 +7,7 @@ export type ToolCallStatus =
   | 'cancelled';
 
 export interface HistoryReference {
+  version?: 'semantic-v1';
   number: number;
   chat_id: number;
   source_id: string;
