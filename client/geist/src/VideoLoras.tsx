@@ -39,7 +39,7 @@ export function normalizeStack(items: DraftSelection[]): Selection[] {
 type Props = {
   model: string;
   value?: DraftSelection[] | null;
-  onMissingChange?: (missing: boolean) => void;
+  onStackBlocked?: (blocked: boolean) => void;
   change?: (items: DraftSelection[] | null) => void;
 };
 
@@ -69,7 +69,7 @@ function LibraryEditor({
   model,
   value,
   change,
-  onMissingChange,
+  onStackBlocked,
   pending,
   setPending,
 }: Props & {
@@ -87,12 +87,14 @@ function LibraryEditor({
     ? (value ?? data?.defaults.loras ?? [])
     : (draft ?? data?.defaults.loras ?? []);
   const missing = data ? stack.filter((a) => !data.entries.some((entry) => entry.id === a.id)) : [];
+  const blocked = missing.length > 0 || (!data && stack.length > 0);
   useEffect(() => {
-    onMissingChange?.(missing.length > 0);
-  }, [missing.length, onMissingChange]);
+    onStackBlocked?.(blocked);
+  }, [blocked, onStackBlocked]);
   const valid = stack.every(validStrength);
   const update = (items: DraftSelection[]) => {
     setMessage('');
+    if (data) setError('');
     if (change) change(items);
     else setDraft(items);
   };
@@ -193,6 +195,8 @@ function LibraryEditor({
                 onChange={(e) => {
                   const next = e.target.files?.[0];
                   e.currentTarget.value = '';
+                  setError('');
+                  setMessage('');
                   setFile(next);
                   setName(
                     next?.name
@@ -206,7 +210,14 @@ function LibraryEditor({
                 <div className="media-actions">
                   <label>
                     Local name
-                    <input value={name} maxLength={80} onChange={(e) => setName(e.target.value)} />
+                    <input
+                      value={name}
+                      maxLength={80}
+                      onChange={(e) => {
+                        setError('');
+                        setName(e.target.value);
+                      }}
+                    />
                   </label>
                   <button
                     type="button"

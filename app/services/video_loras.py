@@ -64,7 +64,7 @@ class Library(BaseModel):
         stack = self.defaults if requested is None else Stack(loras=requested)
         known = {e.id for e in self.entries}
         if any(a.id not in known for a in stack.loras):
-            raise ValueError(
+            raise AdapterUnavailableError(
                 "LoRA unavailable. Import the original file again or change the stack."
             )
         return stack.loras
@@ -74,6 +74,10 @@ def directory(workspace: int, model: str) -> Path:
     if model != MODEL:
         raise ValueError("Unsupported video model")
     return default_data_dir() / "media" / "loras" / str(int(workspace)) / model
+
+
+class AdapterUnavailableError(ValueError):
+    """A selected adapter has been removed since it was selected."""
 
 
 class AdapterTooLargeError(ValueError):
@@ -101,12 +105,28 @@ def library(workspace: int, model: str = MODEL, *, display_only: bool = False) -
 
 def save(folder: Path, data: Library) -> None:
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.TemporaryDirectory(dir=folder) as stage:
-        with tempfile.NamedTemporaryFile(dir=stage, delete=False) as tmp:
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as tmp:
+            path = Path(tmp.name)
             tmp.write(data.model_dump_json().encode())
             tmp.flush()
             os.fsync(tmp.fileno())
-        Path(tmp.name).replace(folder / "library.json")
+        path.replace(folder / "library.json")
+        path = None
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
+    if os.name == "posix":
+        # The rename has committed. Some filesystems do not support directory fsync.
+        try:
+            fd = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            logging.getLogger(__name__).warning("LoRA directory sync failed (errno %s)", exc.errno)
 
 
 def set_defaults(workspace: int, model: str, stack: Stack) -> Library:

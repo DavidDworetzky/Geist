@@ -134,35 +134,46 @@ test('the dialog blocks invalid strengths and submits a negative override as a n
   expect(JSON.parse(fetcher.mock.calls[2][1].body).loras).toEqual([{ id: entry.id, weight: -0.5 }]);
 });
 
-test('reopening the dialog flags a deleted override until it is removed', async () => {
-  const entry = { id: 'a'.repeat(64), name: 'Lake', size: 120 };
-  global.fetch = jest
-    .fn()
-    .mockImplementationOnce(() => response([profile]))
-    .mockImplementationOnce(() => response({ entries: [entry], defaults: { loras: [] } }))
-    .mockImplementationOnce(() => response({ entries: [], defaults: { loras: [] } }));
-  render(
-    <MemoryRouter>
-      <MediaComposer
-        kind="video"
-        defaults={{ video_model: profile.id }}
-        chatId={null}
-        done={jest.fn()}
-      />
-    </MemoryRouter>,
-  );
-  fireEvent.click(await screen.findByText('Advanced & LoRAs'));
-  fireEvent.click(await screen.findByLabelText('Lake'));
-  fireEvent.click(screen.getByText('Apply'));
-  fireEvent.click(screen.getByText('Advanced & LoRAs'));
-  const remove = await screen.findByRole('button', { name: 'Remove missing LoRA aaaaaaaa' });
-  expect(screen.getByText('Apply')).toBeDisabled();
-  fireEvent.click(remove);
-  expect(screen.getByText('LoRAs · Off')).toBeVisible();
-  expect(screen.getByText('Apply')).toBeEnabled();
-  fireEvent.click(screen.getByText('Apply'));
-  expect(screen.queryByRole('dialog')).toBeNull();
-});
+test.each([true, false])(
+  'reopening an override requires a valid library (available %s)',
+  async (available) => {
+    const entry = { id: 'a'.repeat(64), name: 'Lake', size: 120 };
+    global.fetch = jest
+      .fn()
+      .mockImplementationOnce(() => response([profile]))
+      .mockImplementationOnce(() => response({ entries: [entry], defaults: { loras: [] } }))
+      .mockImplementationOnce(() =>
+        available
+          ? response({ entries: [], defaults: { loras: [] } })
+          : Promise.reject(new Error('Unavailable')),
+      );
+    render(
+      <MemoryRouter>
+        <MediaComposer
+          kind="video"
+          defaults={{ video_model: profile.id }}
+          chatId={null}
+          done={jest.fn()}
+        />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByText('Advanced & LoRAs'));
+    fireEvent.click(await screen.findByLabelText('Lake'));
+    fireEvent.click(screen.getByText('Apply'));
+    fireEvent.click(screen.getByText('Advanced & LoRAs'));
+    expect(screen.getByText('Apply')).toBeDisabled();
+    const remove = available
+      ? await screen.findByRole('button', { name: 'Remove missing LoRA aaaaaaaa' })
+      : screen.getByText('Disable LoRAs');
+    await screen.findByRole('alert');
+    expect(screen.getByText('Apply')).toBeDisabled();
+    fireEvent.click(remove);
+    expect(screen.getByText('LoRAs · Off')).toBeVisible();
+    expect(screen.getByText('Apply')).toBeEnabled();
+    fireEvent.click(screen.getByText('Apply'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  },
+);
 
 test('recovers after a transient generation poll error', async () => {
   const fetcher = jest

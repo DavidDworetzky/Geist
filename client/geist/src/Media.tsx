@@ -461,8 +461,8 @@ function GenerationSettings({
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState(initial);
   const [loras, setLoras] = useState<DraftSelection[] | null | undefined>(initial.loras);
-  const [missingLoras, setMissingLoras] = useState(false);
-  const invalidStack = missingLoras || loras?.some((item) => !validStrength(item));
+  const [stackBlocked, setStackBlocked] = useState(Boolean(initial.loras?.length));
+  const invalidStack = stackBlocked || loras?.some((item) => !validStrength(item));
   const video = profile.kind === 'video';
   const patch = (value: Partial<Recipe>) => setForm((prev) => ({ ...prev, ...value }));
   useEffect(() => {
@@ -577,7 +577,7 @@ function GenerationSettings({
               model={profile.id}
               value={loras}
               change={setLoras}
-              onMissingChange={setMissingLoras}
+              onStackBlocked={setStackBlocked}
             />
           )}
         </div>

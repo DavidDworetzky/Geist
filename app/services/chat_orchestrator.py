@@ -84,6 +84,10 @@ TIMEOUT_MESSAGE = (
 logger = logging.getLogger(__name__)
 
 
+def _without_lora_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in arguments.items() if key != "loras"}
+
+
 def _default_security_policy(user_id: int) -> McpSecurityPolicyModel:
     now = datetime.datetime.utcnow()
     return McpSecurityPolicyModel(
@@ -399,9 +403,7 @@ class ChatOrchestrator:
                 for call in message.tool_calls
             ):
                 calls = [
-                    replace(
-                        call, arguments={k: v for k, v in call.arguments.items() if k != "loras"}
-                    )
+                    replace(call, arguments=_without_lora_arguments(call.arguments))
                     if call.name == "video.generate_local"
                     else call
                     for call in message.tool_calls
@@ -809,13 +811,15 @@ class ChatOrchestrator:
                 for message in snapshot["transcript"]:
                     for invocation in message.get("tool_calls", []):
                         if invocation["name"] == "video.generate_local":
-                            invocation["arguments"].pop("loras", None)
+                            invocation["arguments"] = _without_lora_arguments(
+                                invocation["arguments"]
+                            )
                             invocation.pop("preview", None)
                 snapshot["tool_calls"] = [
                     replace(
                         item,
                         preview=None,
-                        arguments={k: v for k, v in item.arguments.items() if k != "loras"},
+                        arguments=_without_lora_arguments(item.arguments),
                     )
                     if item.name == "video.generate_local"
                     else item

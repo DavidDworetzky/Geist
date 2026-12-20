@@ -603,6 +603,25 @@ def test_failed_library_save(tmp_path, monkeypatch):
     assert path.read_bytes() == b"original"
 
 
+def test_library_sync_order(tmp_path, monkeypatch):
+    import stat
+
+    syncs = []
+    real_sync = os.fsync
+
+    def track(fd):
+        is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        syncs.append(is_dir)
+        if is_dir:
+            assert (tmp_path / "library.json").exists()
+        real_sync(fd)
+
+    monkeypatch.setattr(os, "fsync", track)
+    video_loras.save(tmp_path, video_loras.Library())
+    assert syncs == ([False, True] if os.name == "posix" else [False])
+    assert list(tmp_path.iterdir()) == [tmp_path / "library.json"]
+
+
 def test_native_adapter_report(caplog):
     record = b"(2 / 2) LoRA tensors have been applied, lora_file_path = /private/adapter"
     files = {"adapter0.safetensors", "adapter1.safetensors"}
@@ -1033,6 +1052,23 @@ def test_lora_tool_visibility_freeze_and_history(client, monkeypatch):
     message = ChatMessage(role="assistant", tool_calls=[override])
     assert second not in json.dumps(orchestrator._without_local_adapters([message])[0].to_dict())
     assert "loras" in override.arguments
+
+    remote = context("remote")
+    remote.local_operator = False
+    rejected = orchestrator._new_invocation(override, remote)
+    assert rejected.id in remote.video_argument_errors
+    assert registry.execute(rejected, remote).error == "invalid_arguments"
+
+    # A pre-approved stack may disappear before the registry dispatches it.
+    stale = context("stale")
+    pending = orchestrator._new_invocation(raw, stale)
+    stale.invocation_approval = InvocationApproval(pending)
+    before = client.get(API + "/jobs").json()
+    assert client.delete(LORAS + "/" + first).status_code == 200
+    result = registry.execute(pending, stale)
+    assert result.error == "approval_stale" and "fresh preview" in result.content
+    assert first not in result.content
+    assert client.get(API + "/jobs").json() == before
     registry.shutdown()
 
 

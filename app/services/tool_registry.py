@@ -338,7 +338,12 @@ class ToolRegistry:
     def _apply_context_overrides(
         self, definition: ToolDefinition, context: ToolContext | None
     ) -> ToolDefinition:
-        if definition.name == "video.generate_local" and context and context.local_video_library:
+        if (
+            definition.name == "video.generate_local"
+            and context
+            and context.local_operator
+            and context.local_video_library
+        ):
             library = video_loras.library(context.workspace_id, display_only=True)
             choices = [{"id": e.id, "name": e.name} for e in library.entries]
             definition = replace(
@@ -575,6 +580,13 @@ class ToolRegistry:
                 status="failed",
                 content=f"Tool timed out after {definition.timeout_seconds:g} seconds",
                 error="tool_timeout",
+            )
+        except (video_loras.AdapterUnavailableError, video_loras.LibraryUnavailableError):
+            return ToolResult(
+                call=call,
+                status="failed",
+                content="The selected LoRAs are no longer available. Request a fresh preview.",
+                error="approval_stale",
             )
         except WorkspaceOperationError as error:
             return ToolResult(
