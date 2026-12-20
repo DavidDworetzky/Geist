@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException
 
 from app import inference_client as client
 from app import inference_console as console
+from app import inference_desktop as desktop
 from app import inference_tailscale as ts
 from app.inference_console import TailnetAccess
 
@@ -171,6 +172,36 @@ def test_reject_unverified_devices(status):
     status["BackendState"] = "Stopped"
     with pytest.raises(HTTPException):
         client.devices()
+
+
+@pytest.mark.asyncio
+async def test_desktop_rejects_non_tailnet_interface_before_launch(status, monkeypatch):
+    app = FastAPI()
+    app.include_router(desktop.router)
+    app.state.start_host = Mock()
+    monkeypatch.setattr(desktop, "interfaces", lambda: ["100.64.1.1", "192.168.1.2"])
+    monkeypatch.setattr("app.main.run_controls.active", lambda: False)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as session:
+        response = await session.post(
+            "/start", json={"host": "192.168.1.2", "model": "demo", "tailscale": True}
+        )
+    assert response.status_code == 503
+    assert "current Tailscale address" in response.json()["detail"]
+    app.state.start_host.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_desktop_forwards_tailscale_only_when_selected(monkeypatch, enabled):
+    spawn = AsyncMock(side_effect=OSError("simulated launch failure"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    modes = desktop.DesktopModes(FastAPI(), None, None, False)
+    spec = desktop.Start(host="100.64.1.1", model="demo", tailscale=enabled)
+    with pytest.raises(OSError, match="simulated launch failure"):
+        await modes.host(spec, [])
+    assert spawn.await_args.args.count("--tailscale") == int(enabled)
 
 
 @pytest.mark.asyncio

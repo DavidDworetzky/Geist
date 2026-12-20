@@ -38,6 +38,17 @@ test('selects a Tailscale peer without LAN discovery and binds confirmation to i
   expect(mock).toHaveBeenLastCalledWith('/api/v1/inference-hosts/pair', expect.objectContaining({
     body: JSON.stringify({ host: '100.64.0.2', port: 9000, tailscale: true, fingerprint, identity: 'other-port' }),
   }));
+  const address = screen.getByLabelText('Tailscale IP or MagicDNS name');
+  fireEvent.change(address, { target: { value: 'home.example.ts.net' } });
+  fireEvent.click(screen.getByText('Inspect host'));
+  await screen.findByText('Confirm pairing');
+  fireEvent.click(screen.getByText('Refresh devices'));
+  await screen.findByRole('button', { name: /home ·/ });
+  expect(address).toHaveValue('home.example.ts.net');
+  expect(screen.getByLabelText('Port')).toHaveValue(9000);
+  expect(screen.queryByText('Confirm pairing')).toBeNull();
+  fireEvent.click(screen.getByLabelText('Tailscale only'));
+  expect(screen.getByLabelText('Host address')).toHaveValue('');
 });
 
 test('requires fingerprint inspection and host approval before remote selection', async () => {

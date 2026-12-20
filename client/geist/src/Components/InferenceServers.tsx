@@ -69,10 +69,18 @@ function InferenceControls() {
 
   function changeNetwork(enabled: boolean) {
     setTailscale(enabled);
+    selectAddress('');
+    if (enabled) refreshDevices();
+    else {
+      setLocal(undefined);
+      setPeers([]);
+    }
+  }
+
+  function refreshDevices() {
     setLocal(undefined);
     setPeers([]);
-    selectAddress('');
-    if (!enabled) return;
+    setInspection(undefined);
     void act(async () => {
       const devices = await request('/tailscale');
       setLocal(devices.local);
@@ -112,7 +120,7 @@ function InferenceControls() {
     <label><input type="checkbox" checked={tailscale}
       onChange={e => changeNetwork(e.target.checked)} /> Tailscale only</label>
     {tailscale && <>
-      <button type="button" onClick={() => changeNetwork(true)}>Refresh devices</button>
+      <button type="button" onClick={refreshDevices}>Refresh devices</button>
       {local && <p>This device · {local.name} · {local.host}</p>}
       <p>Leave the host awake and running. Pair before traveling. Your prompt, included memories
         and tool results go to the selected computer.</p>
