@@ -1,11 +1,13 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from agents.agent_type import AgentType
 
 
 class CompleteTextParams(BaseModel):
+    # Set by the authenticated request boundary. Never accept locality from JSON.
+    _local_operator: bool = PrivateAttr(default=False)
     prompt: str
     max_tokens: int = 16
     n: int = 1

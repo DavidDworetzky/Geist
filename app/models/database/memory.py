@@ -61,6 +61,8 @@ class MemoryRecord(Base):
         nullable=True,
         index=True,
     )
+    source_message_id = Column(String(64), nullable=True)
+    user_edited = Column(Boolean, nullable=False, default=False, server_default="0")
     source_from_revision = Column(Integer, nullable=True)
     source_through_revision = Column(Integer, nullable=True)
     importance = Column(Float, nullable=False, default=0.5)
