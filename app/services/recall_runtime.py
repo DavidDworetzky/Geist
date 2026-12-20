@@ -35,7 +35,7 @@ class RecallRuntime:
         self.engine = engine
         self._lock = Condition()
         self._stopping = False
-        self._restart: int | None = None
+        self._restart: tuple[int, bool] | None = None
         self._store: local_models.LocalModelManager | None = None
         self._worker: Thread | None = None
         self._cancel = Event()
@@ -47,7 +47,7 @@ class RecallRuntime:
         if self.engine.dialect.name != "sqlite":
             return
         try:
-            with self.engine.connect() as conn:
+            with self._lock, self.engine.connect() as conn:
                 if not conn.exec_driver_sql(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_recall_setting'"
                 ).first():
@@ -57,7 +57,13 @@ class RecallRuntime:
                 ).scalar_one_or_none()
                 if workspace is None or not semantic_recall.preference(conn, workspace):
                     return
-            self._start(workspace)
+                if self._stopping:
+                    # Resume after release without clearing a valid index or
+                    # superseding an explicitly requested rebuild.
+                    if self._restart is None:
+                        self._restart = (workspace, False)
+                elif self._worker is None:
+                    self._start(workspace)
         except SQLAlchemyError:
             # An optional cache must not block application startup.
             self._progress = Progress("error")
@@ -73,10 +79,10 @@ class RecallRuntime:
         )
         self._worker.start()
 
-    def _stop(self, *, restart: int | None = None) -> None:
+    def _stop(self, *, rebuild: int | None = None) -> None:
         # A native encoder call cannot be interrupted. Keep controls responsive
         # while waiting for both the writer and any active query to release it.
-        self._restart = restart
+        self._restart = (rebuild, True) if rebuild is not None else None
         if self._stopping:
             return
         self._stopping = True
@@ -94,7 +100,9 @@ class RecallRuntime:
                     self._progress = Progress("idle")
                     self._stopping = False
                     if self._restart is not None:
-                        self._start(self._restart, rebuild=True)
+                        workspace, rebuild_index = self._restart
+                        self._restart = None
+                        self._start(workspace, rebuild=rebuild_index)
                     self._lock.notify_all()
 
         Thread(target=finish, name="history-release", daemon=True).start()
@@ -219,7 +227,7 @@ class RecallRuntime:
                     raise RecallConflictError("Enable semantic recall before rebuilding.")
                 self._save(workspace, True)
                 if action == "rebuild":
-                    self._stop(restart=workspace)
+                    self._stop(rebuild=workspace)
                 elif self._worker is None:
                     self._start(workspace)
                 enabled = automatic = True

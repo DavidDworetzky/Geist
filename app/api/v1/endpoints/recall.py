@@ -28,8 +28,8 @@ def _control(
     if not operator.is_local_operator:
         raise HTTPException(403, "Only the local operator can manage semantic recall.")
     response.headers["Cache-Control"] = "no-store"
-    runtime: RecallRuntime = request.app.state.recall
     try:
+        runtime: RecallRuntime = request.app.state.recall
         return runtime.control(operator.workspace_id, action)
     except RecallConflictError as error:
         raise HTTPException(409, str(error)) from None

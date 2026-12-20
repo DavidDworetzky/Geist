@@ -326,6 +326,52 @@ def test_stalled_inference_keeps_status_responsive_and_blocks_overlapping_work(
     assert client.app.state.recall._worker is None
 
 
+def test_restart_during_slow_shutdown_keeps_one_tracked_worker(controls, monkeypatch):
+    client, _, _ = controls
+    runtime = client.app.state.recall
+    monkeypatch.setattr(recall_runtime, "_STOP_TIMEOUT", 0.05)
+    release, restarted = Event(), Event()
+    workers = []
+
+    def maintain(workspace, cancel, rebuild):
+        workers.append((workspace, cancel, rebuild))
+        if len(workers) == 1:
+            release.wait(5)
+        else:
+            restarted.set()
+            cancel.wait(5)
+
+    monkeypatch.setattr(runtime, "_maintain", maintain)
+    client.post(URL, json={"action": "enable"}).raise_for_status()
+    original = runtime._worker
+    try:
+        runtime.shutdown()
+        runtime.start()
+        runtime.start()
+        assert runtime._worker is original
+    finally:
+        release.set()
+    assert restarted.wait(2)
+    runtime.start()
+    assert runtime._worker is not original and not original.is_alive()
+    client.post(URL, json={"action": "disable"}).raise_for_status()
+    assert runtime._worker is None
+    assert len(workers) == 2
+    assert all(
+        workspace == 1 and cancel.is_set() and not rebuild for workspace, cancel, rebuild in workers
+    )
+
+
+def test_missing_runtime_returns_sanitized_error(controls, monkeypatch, caplog):
+    client, _, _ = controls
+    with monkeypatch.context() as patch:
+        patch.delattr(client.app.state, "recall")
+        response = client.get(URL)
+    assert response.status_code == 503
+    assert "AttributeError" not in response.text
+    assert "Recall control status failed (AttributeError)" in caplog.text
+
+
 def test_incremental_sweep_skips_eligibility_count(controls, monkeypatch):
     client, _, _ = controls
     runtime = client.app.state.recall
