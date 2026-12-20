@@ -83,6 +83,58 @@ def test_rejects_linked_metadata_before_reading_manifest(snapshot, monkeypatch, 
         encoder.verify_files(snapshot)
 
 
+def test_missing_runtime_spec_reports_unavailable(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(__spec__=None))
+    assert not encoder.runtime_available()
+    ready, _ = models.local_artifact_runtime_status(models.HISTORY_ENCODER)
+    assert not ready
+
+
+@pytest.mark.parametrize("location", ["root", "cache", "nested", "parent", "partial"])
+def test_junctions_are_rejected_before_download_or_removal(tmp_path, monkeypatch, location):
+    import stat
+
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(tmp_path))
+    store = models.history_encoder_store()
+    artifact = models.HISTORY_ENCODER
+    root = store._artifact_path(artifact)
+    cache = root / ".cache"
+    nested = cache / "huggingface"
+    nested.mkdir(parents=True)
+    partial = store._partial_path(artifact)
+    partial.mkdir(parents=True)
+    marker = root / "config.json"
+    marker.write_bytes(b"untouched")
+    junction = {
+        "root": root,
+        "cache": cache,
+        "nested": nested,
+        "parent": root.parent,
+        "partial": partial,
+    }[location]
+    original = Path.lstat
+
+    def lstat(path):
+        if path == junction:
+            # Simulate FILE_ATTRIBUTE_REPARSE_POINT on any test host.
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    try:
+        if location in {"root", "cache", "nested"}:
+            with pytest.raises(encoder.EncoderUnavailableError, match="partial download"):
+                encoder.prepare_download(root)
+            with pytest.raises(ValueError):
+                encoder.verify_files(root)
+        if location in {"root", "parent", "partial"}:
+            with pytest.raises(ValueError, match="Linked"):
+                store.remove_artifact(artifact.id)
+        assert marker.read_bytes() == b"untouched"
+    finally:
+        store.shutdown()
+
+
 def test_snapshot_metadata_types(snapshot):
     (snapshot / ".cache").write_bytes(b"")
     with pytest.raises(ValueError, match="cache directory"):
@@ -209,6 +261,125 @@ def test_local_only_loader_rejects_token_overflow_before_inference(snapshot, mon
         encoder.HistoryEncoder(snapshot).encode(["long text"], "passage")
 
 
+@pytest.mark.parametrize("recover", [False, True])
+def test_download_digest_does_not_block_inventory(snapshot, monkeypatch, recover):
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(snapshot / "home"))
+    store = models.history_encoder_store()
+    artifact = models.HISTORY_ENCODER
+    target = store._artifact_path(artifact)
+    target.mkdir(parents=True)
+    for name in encoder.FILES:
+        (target / name).write_bytes((snapshot / name).read_bytes())
+    store._write_directory_manifest(artifact, target)
+    if not recover:
+        assert store.status(artifact.id)["status"] == "installed"
+    entered, release = Event(), Event()
+    calls = []
+    verify = encoder.verify_files
+
+    def pause(path, cancel=None, *, digests=True):
+        if digests:
+            calls.append(path)
+            entered.set()
+            assert release.wait(5)
+        verify(path, cancel, digests=digests)
+
+    monkeypatch.setattr(encoder, "verify_files", pause)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            download = pool.submit(store.download_artifact, artifact.id)
+            try:
+                assert entered.wait(2)
+                status = pool.submit(store.status, artifact.id).result(timeout=2)
+                assert status["status"] == ("not_installed" if recover else "installed")
+                assert len(pool.submit(store.list_artifacts).result(timeout=2)) == 1
+                with pytest.raises(RuntimeError, match="verification"):
+                    store.remove_artifact(artifact.id)
+            finally:
+                release.set()
+            assert download.result(timeout=2) == target
+        assert store.status(artifact.id)["status"] == "installed"
+        assert calls == [target]
+    finally:
+        store.shutdown()
+
+
+@pytest.mark.parametrize("after_hash", [False, True])
+def test_cancel_during_download_verification(snapshot, monkeypatch, after_hash):
+    artifact = models.HISTORY_ENCODER
+    entered, release = Event(), Event()
+    verify = encoder.verify_files
+
+    def download(_artifact, destination, progress):
+        for name in encoder.FILES:
+            (destination / name).write_bytes((snapshot / name).read_bytes())
+
+    def pause(path, cancel=None, *, digests=True):
+        if after_hash:
+            verify(path, cancel, digests=digests)
+        entered.set()
+        assert release.wait(5)
+        if not after_hash:
+            verify(path, cancel, digests=digests)
+
+    store = models.LocalModelManager(
+        snapshot / "store",
+        artifacts=(artifact,),
+        downloader=download,
+        artifact_support=lambda _: True,
+    )
+    monkeypatch.setattr(encoder, "verify_files", pause)
+    try:
+        store.request_download(artifact.id)
+        try:
+            assert entered.wait(3)
+            assert store.cancel_download(artifact.id)["status"] == "cancelling"
+        finally:
+            release.set()
+        with pytest.raises(models.ModelDownloadCancelledError):
+            store._futures[artifact.id].result(timeout=3)
+        assert store.status(artifact.id)["status"] == "cancelled"
+        assert not store._artifact_path(artifact).exists()
+        assert store._partial_path(artifact).is_dir()
+    finally:
+        store.shutdown()
+
+
+def test_cli_partial_download_retry_and_invalid_layout(snapshot, monkeypatch, capsys):
+    import huggingface_hub
+
+    home = snapshot / "home"
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(home))
+    store = models.history_encoder_store()
+    partial = store._partial_path(models.HISTORY_ENCODER)
+    store.shutdown()
+    partial.mkdir(parents=True)
+    stray = partial / "private-name"
+    stray.write_bytes(b"unknown")
+    leftover = partial / "model.safetensors.incomplete"
+    leftover.write_bytes(b"partial")
+    cache = partial / ".cache"
+    cache.mkdir()
+    marker = cache / "resume"
+    marker.write_bytes(b"keep")
+
+    def fetch(**kwargs):
+        assert Path(kwargs["local_dir"]) == partial
+        assert marker.read_bytes() == b"keep"
+        assert not leftover.exists()
+        for name in encoder.FILES:
+            (partial / name).write_bytes((snapshot / name).read_bytes())
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fetch)
+    assert cli.main(["history-encoder", "download"]) == 1
+    error = capsys.readouterr().err
+    assert "partial download" in error and str(home) not in error and "private-name" not in error
+    assert stray.exists() and leftover.exists()
+    stray.unlink()
+    assert cli.main(["history-encoder", "download"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "installed"
+
+
 def test_cli_lifecycle_only_download_fetches(snapshot, tmp_path, monkeypatch, capsys):
     import huggingface_hub
 
@@ -252,6 +423,7 @@ def test_cli_lifecycle_only_download_fetches(snapshot, tmp_path, monkeypatch, ca
         assert cli.main(["history-encoder", action]) == 1
         error = capsys.readouterr().err
         assert "Invalid encoder files" in error and str(home) not in error
+        assert "geist history-encoder remove" in error
     # The failed download must invalidate persisted state even at the original size.
     index = home / "history-encoder" / "index.json"
     saved = json.loads(index.read_text(encoding="utf-8"))["states"][models.HISTORY_ENCODER.id]
@@ -264,7 +436,15 @@ def test_cli_lifecycle_only_download_fetches(snapshot, tmp_path, monkeypatch, ca
     assert invoke("remove")["status"] == "not_installed"
     assert not weights.exists()
     assert len(requests) == 1
-    assert not (home / "index.json").exists()
+    assert list(home.rglob("index.json")) == [index]
+    default = models.LocalModelManager()
+    try:
+        assert default.index_path == home / "index.json"
+        assert not default.index_path.exists()
+        with pytest.raises(KeyError):
+            default.get_artifact(models.HISTORY_ENCODER.id)
+    finally:
+        default.shutdown()
     assert (snapshot / "model.safetensors").exists()
 
 
@@ -289,14 +469,31 @@ def test_cli_sanitizes_download_errors(tmp_path, monkeypatch, capsys, failure, m
     assert "private server" not in output.err
 
 
-def test_public_download_does_not_depend_on_display_metadata(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["status", "remove", "check", "download"])
+def test_cli_malformed_inventory_does_not_suggest_removing_weights(
+    tmp_path, monkeypatch, capsys, action
+):
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(tmp_path))
+    root = tmp_path / "history-encoder"
+    root.mkdir()
+    index = root / "index.json"
+    contents = json.dumps({"states": {models.HISTORY_ENCODER.id: None}})
+    index.write_text(contents, encoding="utf-8")
+    assert cli.main(["history-encoder", action]) == 1
+    output = capsys.readouterr()
+    assert not output.out and "inventory" in output.err
+    assert str(tmp_path) not in output.err and "remove" not in output.err.lower()
+    assert index.read_text(encoding="utf-8") == contents
+
+
+def test_public_download_does_not_depend_on_artifact_id_or_name(tmp_path, monkeypatch):
     from dataclasses import replace
 
     import huggingface_hub
 
     requests = []
     monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **kw: requests.append(kw))
-    artifact = replace(models.HISTORY_ENCODER, display_name="Renamed")
+    artifact = replace(models.HISTORY_ENCODER, id="alternate-id", display_name="Renamed")
     manager = models.LocalModelManager(tmp_path, artifacts=(artifact,))
     try:
         manager._download_hugging_face_snapshot(artifact, tmp_path, lambda *_: None)

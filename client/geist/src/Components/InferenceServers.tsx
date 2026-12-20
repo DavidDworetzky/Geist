@@ -29,10 +29,9 @@ function InferenceControls() {
   const [peers, setPeers] = useState<Peer[]>([]);
   const [host, setHost] = useState('');
   const [port, setPort] = useState(8443);
-  const [fingerprint, setFingerprint] = useState('');
+  const [inspection, setInspection] = useState<{ fingerprint: string; identity?: string }>();
   const [tailscale, setTailscale] = useState(false);
   const [local, setLocal] = useState<Device>();
-  const [identity, setIdentity] = useState<string>();
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -64,17 +63,24 @@ function InferenceControls() {
 
   function selectAddress(address: string) {
     setHost(address);
-    setFingerprint('');
-    setIdentity(undefined);
+    setInspection(undefined);
     setMessage('');
   }
 
   function changeNetwork(enabled: boolean) {
     setTailscale(enabled);
+    selectAddress('');
+    if (enabled) refreshDevices();
+    else {
+      setLocal(undefined);
+      setPeers([]);
+    }
+  }
+
+  function refreshDevices() {
     setLocal(undefined);
     setPeers([]);
-    selectAddress('');
-    if (!enabled) return;
+    setInspection(undefined);
     void act(async () => {
       const devices = await request('/tailscale');
       setLocal(devices.local);
@@ -98,7 +104,8 @@ function InferenceControls() {
   }
 
   async function pair() {
-    const result = await request('/pair', { ...target, fingerprint, identity });
+    if (!inspection) return;
+    const result = await request('/pair', { ...target, ...inspection });
     if (result.status === 'pending') {
       setMessage('Approve client code ' + result.code + ' on the host, then select Confirm pairing again.');
       return;
@@ -113,7 +120,7 @@ function InferenceControls() {
     <label><input type="checkbox" checked={tailscale}
       onChange={e => changeNetwork(e.target.checked)} /> Tailscale only</label>
     {tailscale && <>
-      <button type="button" onClick={() => changeNetwork(true)}>Refresh devices</button>
+      <button type="button" onClick={refreshDevices}>Refresh devices</button>
       {local && <p>This device · {local.name} · {local.host}</p>}
       <p>Leave the host awake and running. Pair before traveling. Your prompt, included memories
         and tool results go to the selected computer.</p>
@@ -131,15 +138,16 @@ function InferenceControls() {
       selectAddress(p.host); setPort(p.port);
     }}>{p.name} · {p.host}:{p.port}</button>)}
     <label>{tailscale ? 'Tailscale IP or MagicDNS name' : 'Host address'} <input value={host} onChange={e => selectAddress(e.target.value)} /></label>
-    <label>Port <input type="number" value={port} onChange={e => { setPort(Number(e.target.value)); setFingerprint(''); }} /></label>
+    <label>Port <input type="number" value={port} onChange={e => {
+      setPort(Number(e.target.value)); setInspection(undefined); setMessage('');
+    }} /></label>
     <button type="button" disabled={!host || (tailscale && !local)} onClick={() => void act(async () => {
-      setFingerprint('');
-      const result = await request('/inspect', target);
-      setFingerprint(result.fingerprint);
-      setIdentity(result.identity);
+      setInspection(undefined);
+      const { fingerprint, identity } = await request('/inspect', target);
+      if (fingerprint) setInspection({ fingerprint, identity });
     })}>Inspect host</button>
-    {fingerprint && <><p>Compare this fingerprint with the host before pairing.</p>
-      <code>{fingerprint}</code><button type="button" onClick={() => void act(pair)}>Confirm pairing</button></>}
+    {inspection && <><p>Compare this fingerprint with the host before pairing.</p>
+      <code>{inspection.fingerprint}</code><button type="button" onClick={() => void act(pair)}>Confirm pairing</button></>}
     <p role="status">{message}</p>
   </fieldset>;
 }

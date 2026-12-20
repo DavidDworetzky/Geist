@@ -32,12 +32,11 @@ from app.schemas.conversation_search import (
     SemanticReference,
     SourceLocation,
 )
-from app.services import history_index, semantic_recall
+from app.services import history_index, recall_ranking, semantic_recall
 from app.services.privacy_policy import get_workspace_privacy_mode
 from app.services.recall_ranking import (
     ROLES,
     Candidate,
-    message_source_id,
     preferred_occurrence,
     ranked_evidence,
     whole_match,
@@ -77,7 +76,7 @@ def _recall_rows(
     return rows.filter(false())
 
 
-def _history(row: ChatSession) -> list:
+def conversation_history(row: ChatSession) -> list:
     try:
         history = json.loads(row.chat_history or "[]")
     except (TypeError, ValueError, RecursionError):
@@ -85,7 +84,7 @@ def _history(row: ChatSession) -> list:
     return history if isinstance(history, list) else []
 
 
-def _timestamp(turn: dict) -> datetime | None:
+def message_timestamp(turn: dict) -> datetime | None:
     try:
         value = datetime.fromisoformat(turn["timestamp"])
         return value.astimezone(UTC) if value.tzinfo else None
@@ -93,8 +92,8 @@ def _timestamp(turn: dict) -> datetime | None:
         return None
 
 
-def _source_id(row: ChatSession, turn: dict, index: int, role: str) -> str:
-    return message_source_id(row.user_id, row.chat_session_id, turn, index, role)
+def message_source_id(row: ChatSession, turn: dict, index: int, role: str) -> str:
+    return recall_ranking.message_source_id(row.user_id, row.chat_session_id, turn, index, role)
 
 
 def _check_cancelled(cancellation: Event | None) -> None:
@@ -141,7 +140,7 @@ def _semantic_hit(
         _check_cancelled(cancel)
         if not isinstance(turn, dict) or not isinstance(turn.get(role), str):
             continue
-        if _source_id(row, turn, index, role) != evidence.source_id:
+        if message_source_id(row, turn, index, role) != evidence.source_id:
             continue
         if found is not None:
             return None
@@ -149,7 +148,7 @@ def _semantic_hit(
     if found is None or (isinstance(evidence, semantic_recall.Passage) and found != evidence.turn):
         return None
     turn = history[found]
-    timestamp = _timestamp(turn)
+    timestamp = message_timestamp(turn)
     message = turn[role]
     start, end = evidence.start, evidence.end
     if not _in_range(timestamp, params) or not 0 <= start < end <= len(message):
@@ -193,7 +192,7 @@ def _message_hits(
         turn = history[index]
         if not isinstance(turn, dict):
             continue
-        timestamp = _timestamp(turn)
+        timestamp = message_timestamp(turn)
         if not _in_range(timestamp, params):
             continue
         for role in ROLES:
@@ -228,7 +227,7 @@ def _message_hits(
                     snippet=("…" if start else "")
                     + message[start:end]
                     + ("…" if end < len(message) else ""),
-                    source_id=_source_id(row, turn, index, role),
+                    source_id=message_source_id(row, turn, index, role),
                     timestamp=timestamp,
                     local_only=bool(row.local_only_taint),
                 ),
@@ -266,7 +265,7 @@ def _scan(
             _check_cancelled(cancellation)
             scanned += 1
             last_id = row.chat_session_id
-            history = _history(row)
+            history = conversation_history(row)
             yield from _message_hits(row, history, params, phrase, terms, cancellation)
             if passage and passage.chat == row.chat_session_id and isinstance(params, RecallParams):
                 semantic = _semantic_hit(row, history, params, passage, cancellation)
@@ -441,13 +440,13 @@ def resolve_recall_source(
         if row is None:
             return None
         location = None
-        for index, turn in enumerate(_history(row)):
+        for index, turn in enumerate(conversation_history(row)):
             if not isinstance(turn, dict):
                 continue
             for role in ROLES:
                 if (
                     isinstance(turn.get(role), str)
-                    and _source_id(row, turn, index, role) == source_id
+                    and message_source_id(row, turn, index, role) == source_id
                 ):
                     if location is not None:
                         return None
@@ -465,7 +464,7 @@ def _saved_citation(
 ) -> tuple[CitationReference, RecallParams] | None:
     turns = [
         turn
-        for turn in _history(destination)
+        for turn in conversation_history(destination)
         if isinstance(turn, dict) and turn.get("run_id") == request.run_id
     ]
     if len(turns) != 1 or turns[0].get("status") != "completed":
@@ -512,7 +511,7 @@ def resolve_citation(workspace_id: int, request: CitationRequest) -> CitationPre
         source = rows.filter_by(chat_session_id=ref.chat_id, local_only_taint=False).one_or_none()
         if source is None:
             return None
-        history = _history(source)
+        history = conversation_history(source)
         if isinstance(ref, SemanticReference):
             if not semantic_recall.authentic(
                 workspace_id, request.destination_chat_id, request.run_id, query, ref

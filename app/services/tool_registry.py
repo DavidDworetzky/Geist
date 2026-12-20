@@ -338,8 +338,13 @@ class ToolRegistry:
     def _apply_context_overrides(
         self, definition: ToolDefinition, context: ToolContext | None
     ) -> ToolDefinition:
-        if definition.name == "video.generate_local" and context and context.local_video_library:
-            library = video_loras.library(context.workspace_id)
+        if (
+            definition.name == "video.generate_local"
+            and context
+            and context.local_operator
+            and context.local_video_library
+        ):
+            library = video_loras.library(context.workspace_id, display_only=True)
             choices = [{"id": e.id, "name": e.name} for e in library.entries]
             definition = replace(
                 definition,
@@ -533,6 +538,25 @@ class ToolRegistry:
                 )
             arguments = call.arguments
 
+        if call.name == "video.generate_local":
+            if call.id in context.video_stacks:
+                if context.video_stacks[call.id] is None:
+                    return ToolResult(
+                        call=call,
+                        status="failed",
+                        error="tool_unavailable",
+                        content=video_loras.settings_error(context.local_video_library),
+                    )
+            elif (
+                context.invocation_approval is not None or expected_approval_fingerprint is not None
+            ):
+                # An approval cannot authorize defaults that changed after the preview.
+                return ToolResult(
+                    call=call,
+                    status="failed",
+                    error="approval_stale",
+                    content="The approved video settings are missing. Request a fresh preview.",
+                )
         handler = definition.handler
         assert handler is not None  # guaranteed by ToolDefinition.__post_init__
         handler_context = replace(context, current_call_id=call.id)
@@ -556,6 +580,13 @@ class ToolRegistry:
                 status="failed",
                 content=f"Tool timed out after {definition.timeout_seconds:g} seconds",
                 error="tool_timeout",
+            )
+        except (video_loras.AdapterUnavailableError, video_loras.LibraryUnavailableError):
+            return ToolResult(
+                call=call,
+                status="failed",
+                content="The selected LoRAs are no longer available. Request a fresh preview.",
+                error="approval_stale",
             )
         except WorkspaceOperationError as error:
             return ToolResult(
@@ -735,6 +766,7 @@ def build_default_tool_registry(
                 arguments,
                 context.chat_id,
                 context.run_id,
+                local_operator=context.local_operator,
             )
             return ToolExecutionOutput(
                 content=f"Local {kind} queued. The card updates automatically.",

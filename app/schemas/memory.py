@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class FolderCreate(BaseModel):
@@ -24,6 +24,13 @@ class MemorySearchRequest(BaseModel):
     folder_id: int | None = None
     chat_session_id: int | None = None
     limit: int = Field(default=8, ge=1, le=30)
+
+
+class MemorySourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    memory_id: int = Field(gt=0, le=2**63 - 1)
+    folder_id: int | None = Field(gt=0, le=2**63 - 1)
 
 
 class MemoryRecordUpdate(BaseModel):
