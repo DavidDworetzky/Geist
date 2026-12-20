@@ -56,6 +56,11 @@ class MessageMatch(SourceLocation):
     timestamp: datetime | None
 
 
+class SemanticMatch(MessageMatch):
+    start: int
+    end: int
+
+
 class SearchPage(BaseModel):
     matches: list[MessageMatch]
     before_chat_id: int | None
@@ -78,6 +83,14 @@ class CitationReference(BaseModel):
     number: int = Field(ge=1, le=10)
     chat_id: int = Field(gt=0, le=2**63 - 1)
     source_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class SemanticReference(CitationReference):
+    version: Literal["semantic-v1"]
+    role: Literal["user", "ai"]
+    start: int = Field(ge=0, le=2**32 - 1)
+    end: int = Field(gt=0, le=2**32 - 1)
+    signature: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class CitationPreview(MessageMatch):

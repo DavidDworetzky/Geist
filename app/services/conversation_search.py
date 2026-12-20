@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Iterator
 from concurrent.futures import CancelledError
+from contextlib import suppress
 from datetime import UTC, datetime
 from threading import Event
-from typing import Literal
 
 from pydantic import ValidationError
 from sqlalchemy import false
@@ -29,12 +28,16 @@ from app.schemas.conversation_search import (
     RecallParams,
     SearchPage,
     SearchParams,
+    SemanticMatch,
+    SemanticReference,
     SourceLocation,
 )
-from app.services import history_index
+from app.services import history_index, semantic_recall
 from app.services.privacy_policy import get_workspace_privacy_mode
 from app.services.recall_ranking import (
+    ROLES,
     Candidate,
+    message_source_id,
     preferred_occurrence,
     ranked_evidence,
     whole_match,
@@ -43,7 +46,6 @@ from app.services.recall_ranking import (
 
 PAGE_SIZE = 32
 EVIDENCE_CHAT_LIMIT = 4 * PAGE_SIZE
-ROLES: tuple[Literal["user", "ai"], ...] = ("user", "ai")
 
 
 def _recall_rows(
@@ -95,24 +97,6 @@ def _source_id(row: ChatSession, turn: dict, index: int, role: str) -> str:
     return message_source_id(row.user_id, row.chat_session_id, turn, index, role)
 
 
-def message_source_id(
-    workspace: int | None, chat: int | None, turn: dict, index: int, role: str
-) -> str:
-    turn_id = turn.get("turn_id")
-    identity = turn_id if isinstance(turn_id, str) and turn_id else index
-    # Bind legacy positions to the original pair as adjacent turns may repeat a reply.
-    fields = [
-        workspace,
-        chat,
-        identity,
-        role,
-        turn.get("timestamp"),
-        turn.get("user"),
-        turn.get("ai"),
-    ]
-    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
-
-
 def _check_cancelled(cancellation: Event | None) -> None:
     if cancellation is not None and cancellation.is_set():
         raise CancelledError()
@@ -129,6 +113,65 @@ def _patterns(params: SearchParams) -> tuple[re.Pattern[str], list[re.Pattern[st
     return phrase, terms
 
 
+def _title(history: list) -> str:
+    first = history[0] if history and isinstance(history[0], dict) else {}
+    prompt = first.get("user")
+    return " ".join(prompt[:200].split()[:6]) if isinstance(prompt, str) else ""
+
+
+def _in_range(timestamp: datetime | None, params: SearchParams) -> bool:
+    if params.date_from and (not timestamp or timestamp.date() < params.date_from):
+        return False
+    return params.date_to is None or (timestamp is not None and timestamp.date() <= params.date_to)
+
+
+def _semantic_hit(
+    row: ChatSession,
+    history: list,
+    params: RecallParams,
+    evidence: semantic_recall.Passage | SemanticReference,
+    cancel: Event | None,
+) -> Candidate | None:
+    """Reopen a unique source in the live transcript, never a neighbor or a stored excerpt."""
+    if row.local_only_taint or row.chat_session_id is None:
+        return None
+    role = evidence.role
+    found = None
+    for index, turn in enumerate(history):
+        _check_cancelled(cancel)
+        if not isinstance(turn, dict) or not isinstance(turn.get(role), str):
+            continue
+        if _source_id(row, turn, index, role) != evidence.source_id:
+            continue
+        if found is not None:
+            return None
+        found = index
+    if found is None or (isinstance(evidence, semantic_recall.Passage) and found != evidence.turn):
+        return None
+    turn = history[found]
+    timestamp = _timestamp(turn)
+    message = turn[role]
+    start, end = evidence.start, evidence.end
+    if not _in_range(timestamp, params) or not 0 <= start < end <= len(message):
+        return None
+    stop = min(end, start + 300)
+    hit = SemanticMatch(
+        chat_id=row.chat_session_id,
+        role=role,
+        turn_index=found,
+        local_only=False,
+        title=_title(history),
+        source_id=evidence.source_id,
+        timestamp=timestamp,
+        snippet=("\u2026" if start else "")
+        + message[start:stop]
+        + ("\u2026" if stop < len(message) else ""),
+        start=start,
+        end=end,
+    )
+    return Candidate(hit, message, False, False, end - start)
+
+
 def _message_hits(
     row: ChatSession,
     history: list,
@@ -140,9 +183,7 @@ def _message_hits(
     chat_id = row.chat_session_id
     if chat_id is None:
         return
-    first = history[0] if history and isinstance(history[0], dict) else {}
-    prompt = first.get("user")
-    title = " ".join(prompt[:200].split()[:6]) if isinstance(prompt, str) else ""
+    title = _title(history)
     cursor = params.resume_at if isinstance(params, ChatSearchParams) else None
     if cursor and cursor.chat_id != chat_id:
         cursor = None
@@ -153,9 +194,7 @@ def _message_hits(
         if not isinstance(turn, dict):
             continue
         timestamp = _timestamp(turn)
-        if params.date_from and (not timestamp or timestamp.date() < params.date_from):
-            continue
-        if params.date_to and (not timestamp or timestamp.date() > params.date_to):
+        if not _in_range(timestamp, params):
             continue
         for role in ROLES:
             if cursor and index == cursor.turn_index and cursor.role == "ai" and role == "user":
@@ -206,6 +245,7 @@ def _scan(
     cancellation: Event | None,
     *,
     collect_evidence: bool = False,
+    passage: semantic_recall.Passage | None = None,
 ) -> SearchPage:
     _check_cancelled(cancellation)
     if params.before_chat_id is not None:
@@ -218,19 +258,28 @@ def _scan(
     scanned = 0
     last_id = None
 
+    unverified = False
+
     def candidates() -> Iterator[Candidate]:
-        nonlocal scanned, last_id
+        nonlocal scanned, last_id, unverified
         for row in ordered.yield_per(4):
             _check_cancelled(cancellation)
             scanned += 1
             last_id = row.chat_session_id
-            yield from _message_hits(row, _history(row), params, phrase, terms, cancellation)
+            history = _history(row)
+            yield from _message_hits(row, history, params, phrase, terms, cancellation)
+            if passage and passage.chat == row.chat_session_id and isinstance(params, RecallParams):
+                semantic = _semantic_hit(row, history, params, passage, cancellation)
+                if semantic:
+                    yield semantic
+                else:
+                    unverified = True
 
     resume_at = None
     if isinstance(params, RecallParams):
         ranked = ranked_evidence(candidates(), params.limit, deduplicate=collect_evidence)
         matches = ranked[: params.limit]
-        truncated = len(ranked) > params.limit
+        truncated = unverified or len(ranked) > params.limit
     else:
         matches = []
         for candidate in candidates():
@@ -273,44 +322,71 @@ def search_chat_messages(
 def _indexed_recall(
     workspace_id: int, destination_chat_id: int, params: RecallParams, cancellation: Event | None
 ) -> SearchPage | None:
-    # Nothing can be ruled out for these queries. Keep the ordinary scan cheap.
     terms = [params.query] if params.match == "phrase" else params.query.split()
-    if not params.query.isascii() or not any(len(term) >= 3 for term in terms):
+    lexical = params.query.isascii() and any(len(term) >= 3 for term in terms)
+    hybrid = semantic_recall.eligible(params)
+    if not lexical and not hybrid:
         return None
     with SessionLocal() as session:
         conn = session.connection()
+        passage = None
+        partial = False
         try:
-            snapshot = history_index.read_snapshot(conn)
+            filters = history_index.read_snapshot(conn) if lexical else None
+            vectors = None
+            if hybrid:
+                with suppress(history_index.UnknownIndexSchemaError):
+                    vectors = history_index.read_snapshot(conn, history_index.Cache.SEMANTIC)
+                partial = vectors is None
+            snapshot = filters or vectors
             if snapshot is None:
                 return None
             rows = _recall_rows(session, workspace_id, destination_chat_id).filter_by(
                 local_only_taint=False
             )
             window = history_index.select_candidates(
-                rows, workspace_id, snapshot, params, EVIDENCE_CHAT_LIMIT, cancellation
+                rows, workspace_id, filters, params, EVIDENCE_CHAT_LIMIT, cancellation
             )
-            _check_cancelled(cancellation)
-            if window is None or not snapshot.current(conn):
+            if window is None:
                 return None
+            _check_cancelled(cancellation)
+            if not snapshot.current(conn):
+                return None
+            if vectors:
+                passage, partial = semantic_recall.select(
+                    rows, workspace_id, vectors, params, window.covered, cancellation
+                )
+                _check_cancelled(cancellation)
+                if not vectors.current(conn) or not snapshot.current(conn):
+                    return None
+                if passage and passage.chat not in window.chat_ids:
+                    if len(window.chat_ids) < EVIDENCE_CHAT_LIMIT:
+                        window.chat_ids.append(passage.chat)
+                    else:
+                        passage = None
+                        partial = True
         except history_index.UnknownIndexSchemaError:
             return None
         except OperationalError as exc:
             # Only a concurrent cache removal or schema change permits a fallback.
-            if str(exc.orig) == "no such table: history_filter" or str(exc.orig).startswith(
-                "no such column: history_filter."
+            if any(
+                str(exc.orig) == f"no such table: {cache.value}"
+                or str(exc.orig).startswith(f"no such column: {cache.value}.")
+                for cache in history_index.Cache
             ):
                 return None
             raise
 
-        def verify_sources() -> SearchPage:
+        def verify_sources(selected: semantic_recall.Passage | None = None) -> SearchPage:
             _check_cancelled(cancellation)
             scoped = _recall_rows(session, workspace_id, destination_chat_id).filter_by(
                 local_only_taint=False
             )
             candidates = scoped.filter(ChatSession.chat_session_id.in_(window.chat_ids))
-            return _scan(candidates, params, cancellation, collect_evidence=True)
+            return _scan(candidates, params, cancellation, collect_evidence=True, passage=selected)
 
-        page = verify_sources()
+        page = verify_sources(passage)
+        page.truncated |= partial
         version = snapshot.checked_version(conn)
         _check_cancelled(cancellation)
         if version != snapshot.version or page.scanned_chats != len(window.chat_ids):
@@ -349,7 +425,10 @@ def search_for_recall(
         rows = _recall_rows(session, workspace_id, destination_chat_id)
         if collect_evidence or not include_local_only:
             rows = rows.filter_by(local_only_taint=False)
-        return _scan(rows, params, cancellation, collect_evidence=collect_evidence)
+        page = _scan(rows, params, cancellation, collect_evidence=collect_evidence)
+        if collect_evidence and semantic_recall.eligible(params):
+            page.truncated = True
+        return page
 
 
 def resolve_recall_source(
@@ -405,7 +484,12 @@ def _saved_citation(
     if not isinstance(sources, list) or not request.number <= len(sources) <= 10:
         return None
     try:
-        refs = [CitationReference.model_validate(source) for source in sources]
+        refs = [
+            SemanticReference.model_validate(source)
+            if isinstance(source, dict) and "version" in source
+            else CitationReference.model_validate(source)
+            for source in sources
+        ]
         query = RecallParams.model_validate(call.get("arguments"))
     except ValidationError:
         return None
@@ -429,6 +513,20 @@ def resolve_citation(workspace_id: int, request: CitationRequest) -> CitationPre
         if source is None:
             return None
         history = _history(source)
+        if isinstance(ref, SemanticReference):
+            if not semantic_recall.authentic(
+                workspace_id, request.destination_chat_id, request.run_id, query, ref
+            ):
+                return None
+            semantic = _semantic_hit(source, history, query, ref, None)
+            if semantic is None:
+                return None
+            hit = semantic.hit
+            turn_id = history[hit.turn_index].get("turn_id")
+            return CitationPreview(
+                **hit.model_dump(exclude={"start", "end"}),
+                turn_id=turn_id if isinstance(turn_id, str) else None,
+            )
         phrase, terms = _patterns(query)
         result = None
         for candidate in _message_hits(source, history, query, phrase, terms, None):

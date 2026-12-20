@@ -336,6 +336,62 @@ def test_stronger_old_match_survives_first_window_overflow_and_resolves(registry
     assert "The color is blue." in preview["snippet"]
 
 
+def test_approved_hybrid_recall_persists_signed_citation(registry, workspace_client, monkeypatch):
+    import secrets
+    from types import SimpleNamespace
+
+    from app.models.database import database
+    from app.security import storage_key
+    from app.services import history_index, semantic_history_index, semantic_recall
+
+    key = secrets.token_bytes(32)
+    monkeypatch.setattr(storage_key, "get_storage_master_key", lambda: key)
+    monkeypatch.setenv("GEIST_SEMANTIC_RECALL", "1")
+    text = "The sky was cerulean."
+    source = _chat(text)
+    dest = _chat("Destination")
+    target = [1.0] + [0.0] * 383
+    other = [0.0, 1.0] + [0.0] * 382
+
+    def encode(texts, kind, cancel):
+        return [target if body == text else other for body in texts]
+
+    list(history_index.build_index(database.Engine, 1))
+    list(
+        semantic_history_index.build_semantic_index(
+            database.Engine, 1, SimpleNamespace(encode=encode)
+        )
+    )
+    calls = []
+
+    def query_vector(query, cancel):
+        calls.append(query)
+        return target
+
+    monkeypatch.setattr(semantic_recall, "_query_vector", query_vector)
+
+    def request():
+        return Backend(
+            ModelTurn(tool_calls=[ToolCall.create(HISTORY_SEARCH, {"query": "blue color"})]),
+            ModelTurn(text="Blue [1]"),
+        )
+
+    _run(registry, request(), dest, decision="deny")
+    assert not calls
+    backend = request()
+    final = _run(registry, backend, dest)
+    assert calls == ["blue color"]
+    [hit] = json.loads(backend.requests[1][0][-1]["content"])["evidence"]
+    assert hit["match"] == "semantic" and hit["excerpt"] == text
+    assert "signature" not in hit and "source_id" not in hit
+    [ref] = final.tool_calls[0].preview["sources"]
+    assert ref["chat_id"] == source and ref["version"] == "semantic-v1"
+    params = {"destination_chat_id": dest, "run_id": final.run_id, "number": 1}
+    preview = workspace_client.post(RESOLVE, json=params)
+    assert preview.status_code == 200 and preview.json()["snippet"] == text
+    assert calls == ["blue color"]
+
+
 def test_approved_indexed_recall_verifies_old_source_and_rechecks_access(
     registry, workspace_client, monkeypatch
 ):

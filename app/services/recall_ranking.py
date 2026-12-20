@@ -1,12 +1,34 @@
-"""Lexical ranking for history.search. Retain only the bounded evidence shortlist."""
+"""Message identity and lexical-first ranking for bounded conversation recall."""
 
 import hashlib
+import json
 import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
-from app.schemas.conversation_search import MessageMatch
+from app.schemas.conversation_search import MessageMatch, SemanticMatch
+
+
+ROLES: tuple[Literal["user", "ai"], ...] = ("user", "ai")
+
+
+def message_source_id(
+    workspace: int | None, chat: int | None, turn: dict, index: int, role: str
+) -> str:
+    turn_id = turn.get("turn_id")
+    identity = turn_id if isinstance(turn_id, str) and turn_id else index
+    # Bind legacy positions to the original pair as adjacent turns may repeat a reply.
+    fields = [
+        workspace,
+        chat,
+        identity,
+        role,
+        turn.get("timestamp"),
+        turn.get("user"),
+        turn.get("ai"),
+    ]
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
 
 
 class Candidate(NamedTuple):
@@ -39,12 +61,13 @@ def preferred_occurrence(match: re.Match[str]) -> re.Match[str]:
     return re.search(prefix + match.re.pattern + suffix, match.string, match.re.flags) or match
 
 
-_Rank = tuple[bool, bool, int, datetime, int, int, bool]
+_Rank = tuple[bool, bool, bool, int, datetime, int, int, bool]
 
 
 def _rank(candidate: Candidate) -> _Rank:
     hit = candidate.hit
     return (
+        not isinstance(hit, SemanticMatch),
         candidate.whole,
         candidate.exact,
         -candidate.span,

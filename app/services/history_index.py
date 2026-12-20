@@ -25,7 +25,6 @@ class Cache(Enum):
         return f"{self.value}.payload"
 
 
-_PURPOSE = Cache.FILTER.purpose
 _BATCH = 32
 
 # Keep filter reads bounded independently of the transcript budget.
@@ -276,26 +275,27 @@ def maintain_index(
 class IndexSnapshot:
     version: int
     key: bytes = field(repr=False)
+    cache: Cache = Cache.FILTER
 
     def current(self, conn: Connection) -> bool:
         return self.checked_version(conn) == self.version
 
     def checked_version(self, conn: Connection) -> int:
         """Read on the same SQLite connection without accepting a new key."""
-        if storage_key.get_column_subkey(_PURPOSE) != self.key:
+        if storage_key.get_column_subkey(self.cache.purpose) != self.key:
             raise DecryptionError("History key changed during search")
         return int(conn.exec_driver_sql("PRAGMA data_version").scalar_one())
 
 
-def read_snapshot(conn: Connection) -> IndexSnapshot | None:
+def read_snapshot(conn: Connection, cache: Cache = Cache.FILTER) -> IndexSnapshot | None:
     """Check invalidation coverage without installing, repairing or writing the cache."""
     if conn.dialect.name != "sqlite":
         return None
     version = conn.exec_driver_sql("PRAGMA data_version").scalar_one()
-    if not _installed(conn):
+    if not _installed(conn, cache):
         return None
-    key = storage_key.get_column_subkey(_PURPOSE)
-    return IndexSnapshot(version, key) if key else None
+    key = storage_key.get_column_subkey(cache.purpose)
+    return IndexSnapshot(version, key, cache) if key else None
 
 
 @dataclass
@@ -308,7 +308,7 @@ class CandidateWindow:
 def select_candidates(
     rows: Query[ChatSession],
     workspace: int,
-    snapshot: IndexSnapshot,
+    snapshot: IndexSnapshot | None,
     params: RecallParams,
     limit: int,
     cancel: Event | None,
@@ -316,6 +316,17 @@ def select_candidates(
     """Only a trusted negative can remove a chat from the scoped transcript scan."""
     f = _FILTERS.c
     chat_id = ChatSession.chat_session_id
+    if snapshot is None:
+        # With only a semantic index, every eligible chat still needs lexical verification.
+        if params.before_chat_id is not None:
+            rows = rows.filter(chat_id < params.before_chat_id)
+        ids = rows.with_entities(chat_id).order_by(chat_id.desc()).limit(limit + 1).all()
+        selected = [chat for (chat,) in ids[:limit]]
+        return CandidateWindow(
+            chat_ids=selected,
+            covered=len(selected),
+            before_chat_id=selected[-1] if selected and len(ids) > limit else None,
+        )
     # Keep missing rows in scope and apply permissions before loading any payload.
     query = (
         rows.outerjoin(_FILTERS, (f.chat_id == chat_id) & (f.workspace_id == ChatSession.user_id))

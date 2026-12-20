@@ -13,9 +13,9 @@ from sqlalchemy import Engine
 
 from app.security import crypto, storage_key
 from app.services import history_encoder as e5
-from app.services.conversation_search import ROLES, message_source_id
 from app.services.embedding_service import pack_vector, unpack_vector
 from app.services.history_index import Cache, Progress, maintain_index
+from app.services.recall_ranking import ROLES, message_source_id
 
 
 VERSION = 1
@@ -128,6 +128,14 @@ def open_vectors(
     return records
 
 
+def passages(records: bytes) -> Iterator[tuple[str, int, int, int, int, list[float]]]:
+    """Decode only authenticated records returned by open_vectors."""
+    for offset in range(0, len(records), _RECORD_SIZE):
+        source, turn, role, start, end = _HEADER.unpack_from(records, offset)
+        packed = records[offset + _HEADER.size : offset + _RECORD_SIZE]
+        yield source.hex(), turn, role, start, end, unpack_vector(packed, e5.DIMENSIONS)
+
+
 def build_semantic_index(
     engine: Engine,
     workspace: int,
@@ -159,7 +167,7 @@ def build_semantic_index(
     )
 
 
-def build_managed_index(engine: Engine, workspace: int) -> Iterator[Progress]:
+def managed_encoder() -> e5.HistoryEncoder:
     """Use only the encoder managed by history-encoder. Never provision weights here."""
     try:
         from app.services.local_models import HISTORY_ENCODER, history_encoder_store
@@ -171,7 +179,7 @@ def build_managed_index(engine: Engine, workspace: int) -> Iterator[Progress]:
                 raise e5.EncoderUnavailableError(
                     "History encoder unavailable. Run history-encoder check."
                 )
-            encoder = e5.HistoryEncoder(Path(state["path"]))
+            return e5.HistoryEncoder(Path(state["path"]))
         finally:
             store.shutdown()
     except e5.EncoderUnavailableError:
@@ -179,6 +187,9 @@ def build_managed_index(engine: Engine, workspace: int) -> Iterator[Progress]:
     except Exception:
         raise e5.EncoderUnavailableError("Cannot access the local history encoder.") from None
 
+
+def build_managed_index(engine: Engine, workspace: int) -> Iterator[Progress]:
+    encoder = managed_encoder()
     try:
         yield from build_semantic_index(engine, workspace, encoder)
     finally:

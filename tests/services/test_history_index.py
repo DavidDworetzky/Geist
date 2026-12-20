@@ -22,6 +22,7 @@ from app.services import conversation_search as search
 from app.services import history_encoder as e5
 from app.services import history_index as index
 from app.services import semantic_history_index as semantic
+from app.services import semantic_recall as hybrid
 from app.services.embedding_service import cosine_similarity, pack_vector, unpack_vector
 from app.services.history_filter import VERSION, build_filter, may_match, open_filter
 
@@ -899,3 +900,210 @@ def test_scoped_semantic_scan(database, encoder):
             times.append(perf_counter() - start)
             assert scored == count * 10
     print(f"Scoped E5 scan: {scored} passages, {size} encrypted bytes, median {median(times):.3f}s")
+
+
+@pytest.fixture
+def semantic_build(database, monkeypatch):
+    monkeypatch.setenv("GEIST_SEMANTIC_RECALL", "1")
+    monkeypatch.setattr(hybrid, "_query_vector", lambda query, cancel: _UNIT)
+
+    def build(*related, filters=True):
+        def encode(texts, kind, cancel):
+            return [
+                _UNIT if text in related else [0.0, 0.0, 1.0] + [0.0] * (e5.DIMENSIONS - 3)
+                for text in texts
+            ]
+
+        if filters:
+            list(index.build_index(database, 1))
+        list(semantic.build_semantic_index(database, 1, SimpleNamespace(encode=encode)))
+
+    return build
+
+
+def test_hybrid_scopes_vectors_before_scoring_and_keeps_lexical_first(
+    database, recall, semantic_build, monkeypatch
+):
+    _add(database, 1, "The laptop stays in airplane mode.")
+    _add(database, 2, "Offline inference")
+    _add(database, 3, memory_mode="private")
+    _add(database, 4, folder_id=1)
+    _add(database, 5, user_id=2)
+    _add(database, 6, local_only_taint=True)
+    _add(database, 7, memory_enabled=False)
+    semantic_build("The laptop stays in airplane mode.", "Blue maple project")
+    opened = []
+    original = semantic.open_vectors
+
+    def record(payload, key, workspace, chat, generation, version):
+        opened.append(chat)
+        return original(payload, key, workspace, chat, generation, version)
+
+    monkeypatch.setattr(semantic, "open_vectors", record)
+    page = recall("offline inference")
+    assert opened == [2, 1]
+    assert [hit.chat_id for hit in page.matches] == [2, 1]
+    assert page.scanned_chats == 2 and not page.truncated
+    assert [hit.chat_id for hit in recall("offline inference", limit=1).matches] == [2]
+    assert [hit.chat_id for hit in recall("offline inference", before_chat_id=2).matches] == [1]
+    assert len(recall("airplane mode").matches) == 1
+    assert not recall("offline inference", dest=7).matches
+    assert not recall("remote inference", dest=3, date_from="2026-01-01").matches
+
+
+def test_hybrid_requires_explicit_opt_in_and_safe_query(
+    database, recall, semantic_build, monkeypatch
+):
+    from app.schemas.conversation_search import RecallParams
+
+    _add(database)
+    semantic_build("Blue maple project")
+    monkeypatch.setattr(hybrid, "_query_vector", lambda *_: pytest.fail("unexpected inference"))
+    for query in (
+        "HX-419",
+        "ticket HX-419",
+        "missing API",
+        "FOO_BAR",
+        "maples",
+        "publish without approval",
+    ):
+        assert not recall(query).matches
+    assert not recall("cobalt tree", match="phrase").matches
+    assert not search.search_for_recall(1, 1, RecallParams(query="cobalt tree")).matches
+    monkeypatch.delenv("GEIST_SEMANTIC_RECALL")
+    assert not recall("cobalt tree").matches
+
+
+def test_hybrid_budgets_ambiguity_and_fallback(database, recall, semantic_build, monkeypatch):
+    _add(database, 1, "related")
+    _add(database, 2, "different")
+    _add(database, 3, "literal match")
+    semantic_build("related", "different")
+    assert not recall("missing terms").matches
+    with database.begin() as conn:
+        conn.exec_driver_sql("UPDATE history_semantic SET payload = x'00' WHERE chat_id = 2")
+    partial = recall("literal match")
+    assert [hit.chat_id for hit in partial.matches] == [3, 1] and partial.truncated
+    monkeypatch.setattr(search, "EVIDENCE_CHAT_LIMIT", 1)
+    limited = recall("literal match")
+    assert [hit.chat_id for hit in limited.matches] == [3] and limited.truncated
+    monkeypatch.setattr(hybrid, "_PASSAGE_LIMIT", 1)
+    assert not recall("missing terms").matches
+
+    def unavailable(*args):
+        raise e5.EncoderUnavailableError()
+
+    monkeypatch.setattr(hybrid, "_query_vector", unavailable)
+    fallback = recall("literal match")
+    assert [hit.chat_id for hit in fallback.matches] == [3] and fallback.truncated
+    index.clear_index(database, index.Cache.SEMANTIC)
+    assert recall("literal match").matches
+
+
+def test_hybrid_cancellation_and_revocation_during_scoring(
+    database, recall, semantic_build, monkeypatch
+):
+    _add(database)
+    semantic_build("Blue maple project", filters=False)
+    assert recall("missing terms").matches
+    cancel = Event()
+    original = semantic.open_vectors
+
+    def interrupt(*args):
+        cancel.set()
+        return original(*args)
+
+    monkeypatch.setattr(semantic, "open_vectors", interrupt)
+    with pytest.raises(CancelledError):
+        recall("missing terms", cancel=cancel)
+
+    def revoke(*args):
+        with database.begin() as conn:
+            conn.exec_driver_sql("UPDATE chat_session SET local_only_taint = 1")
+        return _UNIT
+
+    monkeypatch.setattr(hybrid, "_query_vector", revoke)
+    assert not recall("missing terms").matches
+
+
+def test_saved_semantic_evidence_reopens_only_original_authorized_span(
+    database, recall, semantic_build, monkeypatch
+):
+    from agents.models.tool_calling import ToolContext
+    from app.schemas.conversation_search import CitationRequest, RecallQuery
+    from app.services.history_search_tool import _search
+
+    body = "before " * 219 + "abc" + "We chose the railway for our trip."
+    turn = {"turn_id": "stable", "timestamp": "2026-01-10T12:00:00Z", "ai": body}
+    _add(database, 1, chat_history="[]")
+    _add(database, 2, chat_history=json.dumps([turn]))
+    semantic_build(body[1536:])
+    args = RecallQuery(query="travelling by train", date_from="2026-01-01")
+    result = _search(ToolContext(workspace_id=1, chat_id=1, run_id="example"), args)
+    [item] = json.loads(result.content)["evidence"]
+    assert item["match"] == "semantic" and body[1536:] in item["excerpt"]
+    assert "source_id" not in item and "signature" not in item
+    [ref] = result.preview["sources"]
+    assert ref["version"] == "semantic-v1" and ref["start"] == 1536
+    request = CitationRequest(destination_chat_id=1, run_id="example", number=1)
+
+    def save(**changes):
+        call = {
+            "name": "history.search",
+            "status": "succeeded",
+            "arguments": args.model_dump(mode="json"),
+            "preview": {"sources": [{**ref, **changes}]},
+        }
+        answer = {"run_id": "example", "status": "completed", "tool_calls": [call]}
+        update(1, [answer])
+
+    def update(chat, history):
+        with database.begin() as conn:
+            conn.execute(
+                ChatSession.__table__.update()
+                .where(ChatSession.chat_session_id == chat)
+                .values(chat_history=json.dumps(history))
+            )
+
+    save()
+    index.clear_index(database, index.Cache.SEMANTIC)
+    monkeypatch.delenv("GEIST_SEMANTIC_RECALL")
+    monkeypatch.setattr(hybrid, "_query_vector", lambda *_: pytest.fail("citation ran inference"))
+    preview = search.resolve_citation(1, request)
+    assert preview.snippet == item["excerpt"] and preview.role == "ai"
+    for change in [{"start": 0}, {"role": "user"}, {"version": "unknown"}, {"signature": "0" * 64}]:
+        save(**change)
+        assert search.resolve_citation(1, request) is None
+    args.query = "unrelated question"
+    save()
+    assert search.resolve_citation(1, request) is None
+    args.query = "travelling by train"
+    save()
+    update(2, [{"user": "another"}, turn])
+    assert search.resolve_citation(1, request).turn_index == 1
+    for invalid in ([turn, turn], [{**turn, "ai": body + "!"}], []):
+        update(2, invalid)
+        assert search.resolve_citation(1, request) is None
+    update(2, [turn])
+    with database.begin() as conn:
+        conn.exec_driver_sql("UPDATE chat_session SET memory_enabled=0 WHERE chat_session_id=2")
+    assert search.resolve_citation(1, request) is None
+
+
+def test_hybrid_reuses_verified_encoder_until_shutdown(monkeypatch):
+    calls = []
+
+    def encode(texts, kind, cancel):
+        calls.append((texts, kind))
+        return [_UNIT]
+
+    def provision():
+        calls.append("load")
+        return SimpleNamespace(encode=encode, close=lambda: calls.append("closed"))
+
+    monkeypatch.setattr(hybrid, "_encoder", None)
+    monkeypatch.setattr(semantic, "managed_encoder", provision)
+    for _ in range(2):
+        assert hybrid._query_vector("cold colors", None) == _UNIT
+    hybrid.close_encoder()
+    assert calls == ["load", (["cold colors"], "query"), (["cold colors"], "query"), "closed"]

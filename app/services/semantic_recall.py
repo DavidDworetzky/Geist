@@ -1,0 +1,206 @@
+"""Optional local E5 shortlist for an already approved history search."""
+
+import hmac
+import json
+import os
+from concurrent.futures import CancelledError
+from dataclasses import dataclass
+from threading import Event, Lock
+from typing import Literal
+
+from sqlalchemy import case, column, func, table
+from sqlalchemy.orm import Query
+
+from app.models.database.chat_session import ChatSession
+from app.schemas.conversation_search import RecallParams, SemanticMatch, SemanticReference
+from app.security import storage_key
+from app.security.crypto import DecryptionError
+from app.services import history_encoder, history_index, semantic_history_index
+from app.services.embedding_service import cosine_similarity
+from app.services.recall_ranking import ROLES
+
+
+_CHAT_LIMIT = 1000
+_PASSAGE_LIMIT = 4096
+_MIN_SCORE = 0.835
+_STRONG_SCORE = 0.85
+_NEGATIONS = {"not", "no", "never", "without", "except", "neither", "nor"}
+_TABLE = table(
+    "history_semantic",
+    column("chat_id"),
+    column("workspace_id"),
+    column("generation"),
+    column("version"),
+    column("payload"),
+)
+_lock = Lock()
+_encoder: history_encoder.HistoryEncoder | None = None
+
+
+def enabled() -> bool:
+    return os.environ.get("GEIST_SEMANTIC_RECALL") == "1"
+
+
+def eligible(params: RecallParams) -> bool:
+    # Single tokens, codes and mixed punctuation need literal evidence.
+    terms = params.query.split()
+    return (
+        enabled()
+        and params.match == "keywords"
+        and len(terms) >= 2
+        and _NEGATIONS.isdisjoint(params.query.casefold().split())
+        and all(term.isalpha() and not (len(term) > 1 and term.isupper()) for term in terms)
+    )
+
+
+def close_encoder() -> None:
+    global _encoder
+    with _lock:
+        if _encoder is not None:
+            _encoder.close()
+            _encoder = None
+
+
+def _check(cancel: Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+
+
+def _query_vector(query: str, cancel: Event | None) -> list[float]:
+    global _encoder
+    while not _lock.acquire(timeout=0.1):
+        _check(cancel)
+    try:
+        _check(cancel)
+        if _encoder is None:
+            _encoder = semantic_history_index.managed_encoder()
+        return _encoder.encode([query], "query", cancel)[0]
+    finally:
+        _lock.release()
+
+
+@dataclass(frozen=True)
+class Passage:
+    chat: int
+    source_id: str
+    turn: int
+    role: Literal["user", "ai"]
+    start: int
+    end: int
+    score: float
+
+
+def select(
+    rows: Query[ChatSession],
+    workspace: int,
+    snapshot: history_index.IndexSnapshot,
+    params: RecallParams,
+    covered: int,
+    cancel: Event | None,
+) -> tuple[Passage | None, bool]:
+    """Score independent of lexical negatives, within the same scoped page."""
+    if not covered:
+        return None, False
+    try:
+        vector = _query_vector(params.query, cancel)
+    except (history_encoder.EncoderUnavailableError, history_encoder.InputTooLongError):
+        return None, True
+    _check(cancel)
+    if not snapshot.current(rows.session.connection()):
+        return None, True
+    v = _TABLE.c
+    chat_id = ChatSession.chat_session_id
+    if params.before_chat_id is not None:
+        rows = rows.filter(chat_id < params.before_chat_id)
+    # Bound even a malformed blob before SQLite returns it to the process.
+    bounded = case((func.length(v.payload) <= 2 * 1024 * 1024, v.payload))
+    query = (
+        rows.outerjoin(_TABLE, (v.chat_id == chat_id) & (v.workspace_id == ChatSession.user_id))
+        .with_entities(chat_id, v.generation, v.version, bounded)
+        .order_by(chat_id.desc())
+        .limit(min(covered, _CHAT_LIMIT))
+    )
+    partial = covered > _CHAT_LIMIT
+    best: dict[str, Passage] = {}
+    remaining = _PASSAGE_LIMIT
+    for chat, generation, version, payload in query.yield_per(4):
+        _check(cancel)
+        if not remaining:
+            partial = True
+            break
+        records = semantic_history_index.open_vectors(
+            payload, snapshot.key, workspace, chat, generation, version
+        )
+        if records is None:
+            partial = True
+            continue
+        for source, turn, role, start, end, values in semantic_history_index.passages(records):
+            _check(cancel)
+            if not remaining:
+                partial = True
+                break
+            remaining -= 1
+            score = cosine_similarity(vector, values)
+            if source not in best or score > best[source].score:
+                best[source] = Passage(chat, source, turn, ROLES[role], start, end, score)
+                if len(best) > 2:
+                    del best[min(best, key=lambda k: best[k].score)]
+    top = sorted(best.values(), key=lambda p: p.score, reverse=True)
+    _check(cancel)
+    if not top or top[0].score < _MIN_SCORE:
+        return None, partial
+    # Require stronger separation for borderline scores. A lone passage
+    # has no runner-up and must independently meet the strong cutoff.
+    if len(top) == 1 and top[0].score < _STRONG_SCORE:
+        return None, partial
+    margin = 0.02 if top[0].score >= _STRONG_SCORE else 0.05
+    if len(top) > 1 and top[0].score - top[1].score < margin:
+        return None, partial
+    return top[0], partial
+
+
+def _signature(
+    workspace: int, destination: int, run_id: str, params: RecallParams, ref: SemanticReference
+) -> str:
+    key = storage_key.get_column_subkey("history.search.semantic-v1")
+    if key is None:
+        raise DecryptionError("History key unavailable")
+    fields = [
+        workspace,
+        destination,
+        run_id,
+        params.model_dump(mode="json"),
+        ref.model_dump(exclude={"signature"}),
+    ]
+    data = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+    return hmac.digest(key, data, "sha256").hex()
+
+
+def reference(
+    workspace: int,
+    destination: int,
+    run_id: str,
+    params: RecallParams,
+    number: int,
+    hit: SemanticMatch,
+) -> SemanticReference:
+    ref = SemanticReference(
+        number=number,
+        chat_id=hit.chat_id,
+        source_id=hit.source_id,
+        version="semantic-v1",
+        role=hit.role,
+        start=hit.start,
+        end=hit.end,
+        signature="0" * 64,
+    )
+    ref.signature = _signature(workspace, destination, run_id, params, ref)
+    return ref
+
+
+def authentic(
+    workspace: int, destination: int, run_id: str, params: RecallParams, ref: SemanticReference
+) -> bool:
+    return params.match == "keywords" and hmac.compare_digest(
+        ref.signature, _signature(workspace, destination, run_id, params, ref)
+    )

@@ -152,7 +152,7 @@ def _messages() -> dict[Source, str]:
     return messages
 
 
-def _lexical(probe: Probe) -> list[Source]:
+def _retrieve(probe: Probe) -> list[Source]:
     params = RecallParams(query=probe.query, match="phrase" if probe.phrase else "keywords")
     page = search.search_for_recall(1, DESTINATION, params, collect_evidence=True)
     assert not page.truncated and page.before_chat_id is None
@@ -253,7 +253,7 @@ def test_retrieval_comparison(corpus: Engine, request: pytest.FixtureRequest) ->
     lexical, timings = [], []
     for probe in PROBES:
         start = perf_counter()
-        hits = _lexical(probe)
+        hits = _retrieve(probe)
         timings.append((perf_counter() - start) * 1000)
         lexical.append(hits)
     first = _report("E2c", lexical, timings)
@@ -303,7 +303,7 @@ def test_retrieval_comparison(corpus: Engine, request: pytest.FixtureRequest) ->
             query = encode([probe.query], "query")[0]
             hits, score = _rank(matrix, query)
             elapsed.append((perf_counter() - start) * 1000)
-            merged = _hybrid(probe, _lexical(probe), hits)
+            merged = _hybrid(probe, _retrieve(probe), hits)
             combined.append((perf_counter() - start) * 1000)
             scores.append(score)
             dense.append(hits)
@@ -329,7 +329,7 @@ def test_retrieval_comparison(corpus: Engine, request: pytest.FixtureRequest) ->
 
 def test_verified_source_and_saved_citation_are_different_checks(corpus: Engine) -> None:
     # A semantic hit can have a valid source but fail the saved citation's lexical replay.
-    ref = _lexical(Probe("literal", "refresh tokens", (1, "ai")))[0]
+    ref = _retrieve(Probe("literal", "refresh tokens", (1, "ai")))[0]
     request = CitationRequest(destination_chat_id=DESTINATION, run_id="sample", number=1)
     for query, opens in [("refresh tokens", True), ("secure storage for login secrets", False)]:
         call = {
@@ -356,3 +356,293 @@ def test_verified_source_and_saved_citation_are_different_checks(corpus: Engine)
             .values(memory_enabled=False)
         )
     assert search.resolve_recall_source(1, DESTINATION, ref.chat, ref.source_id) is None
+
+
+# Separate synthetic calibration and holdout sets. Each target has a related near miss.
+CALIBRATION = [
+    (
+        "We agreed to archive the old contract after the audit.",
+        "save the agreement once the review finishes",
+        "delete the agreement before the audit",
+    ),
+    (
+        "Grocery deliveries arrive at the side entrance.",
+        "where does the food shipment go",
+        "where is the pharmacy delivery",
+    ),
+    (
+        "The broken dishwasher is leaking on the kitchen floor.",
+        "water spilling from a faulty appliance",
+        "repair costs for the refrigerator",
+    ),
+    (
+        "El tren sale de la estacion al amanecer.",
+        "rail departure at sunrise",
+        "bus arrival this evening",
+    ),
+    (
+        "Return rented laptops to IT before leaving the company.",
+        "give back borrowed computers when resigning",
+        "purchase new computers for hiring",
+    ),
+    (
+        "The rent payment moved to the first business day.",
+        "when is the lease due",
+        "when is the car loan due",
+    ),
+    (
+        "The cache was poisoning the build so we turned it off.",
+        "disabled caching after compilation failed",
+        "enabled caching to fix compilation",
+    ),
+    (
+        "Nach dem Unfall blieb die Autobahn gesperrt.",
+        "motorway closure after a crash",
+        "railway closure after a strike",
+    ),
+    (
+        "Do not publish until legal approves the draft.",
+        "wait for counsel to sign off before release",
+        "publish without legal approval",
+    ),
+    (
+        "The dog needs his vaccines before the next trip.",
+        "shots for our pet prior to travel",
+        "veterinary certificate for the cat",
+    ),
+    (
+        "Use the blue badge for the downtown garage.",
+        "parking access card in the city center",
+        "parking access card at the airport",
+    ),
+    (
+        "Sunday is the day to update the servers.",
+        "weekend machine maintenance",
+        "Friday server maintenance",
+    ),
+]
+
+FOLLOW_UP = [
+    (
+        "My bicycle has a flat rear tire.",
+        "puncture in the back wheel of my bike",
+        "puncture in the front wheel of my car",
+    ),
+    (
+        "We cancelled the hotel reservation after the conference moved online.",
+        "lodging was dropped for a virtual event",
+        "booking a room for an upcoming conference",
+    ),
+    (
+        "The clinic opens early for blood tests.",
+        "morning lab appointments",
+        "late night pharmacy hours",
+    ),
+    ("Le chat dort sur le canape.", "cat sleeping on the sofa", "puppy sleeping on the bed"),
+    (
+        "Compost bins are emptied every other Tuesday.",
+        "schedule for organic waste pickup",
+        "Thursday recycling schedule",
+    ),
+    (
+        "Optamos por guardar las fotos en un disco externo.",
+        "store photos on an external drive",
+        "share photos over the network",
+    ),
+    (
+        "The art gallery waived admission for students.",
+        "free museum tickets for learners",
+        "senior discount at the cinema",
+    ),
+    (
+        "We switched the office lights to LEDs to save energy.",
+        "efficient lighting at work",
+        "energy use for heating at work",
+    ),
+    (
+        "The editor rejected the article after peer review.",
+        "paper declined after refereeing",
+        "journal accepted the paper",
+    ),
+    (
+        "We must renew our passports before the wedding in Rome.",
+        "travel documents for the Italian ceremony",
+        "travel insurance for the French ceremony",
+    ),
+    (
+        "Bakery orders should be collected by noon.",
+        "pick up pastries before lunch",
+        "evening table reservation",
+    ),
+    (
+        "Please mute notifications while presenting.",
+        "silence alerts during a talk",
+        "allow alerts while recording",
+    ),
+    (
+        "Our garden needs more water during the drought.",
+        "irrigation in dry weather",
+        "protecting the garden from frost",
+    ),
+    (
+        "Please shut down the staging server on weekends.",
+        "stop the test host on Saturday",
+        "stop the production host on Saturday",
+    ),
+    (
+        "The piano lesson was rescheduled to Wednesday.",
+        "new time for keyboard tutoring",
+        "guitar lesson on Monday",
+    ),
+    (
+        "The flood closed both riverside footpaths.",
+        "walking routes blocked by high water",
+        "walking routes blocked by snow",
+    ),
+]
+
+
+# Kept out of both threshold selection and the follow-up error analysis.
+HELD_OUT = [
+    (
+        "The printer ran out of black ink.",
+        "empty ink cartridge in the printer",
+        "printer paper tray jammed",
+    ),
+    (
+        "We chose the train instead of flying to Paris.",
+        "travelling to the French capital by rail",
+        "flight purchase to London",
+    ),
+    (
+        "Archive customer records after seven years.",
+        "how long do we retain client files",
+        "remove employee records after seven years",
+    ),
+    (
+        "El restaurante permanece cerrado los lunes.",
+        "restaurant closed on Mondays",
+        "bakery open on Mondays",
+    ),
+    (
+        "The meeting is on the second floor.",
+        "which level for our appointment",
+        "parking on the second floor",
+    ),
+    (
+        "We locked the front door and left a spare key with the neighbor.",
+        "where did we leave the extra house key",
+        "where is the office key",
+    ),
+    (
+        "We stopped accepting payments in cash.",
+        "cash payments were discontinued",
+        "cash payments were reinstated",
+    ),
+    (
+        "On a deplace le serveur vers Berlin.",
+        "server relocation to Berlin",
+        "server relocation to Madrid",
+    ),
+    (
+        "Schedule the backup job after midnight.",
+        "overnight backup schedule",
+        "overnight malware scan schedule",
+    ),
+    (
+        "Travel receipts go to the finance department.",
+        "send expense documentation to accounting",
+        "send expense documentation to marketing",
+    ),
+    (
+        "The package was delivered to a locker.",
+        "where was the parcel dropped off",
+        "where is the missing suitcase",
+    ),
+    (
+        "We changed our minds and postponed the launch.",
+        "decision to delay the release",
+        "decision to release early",
+    ),
+    (
+        "Fahrkarten gibt es nur am Automaten.",
+        "buying train tickets from a machine",
+        "buying groceries from a machine",
+    ),
+    (
+        "The patient portal is offline during maintenance.",
+        "medical website unavailable during updates",
+        "patient portal logo design",
+    ),
+    (
+        "Turn the hallway thermostat down at night.",
+        "reduce heating after dark",
+        "reduce lighting after dark",
+    ),
+    (
+        "Emergency exits are along the east wall.",
+        "where to leave in a fire",
+        "location of fire extinguishers",
+    ),
+]
+
+
+@pytest.mark.skipif(not os.getenv("GEIST_E5_DIR"), reason="requires the pinned local E5 snapshot")
+def test_hybrid_with_real_encoder(corpus, monkeypatch):
+    from app.services import semantic_history_index, semantic_recall
+
+    encoder = HistoryEncoder(Path(os.environ["GEIST_E5_DIR"]))
+    monkeypatch.setenv("GEIST_SEMANTIC_RECALL", "1")
+    monkeypatch.setattr(semantic_recall, "_encoder", encoder)
+    try:
+        list(semantic_history_index.build_semantic_index(corpus, 1, encoder))
+        results, timings = [], []
+        for probe in PROBES:
+            start = perf_counter()
+            results.append(_retrieve(probe))
+            timings.append((perf_counter() - start) * 1000)
+        first = _report("E3d", results, timings)
+        assert first.get("paraphrase", 0) and first.get("cross_language", 0)
+        assert not any(
+            hits for probe, hits in zip(PROBES, results, strict=True) if not probe.target
+        )
+        for name, data in [
+            ("calibration", CALIBRATION),
+            ("follow-up", FOLLOW_UP),
+            ("holdout", HELD_OUT),
+        ]:
+            with corpus.begin() as conn:
+                conn.execute(
+                    ChatSession.__table__.delete().where(ChatSession.chat_session_id < DESTINATION)
+                )
+                for i, (message, _, _) in enumerate(data, 1):
+                    turns = [{"turn_id": str(i), "user": message}]
+                    if i == len(data):
+                        turns = [{"user": "Earlier unrelated notes. " * 80}, *turns]
+                    conn.execute(
+                        ChatSession.__table__.insert(),
+                        {"user_id": 1, "chat_session_id": i, "chat_history": json.dumps(turns)},
+                    )
+            list(build_index(corpus, 1))
+            list(semantic_history_index.build_semantic_index(corpus, 1, encoder))
+            hits = wrong = false_returns = 0
+            for i, (_, positive, negative) in enumerate(data, 1):
+                for query in [positive, negative]:
+                    page = search.search_for_recall(
+                        1, DESTINATION, RecallParams(query=query), collect_evidence=True
+                    )
+                    if page.matches:
+                        if query == negative:
+                            false_returns += 1
+                        elif page.matches[0].chat_id == i:
+                            hits += 1
+                        else:
+                            wrong += 1
+            print(
+                name, "positive hits", hits, "wrong sources", wrong, "false returns", false_returns
+            )
+            assert hits > 0 and not wrong
+            # Preserve the measured failure bound on the independently written near misses.
+            assert false_returns <= (2 if name == "holdout" else 0)
+    finally:
+        encoder.close()

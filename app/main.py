@@ -1513,6 +1513,13 @@ def _stop_runtime_services() -> None:
         logger.exception("Failed to stop the job worker")
 
     try:
+        from app.services.semantic_recall import close_encoder
+
+        close_encoder()
+    except Exception:
+        logger.exception("Failed to close the history encoder")
+
+    try:
         from app.services.local_models import shutdown_local_model_manager
 
         shutdown_local_model_manager()
