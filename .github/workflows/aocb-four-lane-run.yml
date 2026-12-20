@@ -25,7 +25,9 @@ env:
   CONDITION: zero-system-prompt
   CONTEXT_SIZE: '20480'
   REASONING_BUDGET: '1024'
-  DRY_ARGS: --dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n 20480
+  AOCB_TARGET_TEMPERATURE: '1.0'
+  AOCB_TARGET_SAMPLING: '{"top_p": 0.95, "top_k": 20}'
+  LLAMA_SEED: '20261219'
   AOCB_TARGET_TIMEOUT_SECONDS: '19800'
   AOCB_TARGET_MAX_TOKENS: '16384'
   AOCB_JUDGE_MODEL: deepseek/deepseek-v4.1-flash-1214
@@ -270,7 +272,7 @@ jobs:
         set -euo pipefail
         nohup "$LLAMA_DIR/llama-server" -m "$MODEL_DIR/model.gguf" \
           --host 127.0.0.1 --port 8080 -c "$CONTEXT_SIZE" -np 1 -t "$(nproc)" \
-          --reasoning-budget "$REASONING_BUDGET" $DRY_ARGS --metrics \
+          --reasoning-budget "$REASONING_BUDGET" --seed "$LLAMA_SEED" --metrics \
           > "$RUNNER_TEMP/llama-server.log" 2>&1 &
         server_pid=$!
         for attempt in $(seq 1 180); do
@@ -365,8 +367,8 @@ jobs:
       run: |
         set -euo pipefail
         echo "Runner commit: ${GITHUB_SHA}"
-        echo "Generation: temperature 0.0 (runner default), max_tokens ${AOCB_TARGET_MAX_TOKENS} (wrapper override of the runner's 2048), thinking capped at ${REASONING_BUDGET} tokens; judge max_tokens ${AOCB_JUDGE_MAX_OUTPUT_TOKENS} (wrapper override of 2000); condition ${CONDITION}"
-        echo "Local lanes: llama.cpp ${LLAMA_CPP_BUILD} CPU, ${QUANT}, ctx ${CONTEXT_SIZE}, reasoning budget ${REASONING_BUDGET}, ${DRY_ARGS}"
+        echo "Generation: temperature ${AOCB_TARGET_TEMPERATURE}, ${AOCB_TARGET_SAMPLING} (wrapper override of the runner's greedy 0.0), max_tokens ${AOCB_TARGET_MAX_TOKENS} (wrapper override of the runner's 2048), thinking capped at ${REASONING_BUDGET} tokens; judge max_tokens ${AOCB_JUDGE_MAX_OUTPUT_TOKENS} (wrapper override of 2000); condition ${CONDITION}"
+        echo "Local lanes: llama.cpp ${LLAMA_CPP_BUILD} CPU, ${QUANT}, ctx ${CONTEXT_SIZE}, reasoning budget ${REASONING_BUDGET}, seed ${LLAMA_SEED}"
         python3 - <<'EOF'
         import json, os, pathlib, shutil, subprocess
         lanes = json.loads(os.environ["LANES"])

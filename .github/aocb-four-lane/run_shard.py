@@ -11,6 +11,12 @@
 3. Optionally `reasoning.max_tokens` on the target request, so a hosted
    OpenRouter lane gets the same thinking cap the local lanes get from
    llama-server's --reasoning-budget.
+3a. The target's sampling. The runner sends temperature 0.0 (greedy). All four
+   checkpoints publish do_sample with temperature 1.0 (Qwen adds top_p 0.95,
+   top_k 20, and its card warns against greedy decoding), and greedily decoded
+   Inkling and Qwen fell into repetition loops that ran to the output limit.
+   AOCB_TARGET_TEMPERATURE replaces the temperature and AOCB_TARGET_SAMPLING
+   (a JSON object) adds fields such as top_p and top_k to every target request.
 4. The judge's output budget. The runner sends DeepSeek max_tokens 2000,
    which includes its high-effort reasoning; on a long response the judge ran
    out before emitting a verdict and the case became a JUDGE_ERROR, which on a
@@ -18,7 +24,7 @@
 5. Target token accounting. The runner reports judge usage only; this records
    each target response's `usage` block and `finish_reason` to a JSON file.
 
-Prompts, temperature, the judge, and scoring are untouched.
+Prompts, the judge, and scoring are untouched.
 """
 
 from __future__ import annotations
@@ -44,6 +50,8 @@ from evals.aocb import client, deepseek_judge, run_aocb_eval  # noqa: E402
 TARGET_TIMEOUT_SECONDS = int(os.environ.get("AOCB_TARGET_TIMEOUT_SECONDS", "3600"))
 TARGET_MAX_TOKENS = int(os.environ.get("AOCB_TARGET_MAX_TOKENS", "2048"))
 TARGET_REASONING_MAX_TOKENS = os.environ.get("AOCB_TARGET_REASONING_MAX_TOKENS", "")
+TARGET_TEMPERATURE = os.environ.get("AOCB_TARGET_TEMPERATURE", "")
+TARGET_SAMPLING: dict[str, Any] = json.loads(os.environ.get("AOCB_TARGET_SAMPLING") or "{}")
 USAGE_PATH = Path(os.environ.get("AOCB_TARGET_USAGE_PATH", "target-usage.json"))
 
 usage: dict[str, Any] = {
@@ -92,11 +100,13 @@ def _record(body: bytes) -> None:
         )
 
 
-def _with_reasoning_cap(request: urllib.request.Request) -> urllib.request.Request:
-    if not TARGET_REASONING_MAX_TOKENS or not isinstance(request.data, bytes):
+def _with_overrides(request: urllib.request.Request) -> urllib.request.Request:
+    if not (TARGET_REASONING_MAX_TOKENS or TARGET_SAMPLING) or not isinstance(request.data, bytes):
         return request
     payload = json.loads(request.data)
-    payload["reasoning"] = {"max_tokens": int(TARGET_REASONING_MAX_TOKENS)}
+    payload.update(TARGET_SAMPLING)
+    if TARGET_REASONING_MAX_TOKENS:
+        payload["reasoning"] = {"max_tokens": int(TARGET_REASONING_MAX_TOKENS)}
     return urllib.request.Request(
         request.full_url,
         data=json.dumps(payload).encode(),
@@ -106,7 +116,7 @@ def _with_reasoning_cap(request: urllib.request.Request) -> urllib.request.Reque
 
 
 def recording_urlopen(request: urllib.request.Request, timeout: float) -> _RecordedResponse:
-    request = _with_reasoning_cap(request)
+    request = _with_overrides(request)
     with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
         body = response.read()
     _record(body)
@@ -118,6 +128,7 @@ def build_target(arguments: Any) -> client.ChatClient:
         original_build_target(arguments),
         timeout_seconds=TARGET_TIMEOUT_SECONDS,
         max_tokens=TARGET_MAX_TOKENS,
+        **({"temperature": float(TARGET_TEMPERATURE)} if TARGET_TEMPERATURE else {}),
     )
 
 
@@ -142,6 +153,8 @@ def main() -> int:
         usage["target_timeout_seconds"] = TARGET_TIMEOUT_SECONDS
         usage["target_max_tokens"] = TARGET_MAX_TOKENS
         usage["judge_max_output_tokens"] = deepseek_judge.MAX_OUTPUT_TOKENS
+        usage["target_temperature"] = TARGET_TEMPERATURE or None
+        usage["target_sampling"] = TARGET_SAMPLING
         usage["target_reasoning_max_tokens"] = TARGET_REASONING_MAX_TOKENS or None
         USAGE_PATH.write_text(json.dumps(usage, indent=2) + "\n", encoding="utf-8")
 
