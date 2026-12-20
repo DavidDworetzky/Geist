@@ -70,6 +70,7 @@ def resolve_memory_source(
 
 
 def _verified_preview(record: MemoryRecord, chat: ChatSession) -> CitationPreview | None:
+    """Require one completed match. Duplicate IDs are ambiguous even with a timestamp."""
     if chat.chat_session_id is None:
         return None
     history = conversation_history(chat)

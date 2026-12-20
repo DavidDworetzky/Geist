@@ -53,10 +53,21 @@ _VAULT_LOCK = threading.RLock()
 _PROVIDER_ALIASES: dict[str, str] = {
     "grok": "xai",
     "gemini": "google",
+    "hf": "huggingface",
+    "hugging_face": "huggingface",
+    "hugging-face": "huggingface",
 }
 
-_EXTRA_PROVIDERS: dict[str, tuple[str, str, str]] = {
-    "mistral": ("Mistral AI", "https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
+_EXTRA_PROVIDERS: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
+    "mistral": ("Mistral AI", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", ()),
+    # Leave base_url empty so OnlineAgent / backup-provider base_url inference
+    # never sends the Hugging Face Hub token to an inference endpoint.
+    "huggingface": (
+        "Hugging Face",
+        "",
+        "HUGGING_FACE_HUB_TOKEN",
+        ("HF_TOKEN",),
+    ),
 }
 
 
@@ -72,6 +83,7 @@ class ProviderDescriptor:
     display_name: str
     base_url: str
     api_key_env: str
+    fallback_api_key_envs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -110,7 +122,12 @@ def supported_online_providers() -> dict[str, ProviderDescriptor]:
             base_url=spec.base_url,
             api_key_env=spec.api_key_env,
         )
-    for provider_id, (display_name, base_url, api_key_env) in _EXTRA_PROVIDERS.items():
+    for provider_id, (
+        display_name,
+        base_url,
+        api_key_env,
+        fallback_api_key_envs,
+    ) in _EXTRA_PROVIDERS.items():
         result.setdefault(
             provider_id,
             ProviderDescriptor(
@@ -118,6 +135,7 @@ def supported_online_providers() -> dict[str, ProviderDescriptor]:
                 display_name=display_name,
                 base_url=base_url,
                 api_key_env=api_key_env,
+                fallback_api_key_envs=fallback_api_key_envs,
             ),
         )
     return result
@@ -565,6 +583,17 @@ def _resolve_workspace_id(workspace_id: int | None) -> int:
     return get_default_workspace().workspace_id
 
 
+def _resolve_env_api_key(descriptor: ProviderDescriptor) -> str | None:
+    """Return the first non-empty environment variable configured for a provider."""
+    for env_name in (descriptor.api_key_env, *descriptor.fallback_api_key_envs):
+        if not env_name:
+            continue
+        env_value = os.getenv(env_name)
+        if env_value and env_value.strip():
+            return env_value.strip()
+    return None
+
+
 def _status_for_provider(
     descriptor: ProviderDescriptor,
     metadata: ProviderCredentialMetadata | None,
@@ -580,8 +609,8 @@ def _status_for_provider(
             storage_backend=metadata.storage_backend,
             updated_at=metadata.updated_at,
         )
-    env_value = os.getenv(descriptor.api_key_env)
-    if env_value and env_value.strip():
+    env_value = _resolve_env_api_key(descriptor)
+    if env_value is not None:
         return ProviderCredentialStatus(
             provider_id=descriptor.provider_id,
             display_name=descriptor.display_name,
@@ -733,10 +762,21 @@ class ProviderCredentialService:
 
         descriptor = supported_online_providers().get(canonical)
         if descriptor is not None:
-            env_value = os.getenv(descriptor.api_key_env)
-            if env_value and env_value.strip():
-                return env_value.strip()
+            return _resolve_env_api_key(descriptor)
         return None
+
+    @staticmethod
+    def resolve_hugging_face_token(
+        *,
+        workspace_id: int | None = None,
+        backend: CredentialSecretBackend | None = None,
+    ) -> str | None:
+        """Resolve a Hugging Face token: Keychain/vault first, then env fallback."""
+        return ProviderCredentialService.resolve_provider_api_key(
+            "huggingface",
+            workspace_id=workspace_id,
+            backend=backend,
+        )
 
     @staticmethod
     def scrub_backup_provider_secrets(

@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from app.models.database.geist_user import get_default_workspace
@@ -31,6 +33,7 @@ from app.services.memory_service import (
 )
 
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -128,6 +131,7 @@ def memory_source(
     try:
         preview = resolve_memory_source(operator.workspace_id, payload)
     except DecryptionError:
+        logger.warning("Memory source decryption failed")
         preview = None
     if preview is None:
         raise HTTPException(
