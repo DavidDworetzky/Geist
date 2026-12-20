@@ -75,7 +75,7 @@ def is_link(path: Path) -> bool:
         attrs = getattr(path.lstat(), "st_file_attributes", 0)
     except FileNotFoundError:
         return False
-    return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
 def _check(cancel: Event | None) -> None:

@@ -116,9 +116,8 @@ def test_junctions_are_rejected_before_download_or_removal(tmp_path, monkeypatch
 
     def lstat(path):
         if path == junction:
-            return SimpleNamespace(
-                st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT
-            )
+            # Simulate FILE_ATTRIBUTE_REPARSE_POINT on any test host.
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
         return original(path)
 
     monkeypatch.setattr(Path, "lstat", lstat)
