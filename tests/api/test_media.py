@@ -674,6 +674,8 @@ def test_media_migration_downgrade_and_reupgrade_sqlite(tmp_path):
     from app.models.database import database
     from app.models.database.database import Base, Session, configure_database
     from app.models.database.database_config import DatabaseConfig
+    from app.models.database.geist_user import GeistUser
+    from app.models.database.user_settings import UserSettings
 
     original = database.DATABASE_CONFIG
     engine = configure_database(
@@ -684,12 +686,14 @@ def test_media_migration_downgrade_and_reupgrade_sqlite(tmp_path):
     try:
         with engine.begin() as connection:
             connection.execute(
-                text("INSERT INTO geist_user (user_id, workspace_key) VALUES (1, 'default')")
+                GeistUser.__table__.insert().values(user_id=1, workspace_key="default")
             )
             connection.execute(
-                text(
-                    "INSERT INTO user_settings (user_id, default_local_model, image_model, video_model) "
-                    "VALUES (1, 'preserved-model', 'flux-klein-4b', 'wan-1.3b')"
+                UserSettings.__table__.insert().values(
+                    user_id=1,
+                    default_local_model="preserved-model",
+                    image_model="flux-klein-4b",
+                    video_model="wan-1.3b",
                 )
             )
         config = _alembic_config()
