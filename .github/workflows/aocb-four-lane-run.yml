@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: aocb-four-lane-run
+  group: aocb-four-lane-run-v2
   cancel-in-progress: true
 
 env:
