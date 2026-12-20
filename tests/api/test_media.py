@@ -510,11 +510,51 @@ def test_adapter_storage_errors(client, monkeypatch, error, status, message):
         assert message in result.json()["detail"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [None, 16, 9999999])
+async def test_adapter_request_limit_before_multipart_spooling(client, monkeypatch, declared):
+    from fastapi import HTTPException
+    from starlette import formparsers
+    from starlette.requests import Request
+
+    from app.api.v1.endpoints.media import _AdapterUploadRoute
+
+    monkeypatch.setattr(video_loras, "MAX_FILE", 4096)
+    route = next(r for r in client.app.routes if isinstance(r, _AdapterUploadRoute))
+    headers = [(b"content-type", b"multipart/form-data; boundary=test")]
+    if declared is not None:
+        headers.append((b"content-length", str(declared).encode()))
+    spool = formparsers.SpooledTemporaryFile(max_size=1)
+    monkeypatch.setattr(formparsers, "SpooledTemporaryFile", lambda **kw: spool)
+    chunks = [
+        b'--test\r\nContent-Disposition: form-data; name="file"; filename="a.safetensors"\r\n\r\nstart',
+        b"x" * 70000,
+        b"never read",
+    ]
+
+    async def receive():
+        return {"type": "http.request", "body": chunks.pop(0), "more_body": True}
+
+    scope = {"type": "http", "method": "POST", "headers": headers, "app": client.app}
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await route.get_route_handler()(Request(scope, receive))
+        assert exc.value.status_code == 413
+        if declared == 9999999:
+            assert len(chunks) == 3
+        else:
+            assert chunks == [b"never read"]
+            assert spool.closed
+    finally:
+        spool.close()
+
+
 def test_adapter_import_limit(client, monkeypatch):
     from fastapi import HTTPException, UploadFile
 
     from app.api.v1.endpoints.media import import_adapter
 
+    assert client.post(LORAS, data={"name": "not a file"}).status_code == 415
     monkeypatch.setattr(video_loras, "MAX_FILE", 2)
     for size in (None, 4):
         upload = UploadFile(filename="sample.safetensors", file=io.BytesIO(b"0123"), size=size)
@@ -629,7 +669,14 @@ def test_unreadable_library_isolated_from_chat_and_gallery(client, monkeypatch):
     saved = path.read_bytes()
     path.write_bytes(b"{")
     assert client.get(LORAS).status_code == 503
-    assert client.put(LORAS, json={"loras": []}).status_code == 422
+    assert client.put(LORAS, json={"loras": []}).status_code == 503
+    assert client.delete(LORAS + "/" + identifier).status_code == 503
+    assert (
+        client.post(
+            LORAS, files={"file": ("sample.safetensors", adapter_bytes())}, data={"name": "Sample"}
+        ).status_code
+        == 503
+    )
     assert path.read_bytes() == b"{"
     assert client.get(API + "/jobs/" + job["id"]).json()["lora_names"][identifier] == "Missing LoRA"
     context = ToolContext(
@@ -814,6 +861,8 @@ def test_preview_locality_is_bound_to_request_and_not_persisted(
             recipe = json.loads(db.query(media.MediaJob).one().recipe)
             assert bool(recipe.get("loras")) is local_operator
             assert identifier not in history and "Private style" not in history
+            assert "video.generate_local" in history
+            assert '"loras"' not in history
     finally:
         registry.shutdown()
 

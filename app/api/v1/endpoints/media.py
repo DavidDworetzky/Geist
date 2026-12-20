@@ -2,12 +2,18 @@
 
 import errno
 import shutil
-from typing import Literal
+from collections.abc import Callable, Coroutine
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from fastapi.routing import APIRoute
 from pydantic import Field
 from sqlalchemy.orm import Session, defer
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException
+from starlette.requests import Request as HTTPRequest
+from starlette.types import Message
 
 from app.models.database.database import SessionLocal
 from app.models.database.media import MediaJob
@@ -68,7 +74,50 @@ def _storage_error(exc: OSError) -> HTTPException:
     return HTTPException(500, "Cannot update the LoRA library. Check local storage.")
 
 
-@router.post("/loras/{model}", status_code=201)
+class _AdapterUploadRoute(APIRoute):
+    """Bound multipart spooling before FastAPI constructs the UploadFile."""
+
+    def get_route_handler(self) -> Callable[[HTTPRequest], Coroutine[Any, Any, Response]]:
+        handle = super().get_route_handler()
+
+        async def upload(request: HTTPRequest) -> Response:
+            # Leave room for the file and name headers. The file itself is
+            # checked independently, including for clients without a length.
+            if (
+                request.headers.get("content-type", "").partition(";")[0].strip().lower()
+                != "multipart/form-data"
+            ):
+                raise HTTPException(415, "Choose a multipart LoRA upload")
+            limit = video_loras.MAX_FILE + 64 * 1024
+            try:
+                length = int(request.headers.get("content-length", "0"))
+            except ValueError as exc:
+                raise HTTPException(400, "Invalid upload length") from exc
+            if length < 0:
+                raise HTTPException(400, "Invalid upload length")
+            if length > limit:
+                raise HTTPException(413, "LoRA upload exceeds the size limit")
+            received = 0
+
+            async def receive() -> Message:
+                nonlocal received
+                message = await request.receive()
+                received += len(message.get("body", b""))
+                if received > limit:
+                    # Starlette closes any partially spooled files on this exception.
+                    raise MultiPartException("LoRA upload exceeds the size limit")
+                return message
+
+            try:
+                return await handle(HTTPRequest(request.scope, receive))
+            except StarletteHTTPException as exc:
+                if received > limit:
+                    raise HTTPException(413, "LoRA upload exceeds the size limit") from exc
+                raise
+
+        return upload
+
+
 def import_adapter(
     model: str,
     file: UploadFile,
@@ -81,6 +130,8 @@ def import_adapter(
         raise HTTPException(413, "LoRA exceeds 2 GiB")
     try:
         return video_loras.import_file(operator.workspace_id, model, name, file.file)
+    except video_loras.LibraryUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
     except video_loras.AdapterTooLargeError as exc:
         raise HTTPException(413, str(exc)) from exc
     except ValueError as exc:
@@ -89,12 +140,23 @@ def import_adapter(
         raise _storage_error(exc) from exc
 
 
+router.add_api_route(
+    "/loras/{model}",
+    import_adapter,
+    methods=["POST"],
+    status_code=201,
+    route_class_override=_AdapterUploadRoute,
+)
+
+
 @router.put("/loras/{model}")
 def save_stack(
     model: str, stack: video_loras.Stack, operator: OperatorPrincipal = Depends(local_manager)
 ):
     try:
         return video_loras.set_defaults(operator.workspace_id, model, stack)
+    except video_loras.LibraryUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
     except OSError as exc:
         raise _storage_error(exc) from exc
     except ValueError as exc:
@@ -107,6 +169,8 @@ def delete_adapter(
 ):
     try:
         return media.remove_lora(operator.workspace_id, model, identifier)
+    except video_loras.LibraryUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
     except OSError as exc:
         raise _storage_error(exc) from exc
     except LookupError as exc:

@@ -796,6 +796,7 @@ class ChatOrchestrator:
                     for invocation in message.get("tool_calls", []):
                         if invocation["name"] == "video.generate_local":
                             invocation["arguments"].pop("loras", None)
+                            invocation.pop("preview", None)
                 snapshot["tool_calls"] = [
                     replace(
                         item,
