@@ -145,7 +145,7 @@ class HistoryEncoder:
                 verify_files(self._directory, cancel)
             except (OSError, ValueError):
                 raise EncoderUnavailableError(
-                    "Invalid encoder files. Remove and download again."
+                    "Invalid encoder files. Use a dedicated directory with only the five pinned inputs."
                 ) from None
             _check(cancel)
             try:

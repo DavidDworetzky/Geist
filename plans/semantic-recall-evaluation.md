@@ -135,7 +135,12 @@ python -m pytest -q -s --disable-warnings --tb=short tests/services/test_semanti
 
 For the full comparison, use an environment with the existing
 `local-transformers` extra and an explicitly provisioned local directory
-at the linked revision. It must contain `config.json`, `tokenizer.json`,
+at the linked revision. Use a dedicated directory containing only ordinary
+files (no symlinks). A full Hub checkout with extra files such as a README
+will fail verification. The managed directory created by the explicit
+[`geist history-encoder download`](local-history-encoder.md#operator-controls)
+command is also accepted. Only `.cache` and `.geist-artifact.json` may
+accompany the five pinned files. These are `config.json`, `tokenizer.json`,
 `tokenizer_config.json`, `special_tokens_map.json` and `model.safetensors`.
 The measured weights had SHA-256
 `1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477`.

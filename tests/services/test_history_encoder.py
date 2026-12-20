@@ -61,6 +61,8 @@ def test_refuses_extra_model_inputs_and_missing_weights(snapshot):
     extra.write_text("{}")
     with pytest.raises(ValueError, match="Unexpected"):
         encoder.verify_files(snapshot)
+    with pytest.raises(encoder.EncoderUnavailableError, match="five pinned inputs"):
+        encoder.HistoryEncoder(snapshot).load()
     extra.unlink()
     (snapshot / "model.safetensors").unlink()
     with pytest.raises(ValueError, match="Incomplete"):
@@ -221,7 +223,8 @@ def test_cli_lifecycle_only_download_fetches(snapshot, tmp_path, monkeypatch, ca
     weights = next(home.rglob("model.safetensors"))
     weights.write_bytes(b"!" * weights.stat().st_size)
     assert invoke("status")["status"] == "installed"  # Size check only.
-    for action in ("check", "download"):
+    for available, action in ((True, "check"), (False, "check"), (True, "download")):
+        monkeypatch.setattr(encoder, "runtime_available", lambda ready=available: ready)
         assert cli.main(["history-encoder", action]) == 1
         error = capsys.readouterr().err
         assert "Invalid encoder files" in error and str(home) not in error

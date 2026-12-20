@@ -187,7 +187,7 @@ def _doctor_command(args: argparse.Namespace) -> int:
 
 
 def _history_encoder_command(args: argparse.Namespace) -> int:
-    from app.services.history_encoder import EncoderUnavailableError, HistoryEncoder
+    from app.services.history_encoder import EncoderUnavailableError, HistoryEncoder, verify_files
 
     try:
         from app.services.local_models import (
@@ -218,6 +218,9 @@ def _history_encoder_command(args: argparse.Namespace) -> int:
             raise ValueError("Encoder verification failed")
         if args.action == "check":
             if state["status"] != "installed" or not state["runtime_ready"]:
+                if state["status"] == "installed":
+                    # Without a runtime there is no first load to check the digests.
+                    verify_files(Path(state["path"]))
                 print(json.dumps(report))
                 return 1
             encoder = HistoryEncoder(Path(state["path"]))
