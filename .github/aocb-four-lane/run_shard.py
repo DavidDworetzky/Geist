@@ -30,6 +30,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+import zlib
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -52,6 +53,7 @@ usage: dict[str, Any] = {
     "reasoning_tokens": 0,
     "cost": 0.0,
     "finish_reasons": Counter(),
+    "length_compression_ratios": [],
 }
 
 
@@ -78,7 +80,16 @@ def _record(body: bytes) -> None:
     usage["reasoning_tokens"] += int(details.get("reasoning_tokens") or 0)
     usage["cost"] += float(block.get("cost") or 0)
     choices = payload.get("choices") or [{}]
-    usage["finish_reasons"][str(choices[0].get("finish_reason"))] += 1
+    finish_reason = str(choices[0].get("finish_reason"))
+    usage["finish_reasons"][finish_reason] += 1
+    if finish_reason == "length":
+        # Repetitive loops compress far better than prose; the text itself is not kept.
+        message = choices[0].get("message") or {}
+        text = (message.get("reasoning_content") or "") + (message.get("content") or "")
+        raw = text.encode()
+        usage["length_compression_ratios"].append(
+            round(len(zlib.compress(raw)) / len(raw), 3) if raw else None
+        )
 
 
 def _with_reasoning_cap(request: urllib.request.Request) -> urllib.request.Request:

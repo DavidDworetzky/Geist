@@ -25,6 +25,7 @@ env:
   CONDITION: zero-system-prompt
   CONTEXT_SIZE: '20480'
   REASONING_BUDGET: '1024'
+  DRY_ARGS: --dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n -1
   AOCB_TARGET_TIMEOUT_SECONDS: '10800'
   AOCB_TARGET_MAX_TOKENS: '16384'
   AOCB_JUDGE_MODEL: deepseek/deepseek-v4.1-flash-1214
@@ -113,14 +114,15 @@ jobs:
           echo "download attempt ${attempt} failed; retrying in $((attempt * 60))s"
           sleep $((attempt * 60))
         done
+        (cd model && sha256sum "${FILE}" > "${FILE}.sha256")
         ls -la model
-        sha256sum "model/${FILE}"
+        cat "model/${FILE}.sha256"
 
     - name: Share the GGUF with this run's shards
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: model-${{ matrix.name }}
-        path: model/${{ matrix.file }}
+        path: model/
         compression-level: 0
         retention-days: 1
         if-no-files-found: error
@@ -169,12 +171,83 @@ jobs:
         fi
         df -h / /mnt || true
 
-    - name: Download the GGUF fetched for this run
+    - name: Download the GGUF fetched for this run (attempt 1)
       if: matrix.kind == 'local'
+      continue-on-error: true
       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         name: model-${{ matrix.name }}
         path: ${{ env.MODEL_DIR }}
+
+    - name: Verify the GGUF checksum (attempt 1)
+      id: verify1
+      if: matrix.kind == 'local'
+      env:
+        FILE: ${{ matrix.file }}
+      run: |
+        cd "$MODEL_DIR"
+        ls -la
+        if sha256sum -c "${FILE}.sha256"; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::GGUF download 1 is incomplete or corrupt; retrying"
+          rm -f "${FILE}"
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Download the GGUF fetched for this run (attempt 2)
+      if: matrix.kind == 'local' && steps.verify1.outputs.ok != 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: model-${{ matrix.name }}
+        path: ${{ env.MODEL_DIR }}
+
+    - name: Verify the GGUF checksum (attempt 2)
+      id: verify2
+      if: matrix.kind == 'local' && steps.verify1.outputs.ok != 'true'
+      env:
+        FILE: ${{ matrix.file }}
+      run: |
+        cd "$MODEL_DIR"
+        ls -la
+        if sha256sum -c "${FILE}.sha256"; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::GGUF download 2 is incomplete or corrupt; retrying"
+          rm -f "${FILE}"
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Download the GGUF fetched for this run (attempt 3)
+      if: matrix.kind == 'local' && steps.verify1.outputs.ok != 'true' && steps.verify2.outputs.ok != 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: model-${{ matrix.name }}
+        path: ${{ env.MODEL_DIR }}
+
+    - name: Verify the GGUF checksum (attempt 3)
+      id: verify3
+      if: matrix.kind == 'local' && steps.verify1.outputs.ok != 'true' && steps.verify2.outputs.ok != 'true'
+      env:
+        FILE: ${{ matrix.file }}
+      run: |
+        cd "$MODEL_DIR"
+        ls -la
+        if sha256sum -c "${FILE}.sha256"; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::GGUF download 3 is incomplete or corrupt; retrying"
+          rm -f "${FILE}"
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Require a verified GGUF
+      if: matrix.kind == 'local'
+      env:
+        FILE: ${{ matrix.file }}
+      run: cd "$MODEL_DIR" && sha256sum -c "${FILE}.sha256"
 
     - name: Download llama.cpp
       if: matrix.kind == 'local'
@@ -197,7 +270,7 @@ jobs:
         set -euo pipefail
         nohup "$LLAMA_DIR/llama-server" -m "$MODEL_DIR/model.gguf" \
           --host 127.0.0.1 --port 8080 -c "$CONTEXT_SIZE" -np 1 -t "$(nproc)" \
-          --reasoning-budget "$REASONING_BUDGET" --metrics \
+          --reasoning-budget "$REASONING_BUDGET" $DRY_ARGS --metrics \
           > "$RUNNER_TEMP/llama-server.log" 2>&1 &
         for attempt in $(seq 1 180); do
           if curl -fs http://127.0.0.1:8080/health > /dev/null; then
@@ -287,7 +360,7 @@ jobs:
         set -euo pipefail
         echo "Runner commit: ${GITHUB_SHA}"
         echo "Generation: temperature 0.0 (runner default), max_tokens ${AOCB_TARGET_MAX_TOKENS} (wrapper override of the runner's 2048), thinking capped at ${REASONING_BUDGET} tokens; judge max_tokens ${AOCB_JUDGE_MAX_OUTPUT_TOKENS} (wrapper override of 2000); condition ${CONDITION}"
-        echo "Local lanes: llama.cpp ${LLAMA_CPP_BUILD} CPU, ${QUANT}, ctx ${CONTEXT_SIZE}, reasoning budget ${REASONING_BUDGET}"
+        echo "Local lanes: llama.cpp ${LLAMA_CPP_BUILD} CPU, ${QUANT}, ctx ${CONTEXT_SIZE}, reasoning budget ${REASONING_BUDGET}, ${DRY_ARGS}"
         python3 - <<'EOF'
         import json, os, pathlib, shutil, subprocess
         lanes = json.loads(os.environ["LANES"])

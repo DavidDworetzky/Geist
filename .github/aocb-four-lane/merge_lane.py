@@ -29,6 +29,9 @@ USAGE_KEYS = ("requests", "prompt_tokens", "completion_tokens", "reasoning_token
 def _add_usage(total: dict[str, Any], part: dict[str, Any]) -> None:
     for key in USAGE_KEYS:
         total[key] = total.get(key, 0) + (part.get(key) or 0)
+    if "length_compression_ratios" in part:
+        total.setdefault("length_compression_ratios", [])
+        total["length_compression_ratios"] += part["length_compression_ratios"]
     for reason, count in (part.get("finish_reasons") or {}).items():
         total.setdefault("finish_reasons", {})
         total["finish_reasons"][reason] = total["finish_reasons"].get(reason, 0) + count
