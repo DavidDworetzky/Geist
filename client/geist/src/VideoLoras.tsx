@@ -39,6 +39,7 @@ export function normalizeStack(items: DraftSelection[]): Selection[] {
 type Props = {
   model: string;
   value?: DraftSelection[] | null;
+  onMissingChange?: (missing: boolean) => void;
   change?: (items: DraftSelection[] | null) => void;
 };
 
@@ -68,6 +69,7 @@ function LibraryEditor({
   model,
   value,
   change,
+  onMissingChange,
   pending,
   setPending,
 }: Props & {
@@ -84,6 +86,10 @@ function LibraryEditor({
   const stack = change
     ? (value ?? data?.defaults.loras ?? [])
     : (draft ?? data?.defaults.loras ?? []);
+  const missing = data ? stack.filter((a) => !data.entries.some((entry) => entry.id === a.id)) : [];
+  useEffect(() => {
+    onMissingChange?.(missing.length > 0);
+  }, [missing.length, onMissingChange]);
   const valid = stack.every(validStrength);
   const update = (items: DraftSelection[]) => {
     setMessage('');
@@ -229,6 +235,18 @@ function LibraryEditor({
           {data && data.entries.length > 0 && (
             <p>Choose up to four. Set each strength from −2 to 2. Uncheck to disable.</p>
           )}
+          {missing.map(({ id }) => (
+            <div className="media-actions lora-entry" key={id}>
+              <span role="alert">Missing LoRA · {id.slice(0, 8)}</span>
+              <button
+                type="button"
+                aria-label={'Remove missing LoRA ' + id.slice(0, 8)}
+                onClick={() => update(stack.filter((a) => a.id !== id))}
+              >
+                Remove from selection
+              </button>
+            </div>
+          ))}
           {data?.entries.map((entry) => {
             const selected = stack.find((a) => a.id === entry.id);
             return (
@@ -279,7 +297,11 @@ function LibraryEditor({
           })}
           {!valid && <p role="alert">Choose nonzero strengths between −2 and 2.</p>}
           {!change && (
-            <button type="button" disabled={!draft || !valid} onClick={() => void manage('PUT')}>
+            <button
+              type="button"
+              disabled={!draft || !valid || missing.length > 0}
+              onClick={() => void manage('PUT')}
+            >
               Save LoRA defaults
             </button>
           )}

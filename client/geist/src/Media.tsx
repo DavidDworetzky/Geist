@@ -461,7 +461,8 @@ function GenerationSettings({
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState(initial);
   const [loras, setLoras] = useState<DraftSelection[] | null | undefined>(initial.loras);
-  const invalidStack = loras?.some((item) => !validStrength(item));
+  const [missingLoras, setMissingLoras] = useState(false);
+  const invalidStack = missingLoras || loras?.some((item) => !validStrength(item));
   const video = profile.kind === 'video';
   const patch = (value: Partial<Recipe>) => setForm((prev) => ({ ...prev, ...value }));
   useEffect(() => {
@@ -571,7 +572,14 @@ function GenerationSettings({
               </>
             )}
           </div>
-          {video && <VideoLoras model={profile.id} value={loras} change={setLoras} />}
+          {video && (
+            <VideoLoras
+              model={profile.id}
+              value={loras}
+              change={setLoras}
+              onMissingChange={setMissingLoras}
+            />
+          )}
         </div>
         <footer className="media-actions">
           <button

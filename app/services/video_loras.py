@@ -1,11 +1,13 @@
 """Device-local adapter library. Only the native worker sees paths."""
 
+import errno
 import hashlib
 import json
 import logging
 import math
 import os
 import re
+import shutil
 import struct
 import tempfile
 import threading
@@ -233,6 +235,15 @@ def import_file(workspace: int, model: str, name: str, source: BinaryIO) -> Libr
     folder.mkdir(exist_ok=True, parents=True, mode=0o700)
     if not re.fullmatch(r"[\w .()+-]{1,80}", name) or not name.strip():
         raise ValueError("Use a short LoRA name with letters, numbers, spaces or punctuation")
+    # Multipart uploads are already spooled. Check the destination before making a second copy.
+    if source.seekable():
+        start = source.tell()
+        remaining = source.seek(0, os.SEEK_END) - start
+        source.seek(start)
+        if remaining > MAX_FILE:
+            raise AdapterTooLargeError("LoRA exceeds 2 GiB")
+        if remaining > shutil.disk_usage(folder).free:
+            raise OSError(errno.ENOSPC, "Insufficient space for the LoRA copy")
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         path = Path(tmp) / "upload"
         size = 0

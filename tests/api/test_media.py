@@ -433,6 +433,33 @@ def add_adapter(client, block=0):
 _RECORD = b"(2 / 2) LoRA tensors have been applied, lora_file_path = /private/adapter0.safetensors"
 
 
+def test_adapter_space_checked_before_copy(client, monkeypatch):
+    payload = adapter_bytes()
+    free = len(payload) - 1
+    checked = []
+
+    def usage(folder):
+        checked.append(folder)
+        return SimpleNamespace(free=free)
+
+    monkeypatch.setattr(video_loras.shutil, "disk_usage", usage)
+    with monkeypatch.context() as patch:
+
+        def unexpected_copy(*args, **kwargs):
+            pytest.fail("Should reject before creating the temporary library copy")
+
+        patch.setattr(video_loras.tempfile, "TemporaryDirectory", unexpected_copy)
+        response = client.post(
+            LORAS, files={"file": ("adapter.safetensors", payload)}, data={"name": "Sample"}
+        )
+    assert response.status_code == 507
+    assert "disk space" in response.json()["detail"]
+    assert checked == [video_loras.directory(1, video_loras.MODEL)]
+    assert client.get(LORAS).json()["entries"] == []
+    free = len(payload)
+    add_adapter(client)
+
+
 def test_adapter_capture_after_verbose_output_and_split_records():
     report = native._AdapterReport({"adapter0.safetensors"})
     for _ in range(80):

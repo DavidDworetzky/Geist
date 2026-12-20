@@ -166,6 +166,22 @@ test('can disable or restore defaults even if the library is unavailable', async
   expect(change).toHaveBeenLastCalledWith(null);
 });
 
+test('missing overrides can be removed individually without losing other weights', async () => {
+  global.fetch = jest.fn(() => response([entry], []));
+  const change = jest.fn();
+  const missing = { id: 'b'.repeat(64), weight: 1 };
+  const other = { id: 'c'.repeat(64), weight: -1 };
+  const value = [missing, selection, other];
+  const { rerender } = render(<VideoLoras model="wan-1.3b" value={value} change={change} />);
+  expect(screen.queryByText(/Missing LoRA/)).toBeNull();
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove missing LoRA bbbbbbbb' }));
+  expect(change).toHaveBeenCalledWith([selection, other]);
+  rerender(<VideoLoras model="wan-1.3b" value={[selection, other]} change={change} />);
+  expect(screen.getByRole('alert')).toHaveTextContent('Missing LoRA · cccccccc');
+  expect(screen.getByLabelText('Lake strength')).toHaveValue('0.75');
+  expect(global.fetch).toHaveBeenCalledTimes(1);
+});
+
 test('one-off disabling, changing and restoring never write defaults', async () => {
   global.fetch = jest.fn(() => response([entry], [selection]));
   const change = jest.fn();
