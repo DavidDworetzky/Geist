@@ -434,21 +434,27 @@ def test_disabled_damaged_or_bypassed_index_keeps_e1_path(database, recall, monk
     assert recall("target").before_chat_id == 2
 
 
-def test_revoke_during_filtering_restarts_with_live_scope(database, recall, monkeypatch):
+@pytest.mark.parametrize(("revoked", "expected"), [(1, []), (2, [1])])
+def test_revoke_during_filtering_restarts_with_live_scope(
+    database, recall, monkeypatch, revoked, expected
+):
     _add(database)
     _add(database, 2, "confidential maple")
     list(index.build_index(database, 1))
 
     def revoke(*args):
+        monkeypatch.setattr(index, "open_filter", open_filter)
         with database.begin() as conn:
             conn.exec_driver_sql(
-                "UPDATE chat_session SET memory_enabled = 0 WHERE chat_session_id = 1"
+                "UPDATE chat_session SET memory_enabled = 0 WHERE chat_session_id = ?", (revoked,)
             )
         return open_filter(*args)
 
     monkeypatch.setattr(index, "open_filter", revoke)
     page = recall("maple")
-    assert page.scanned_chats == 0 and not page.matches
+    assert [hit.chat_id for hit in page.matches] == expected
+    assert page.scanned_chats == len(expected)
+    assert not page.truncated and page.before_chat_id is None
 
 
 def test_edit_during_source_verification_discards_evidence(database, recall, monkeypatch):

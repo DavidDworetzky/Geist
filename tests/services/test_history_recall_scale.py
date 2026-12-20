@@ -307,7 +307,7 @@ def test_indexed_recall_scale(
                         targets = [size - 128] if name == "selective" else []
                         assert [hit.chat_id for hit in page.matches] == targets
                         if mode == "indexed":
-                            assert opened < size
+                            assert opened == len(targets)
             print(
                 json.dumps(
                     {
