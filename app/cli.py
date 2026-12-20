@@ -84,6 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     upgrade.set_defaults(handler=_upgrade_database_command)
 
+    index = commands.add_parser("history-index", help="maintain the optional local recall cache")
+    index.add_argument("action", choices=("build", "clear"))
+    index.add_argument("--data-dir", required=True, help="directory containing geist.sqlite3")
+    index.set_defaults(handler=_history_index_command)
+
     return parser
 
 
@@ -170,6 +175,49 @@ def _doctor_command(args: argparse.Namespace) -> int:
         print(f"Database: {path_report['databasePath']}")
         print(f"Web: {path_report['webDir'] or 'not built'}")
     return 0 if report["ok"] else 1
+
+
+def _history_index_command(args: argparse.Namespace) -> int:
+    from sqlalchemy import URL, select
+    from sqlalchemy.exc import SQLAlchemyError
+
+    path = RuntimePaths.resolve(data_dir=args.data_dir).database_path
+    if not path.is_file():
+        raise FileNotFoundError("Expected an existing local Geist database")
+
+    from app.models.database.database_config import DatabaseConfig, create_database_engine
+    from app.models.database.geist_user import DEFAULT_WORKSPACE_KEY, GeistUser
+    from app.services.history_index import build_index, clear_index
+
+    url = URL.create("sqlite", database=str(path))
+    engine = create_database_engine(DatabaseConfig("sqlite", str(url)))
+    try:
+        if args.action == "clear":
+            clear_index(engine)
+            print("Local history index removed")
+            return 0
+        with engine.connect() as conn:
+            workspace = conn.scalar(
+                select(GeistUser.user_id).where(GeistUser.workspace_key == DEFAULT_WORKSPACE_KEY)
+            )
+        if workspace is None:
+            raise RuntimeError("Default workspace unavailable")
+        built = current = deferred = 0
+        for batch in build_index(engine, workspace):
+            built += batch.built
+            current += batch.current
+            deferred += batch.deferred
+        print(json.dumps({"built": built, "current": current, "deferred": deferred}))
+        return 1 if deferred else 0
+    except SQLAlchemyError:
+        raise RuntimeError(
+            "History index unavailable. Check the local database and retry."
+        ) from None
+    except KeyboardInterrupt:
+        print("History indexing interrupted. Run again to resume.", file=sys.stderr)
+        return 130
+    finally:
+        engine.dispose()
 
 
 def _upgrade_database_command(args: argparse.Namespace) -> int:

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import pytest
-from sqlalchemy import URL, Engine, create_engine
+from sqlalchemy import URL, Engine, column, create_engine, select, table
 from sqlalchemy.orm import sessionmaker
 
 from app.models.database.chat_session import ChatSession
@@ -162,3 +162,71 @@ def test_encrypted_history_recall(
             ),
             flush=True,
         )
+
+
+@pytest.mark.parametrize("size", SIZES)
+def test_history_filter_scale(encrypted_history: Engine, size: int) -> None:
+    """Measure local cache maintenance and a selective probe, outside the recall path."""
+    from app.services.history_filter import may_match, open_filter
+    from app.services.history_index import build_index
+
+    engine = encrypted_history
+    _seed(engine, size)
+    path = Path(str(engine.url.database))
+    before = path.stat().st_size
+    started = perf_counter()
+    # The private chat can recall itself. Only the public destination must exclude it.
+    assert sum(batch.built for batch in build_index(engine, 1)) == size + 1
+    built = perf_counter() - started
+    growth = path.stat().st_size - before
+    started = perf_counter()
+    assert sum(batch.current for batch in build_index(engine, 1)) == size + 1
+    verify = perf_counter() - started
+
+    key = storage_key.get_column_subkey("history_filter.payload")
+    matches = 0
+    found = False
+    filters = table(
+        "history_filter",
+        column("chat_id"),
+        column("generation"),
+        column("version"),
+        column("payload"),
+        column("workspace_id"),
+    )
+    scanned = 0
+    started = perf_counter()
+    with search.SessionLocal() as session:
+        eligible = (
+            search._recall_rows(session, 1, size)
+            .filter_by(local_only_taint=False)
+            .with_entities(ChatSession.chat_session_id)
+            .subquery()
+        )
+        rows = session.execute(
+            select(filters.c.chat_id, filters.c.generation, filters.c.version, filters.c.payload)
+            .join(eligible, eligible.c.chat_session_id == filters.c.chat_id)
+            .where(filters.c.workspace_id == 1)
+        )
+        for chat, generation, version, payload in rows:
+            assert chat <= size
+            scanned += 1
+            bits = open_filter(payload, key, 1, chat, generation, version)
+            assert bits is not None
+            if may_match(bits, "red maple", phrase=True):
+                matches += 1
+                found |= chat == size - 128
+    probe = perf_counter() - started
+    assert scanned == size and found and matches < size
+    print(
+        json.dumps(
+            {
+                "eligible": size,
+                "growth_bytes": growth,
+                "build_s": round(built, 3),
+                "verify_s": round(verify, 3),
+                "probe_s": round(probe, 3),
+                "candidates": matches,
+            }
+        )
+    )

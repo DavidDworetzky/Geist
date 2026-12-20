@@ -83,7 +83,7 @@ At 50,000 chats the date-filtered query took about four seconds to evaluate
 exhaustively. The scanner must still open each eligible history to check
 timestamps. The corpus is synthetic and repetitive, timings are machine
 dependent, and three samples cannot characterize tail latency. CI asserts
-correctness only. There is no measured index speedup yet.
+correctness only. The E2b probe below measures candidate selection separately.
 
 ## Proposed index boundary
 
@@ -109,32 +109,95 @@ For keyword mode use only sequences within required terms. A space between
 terms is required only in phrase mode. Keep scope, dates and speaker checks
 out of the filter.
 
-### E2b — storage and lifecycle, initially off
+### E2b — optional local storage and maintenance
 
-1. Prototype a disposable local table keyed by a cascading chat reference,
-   with a format version, source generation and authenticated encrypted
-   payload. Keep the filter fixed size within a version. Bind workspace,
-   chat, generation and version to the payload using the existing at-rest
-   encryption service with a separate purpose. Reject plaintext payloads.
-   Require an active key before creating or updating the index. The legacy
-   column types can pass through plaintext when encryption is off.
-2. Derive the filter only from searchable user and assistant strings.
-   Exclude tool transcripts, hidden instructions, attachments and generated
-   summaries. Skip disabled and local-only sources. Keep private and folder
-   scopes isolated through the same live SQL predicates as recall.
-3. Invalidate in the same transaction as any history mutation. Cover
-   `update_chat_history`, the direct media append in `app/services/media.py`,
-   edits, imports, restores and bulk writes. Use an independent generation
-   that also changes on chat replacement. `memory_revision` advances only
-   for completed turns. On deletion, disablement, taint, folder moves or
-   ownership changes, remove affected rows transactionally and re-evaluate
-   eligibility before rebuilding.
-4. Backfill in small cancellable batches with a resumable cursor. Recheck
-   ownership, permissions and generation on publish so an old worker cannot
-   resurrect a deleted or moved chat. Missing rows are pending work. Retry
-   on restart without blocking chat writes. Invalidate on key or format
-   changes. Rebuild from accessible histories after unlock. Support dropping
-   derived data independently of conversations.
+E2b implements the first filter prototype for the default workspace in a
+native SQLite database. Normal startup and search never create or read the
+cache. PostgreSQL, drawer search, model approvals, sync and citation
+resolution are unchanged. The maintenance command is local and has no HTTP
+or model-facing equivalent.
+
+#### Operation
+
+Use the same unlocked key context as the native application. The directory
+must already contain an initialized `geist.sqlite3`. No key is accepted on
+the command line.
+
+```sh
+geist history-index build --data-dir /path/to/geist-data
+```
+
+Run again to catch new or changed chats and retry pending work. Each pass
+verifies current filters without opening those transcripts. The command
+reports aggregate counts for `built`, `current` and `deferred`. Exit code 1
+means at least one item needs another pass, for example because a source
+changed during construction or could not be decrypted. A missing key stops
+a build. Ctrl+C interrupts it and retains committed work. Operators can
+clear the derived data and its triggers independently of the original chats,
+then run build again for a full rebuild.
+
+```sh
+geist history-index clear --data-dir /path/to/geist-data
+```
+
+#### Storage and invalidation
+
+- The optional table and triggers are installed in one SQLite transaction.
+  They are disposable and separate from the application schema managed by
+  Alembic. A missing or changed trigger invalidates the whole cache at the
+  next build. Clear before restoring individual tables or downgrading the
+  application. Whole-database copies and backups include the encrypted cache.
+- Only memory-enabled, non-local-only histories owned by the workspace are
+  eligible. A folder must have the same owner. Private chats may need a
+  filter for self-recall. Membership never grants cross-chat access. E2c
+  must first apply destination-specific SQL scope, including folder and
+  local-only policy, and treat any missing row as unknown.
+- Version 1 stores one 1,024-byte bit array per chat under the existing
+  authenticated encryption service with a dedicated column subkey. The
+  workspace, chat ID, random generation and format version are bound to the
+  ciphertext. IDs, version, generation and pending status are visible.
+  Plaintext, failed authentication and unsupported versions yield unknown.
+- Only user and assistant strings supply trigrams. Two bit positions per
+  lowercase ASCII trigram allow false positives. Non-ASCII or over 65,536
+  total message characters saturate the filter, preserving every candidate.
+  Short terms cannot exclude a chat. These conservative decisions need
+  measurement on long and multilingual corpora before rollout.
+- Writes invalidate synchronously. Chat insert, replacement, history or
+  scope updates and deletion remove affected entries, including raw SQL
+  and media writes. Folder and owner changes also invalidate. This avoids
+  reliance on `memory_revision`, which only advances for completed turns.
+- The builder walks eligible IDs in batches of 32. It reserves a fresh
+  generation for each missing or invalid entry, opens one source at a time
+  outside write transactions and publishes only to a still-eligible pending
+  generation. An intervening edit or deletion removes the reservation.
+  The service yields a cursor per batch. The CLI starts at the beginning
+  to catch earlier invalidations. Pending entries can be retried after
+  cancellation, unlock or key rotation. No background thread runs.
+
+#### Scale check
+
+Run only the maintenance and selective probe benchmark as follows.
+
+```sh
+GEIST_RECALL_SCALE=1 python -m pytest -q -s tests/services/test_history_recall_scale.py::test_history_filter_scale
+```
+
+One Windows run on E2a's synthetic corpus with the same toolchain gave
+these single-pass wall times. Each build includes one additional private
+chat, excluded by the public destination's SQL scope before opening filters.
+
+| Public chats | DB growth (bytes) | Initial build | Verify existing | Probe | Candidates |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1,380,352 | 1.171 s | 0.040 s | 0.062 s | 1 |
+| 10,000 | 13,701,120 | 11.834 s | 0.368 s | 0.411 s | 1 |
+| 50,000 | 68,444,160 | 53.049 s | 2.062 s | 2.020 s | 1 |
+
+The probe includes scoping, reading, decrypting and testing every eligible
+filter for the phrase `red maple`. It preserved the target just beyond
+E1's cutoff. Candidate verification, ranking and model calls are outside
+the timer. The linear pass is still costly at 50,000 chats, and common
+terms may retain most candidates. These figures establish a prototype
+baseline. E2c still needs the release checks below.
 
 ### E2c — selection and verification
 
