@@ -43,6 +43,7 @@ type Job = {
   bytes: number;
   created: string;
   recipe?: Recipe;
+  private_loras?: boolean;
   lora_names?: Record<string, string>;
 };
 const base = '/api/v1/media';
@@ -614,6 +615,7 @@ export function MediaCard({
   const video = job.kind === 'video';
   if (!job.recipe) return <p role="alert">{job.error || 'Recipe unavailable'}</p>;
   const recipe = job.recipe;
+  const canRepeat = !busy(job) && !job.private_loras;
   async function action(type: string) {
     if (
       type === 'delete' &&
@@ -629,7 +631,7 @@ export function MediaCard({
         await request('/jobs/' + id + '/cancel', 'POST');
         reload();
       }
-      if (type === 'repeat') {
+      if (type === 'repeat' && canRepeat) {
         const created = await request<Job>('/jobs', 'POST', {
           ...payload(recipe),
           ...(video ? { loras: recipe.loras ?? [] } : {}),
@@ -697,9 +699,11 @@ export function MediaCard({
         {video && (
           <p>
             LoRAs ·{' '}
-            {recipe.loras
-              ?.map((a) => (job.lora_names?.[a.id] ?? a.id.slice(0, 8)) + ' × ' + a.weight)
-              .join(', ') || 'Off'}
+            {job.private_loras
+              ? 'Private \u00b7 repeat on the generating device'
+              : recipe.loras
+                  ?.map((a) => (job.lora_names?.[a.id] ?? a.id.slice(0, 8)) + ' × ' + a.weight)
+                  .join(', ') || 'Off'}
           </p>
         )}
         {recipe.negative_prompt && <p>Avoid {recipe.negative_prompt}</p>}
@@ -717,7 +721,7 @@ export function MediaCard({
               's'
             : ''}
         </p>
-        {!busy(job) && (
+        {canRepeat && (
           <button disabled={pending} onClick={() => void action('repeat')}>
             {job.status === 'succeeded' ? 'Repeat same seed' : 'Retry'} in a new chat
           </button>

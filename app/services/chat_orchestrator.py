@@ -341,27 +341,29 @@ class ChatOrchestrator:
     def _new_invocation(self, call: ToolCall, context: ToolContext) -> ToolCall:
         arguments = json.loads(json.dumps(call.arguments))
         definition = self.registry.get(call.name, context)
+        validated = None
         if definition and definition.arguments_model is not None:
             # Dispatch returns a structured error for invalid arguments.
             with suppress(ValidationError):
-                arguments = definition.arguments_model.model_validate(arguments).model_dump(
-                    mode="json"
-                )
+                validated = definition.arguments_model.model_validate(arguments)
+                arguments = validated.model_dump(mode="json")
         if call.name in media.LOCAL_TOOLS and arguments.get("seed") is None:
             import secrets
 
             arguments["seed"] = secrets.randbits(31)
         invocation = ToolCall.create(call.name, arguments)
-        if call.name == "video.generate_local" and definition and definition.arguments_model:
+        if call.name == "video.generate_local":
+            if validated is None:
+                context.video_stacks[invocation.id] = None
+                return invocation
             try:
-                validated = definition.arguments_model.model_validate(arguments)
                 requested = getattr(validated, "loras", None)
                 if getattr(validated, "disable_loras", False):
                     requested = []
                 if requested is None:
                     requested = video_loras.library(context.workspace_id).defaults.loras
                 context.video_stacks[invocation.id] = [a.model_dump() for a in requested]
-            except (ValidationError, video_loras.LibraryUnavailableError):
+            except video_loras.LibraryUnavailableError:
                 # Never substitute later defaults for a failed approval snapshot.
                 context.video_stacks[invocation.id] = None
         return invocation

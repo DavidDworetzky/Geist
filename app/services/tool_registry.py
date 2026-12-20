@@ -535,8 +535,12 @@ class ToolRegistry:
 
         if (
             call.name == "video.generate_local"
-            and call.id in context.video_stacks
-            and context.video_stacks[call.id] is None
+            and (
+                call.id in context.video_stacks
+                or context.invocation_approval is not None
+                or expected_approval_fingerprint is not None
+            )
+            and context.video_stacks.get(call.id) is None
         ):
             return ToolResult(
                 call=call,

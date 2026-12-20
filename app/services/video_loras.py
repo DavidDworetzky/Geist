@@ -69,6 +69,10 @@ def directory(workspace: int, model: str) -> Path:
     return default_data_dir() / "media" / "loras" / str(int(workspace)) / model
 
 
+class AdapterTooLargeError(ValueError):
+    """The import exceeds the per-file size limit."""
+
+
 class LibraryUnavailableError(ValueError):
     pass
 
@@ -90,9 +94,12 @@ def library(workspace: int, model: str = MODEL, *, display_only: bool = False) -
 
 def save(folder: Path, data: Library) -> None:
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
-        tmp.write(data.model_dump_json().encode())
-    Path(tmp.name).replace(folder / "library.json")
+    with tempfile.TemporaryDirectory(dir=folder) as stage:
+        with tempfile.NamedTemporaryFile(dir=stage, delete=False) as tmp:
+            tmp.write(data.model_dump_json().encode())
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        Path(tmp.name).replace(folder / "library.json")
 
 
 def set_defaults(workspace: int, model: str, stack: Stack) -> Library:
@@ -223,7 +230,7 @@ def import_file(workspace: int, model: str, name: str, source: BinaryIO) -> Libr
             while block := source.read(CHUNK):
                 size += len(block)
                 if size > MAX_FILE:
-                    raise ValueError("LoRA exceeds 2 GiB")
+                    raise AdapterTooLargeError("LoRA exceeds 2 GiB")
                 digest.update(block)
                 out.write(block)
         with path.open("rb") as stream:
@@ -231,7 +238,9 @@ def import_file(workspace: int, model: str, name: str, source: BinaryIO) -> Libr
         identifier = digest.hexdigest()
         with _lock:
             data = library(workspace, model)
-            known = any(e.id == identifier for e in data.entries)
+            known = next((e for e in data.entries if e.id == identifier), None)
+            if known and known.name != name.strip():
+                raise ValueError("This LoRA is already in the library under a different name.")
             if not known:
                 if len(data.entries) >= 64:
                     raise ValueError("The model library already contains 64 LoRAs")

@@ -118,6 +118,26 @@ test('video controls only change the video default', async () => {
   expect(change).toHaveBeenCalledWith('video_model', 'wan-1.3b');
 });
 
+test('a private stack is not shown as off or silently dropped on repeat', async () => {
+  global.fetch = jest.fn(() =>
+    response({
+      kind: 'video',
+      model: profile.id,
+      status: 'succeeded',
+      private_loras: true,
+      bytes: 100,
+      recipe: { size: '832x480', prompt: 'Lake' },
+    }),
+  );
+  render(
+    <MemoryRouter>
+      <MediaCard id="private" />
+    </MemoryRouter>,
+  );
+  await screen.findByText(/repeat on the generating device/);
+  expect(screen.queryByText(/Repeat same seed/)).toBeNull();
+});
+
 test('a completed card links both exports on the current origin', async () => {
   global.fetch = jest.fn(() =>
     response({

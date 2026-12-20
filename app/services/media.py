@@ -247,8 +247,8 @@ def public(row: MediaJob, detail: bool = False, *, local: bool = False) -> dict:
             data["recipe"] = json.loads(row.recipe)
         except (ValueError, RecursionError):
             data["recipe"] = None
-        if isinstance(data["recipe"], dict) and not local:
-            data["recipe"].pop("loras", None)
+        if isinstance(data["recipe"], dict) and not local and data["recipe"].pop("loras", None):
+            data["private_loras"] = True
         if isinstance(data["recipe"], dict) and data["recipe"].get("loras"):
             names = {
                 e.id: e.name

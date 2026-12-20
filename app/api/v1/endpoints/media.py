@@ -61,6 +61,8 @@ def import_adapter(
         raise HTTPException(413, "LoRA exceeds 2 GiB")
     try:
         return video_loras.import_file(operator.workspace_id, model, name, file.file)
+    except video_loras.AdapterTooLargeError as exc:
+        raise HTTPException(413, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except OSError as exc:

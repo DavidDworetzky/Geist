@@ -13,7 +13,7 @@ import time
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import BinaryIO, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -325,21 +325,35 @@ def check_runtime(cancel: threading.Event) -> None:
         device(folder)
 
 
+MAX_ADAPTER_REPORT = 4 * 1024**2
+
+
+def _capture_adapter_report(stream: BinaryIO, report: bytearray) -> None:
+    # Keep draining after the cap so the worker cannot block on a full pipe.
+    while chunk := stream.read(65536):
+        if len(report) < MAX_ADAPTER_REPORT:
+            report.extend(chunk[: MAX_ADAPTER_REPORT - len(report)])
+
+
 def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int) -> None:
     check(cancel)
     verify_adapters = args[0] == "sd-cli" and "--lora-model-dir" in args
-    with (
-        tempfile.TemporaryFile(dir=folder) as report,
-        subprocess.Popen(
-            [str(folder / (args[0] + EXE)), *args[1:]],
-            cwd=folder,
-            env=worker_environment(folder),
-            stdin=subprocess.DEVNULL,
-            stdout=report if verify_adapters else subprocess.DEVNULL,
-            stderr=report if verify_adapters else subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ) as process,
-    ):
+    with subprocess.Popen(
+        [str(folder / (args[0] + EXE)), *args[1:]],
+        cwd=folder,
+        env=worker_environment(folder),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if verify_adapters else subprocess.DEVNULL,
+        stderr=subprocess.STDOUT if verify_adapters else subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as process:
+        reader = None
+        report = bytearray()
+        if verify_adapters and process.stdout is not None:
+            reader = threading.Thread(
+                target=_capture_adapter_report, args=(process.stdout, report), daemon=True
+            )
+            reader.start()
         deadline = time.monotonic() + timeout
         try:
             while process.poll() is None:
@@ -351,6 +365,8 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
             if process.poll() is None:
                 process.kill()
                 process.wait()
+            if reader is not None:
+                reader.join()
         if process.returncode:
             logging.getLogger(__name__).error(
                 "Native media command %s exited with code %d", args[0], process.returncode
@@ -360,8 +376,7 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
             )
 
         if verify_adapters:
-            report.seek(0)
-            _verify_adapter_report(report, {p.name for p in folder.glob("adapter*.safetensors")})
+            _verify_adapter_report([report], {p.name for p in folder.glob("adapter*.safetensors")})
 
 
 def _verify_adapter_report(report, expected: set[str]) -> None:

@@ -1,4 +1,5 @@
 import errno
+import io
 import json
 import os
 import struct
@@ -10,6 +11,7 @@ import pytest
 
 from agents.models.tool_calling import (
     ChatMessage,
+    InvocationApproval,
     ModelEvent,
     ModelRequestConfig,
     ModelTurn,
@@ -426,6 +428,41 @@ def add_adapter(client, block=0):
     return result.json()["entries"][-1]["id"]
 
 
+def test_adapter_capture_drains_after_limit(monkeypatch):
+    monkeypatch.setattr(native, "MAX_ADAPTER_REPORT", 8)
+    stream = io.BytesIO(b"abcdefgh" + bytes(150000))
+    report = bytearray()
+    native._capture_adapter_report(stream, report)
+    assert report == b"abcdefgh"
+    assert not stream.read()
+
+
+def test_adapter_import_limit(client, monkeypatch):
+    from fastapi import HTTPException, UploadFile
+
+    from app.api.v1.endpoints.media import import_adapter
+
+    monkeypatch.setattr(video_loras, "MAX_FILE", 2)
+    for size in (None, 4):
+        upload = UploadFile(filename="sample.safetensors", file=io.BytesIO(b"0123"), size=size)
+        with pytest.raises(HTTPException) as error:
+            import_adapter(video_loras.MODEL, upload, "sample", SimpleNamespace(workspace_id=1))
+        assert error.value.status_code == 413
+
+
+def test_failed_library_save(tmp_path, monkeypatch):
+    def fail_sync(fd):
+        raise OSError("sync failed")
+
+    path = tmp_path / "library.json"
+    path.write_bytes(b"original")
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="sync failed"):
+        video_loras.save(tmp_path, video_loras.Library())
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == b"original"
+
+
 def test_native_adapter_report(caplog):
     record = b"(2 / 2) LoRA tensors have been applied, lora_file_path = /private/adapter"
     files = {"adapter0.safetensors", "adapter1.safetensors"}
@@ -469,6 +506,11 @@ def test_adapter_import_and_validation(client, tmp_path):
         == 422
     )
     first = add_adapter(client)
+    duplicate = client.post(
+        LORAS, files={"file": ("other.safetensors", adapter_bytes())}, data={"name": "another name"}
+    )
+    assert duplicate.status_code == 422
+    assert "different name" in duplicate.json()["detail"]
     original = video_loras.directory(1, video_loras.MODEL) / (first + ".safetensors")
     with original.open("rb") as active:
         assert add_adapter(client) == first
@@ -568,6 +610,7 @@ def test_default_stack_and_direct_overrides(client, monkeypatch):
     assert job["lora_names"][first] == "Private style 0"
     with media.SessionLocal() as db:
         remote = media.public(db.get(media.MediaJob, queued["id"]), detail=True, local=False)
+        assert remote["private_loras"] is True
         assert "lora_names" not in remote
         assert "loras" not in remote["recipe"]
         assert remote["recipe"]["prompt"] == "Lake"
@@ -661,6 +704,10 @@ def test_lora_tool_visibility_freeze_and_history(client, monkeypatch):
         )
 
     online, local = context("net"), context("device", True)
+    missing = context("absent")
+    raw = ToolCall.create(name, {"prompt": "Lake"})
+    missing.invocation_approval = InvocationApproval(raw)
+    assert registry.execute(raw, missing).error == "tool_unavailable"
     remote_schema = registry.get(name, online)
     assert "loras" not in remote_schema.parameters_schema()["properties"]
     assert "disable_loras" in remote_schema.parameters_schema()["properties"]
