@@ -40,6 +40,7 @@ export default function RecallSettingsSection() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [unavailable, setUnavailable] = useState('');
   const [pollFailures, setPollFailures] = useState(0);
   const [confirmation, setConfirmation] = useState<Confirmation>();
   const request = useRef<AbortController>();
@@ -63,10 +64,24 @@ export default function RecallSettingsSection() {
         } : {}),
       });
       if (!response.ok) {
+        if (controller.signal.aborted) return;
+        if (response.status === 403 || (response.status === 409 && !action)) {
+          setState(undefined);
+          setUnavailable(response.status === 403
+            ? 'Only a local operator with settings access can manage semantic recall.'
+            : 'Semantic recall requires a local SQLite workspace.');
+          return;
+        }
         if (polling) throw new Error();
-        if (!controller.signal.aborted) setError(response.status === 507
-          ? 'Free disk space before downloading the model.'
-          : 'Could not access local recall settings. Check this device and retry.');
+        if (response.status === 409) {
+          const body = await response.json();
+          if (!controller.signal.aborted) setError(typeof body?.detail === 'string'
+            ? body.detail : 'Recall settings changed. Refresh the status and try again.');
+        } else {
+          setError(response.status === 507
+            ? 'Free disk space before downloading the model.'
+            : 'Could not access local recall settings. Check this device and retry.');
+        }
         return;
       }
       const next: Status = await response.json();
@@ -99,6 +114,13 @@ export default function RecallSettingsSection() {
     const timer = window.setTimeout(() => void refresh(undefined, true), active && !pollFailures ? 1500 : 10000);
     return () => window.clearTimeout(timer);
   }, [state, busy, error, downloading, refresh, pollFailures, stopping]);
+
+  if (unavailable) return <section className="settings-section" aria-label="Conversation recall">
+    <header className="settings-section-header">
+      <h3>Conversation recall</h3>
+      <p>{unavailable}</p>
+    </header>
+  </section>;
 
   const installed = state?.status === 'installed';
   const size = Math.ceil((state?.size || 0) / 1000000);

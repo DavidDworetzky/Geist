@@ -59,7 +59,7 @@ def controls(workspace_client, monkeypatch):
     return workspace_client, state, calls
 
 
-def test_recall_download_requires_explicit_local_consent(controls, monkeypatch):
+def test_recall_download_requires_explicit_local_consent(controls, monkeypatch, caplog):
     client, state, calls = controls
     state["status"] = "not_installed"
     response = client.get(URL)
@@ -86,6 +86,8 @@ def test_recall_download_requires_explicit_local_consent(controls, monkeypatch):
     monkeypatch.setattr(client.app.state.recall._store, "request_download", fail)
     response = client.post(URL, json={"action": "download", "consent": True})
     assert response.status_code == 503 and "private" not in response.text
+    assert "Recall control download failed (OSError)" in caplog.text
+    assert "private path" not in caplog.text
 
 
 @pytest.mark.parametrize("local,write", [(False, True), (True, False)])

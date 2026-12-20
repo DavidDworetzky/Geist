@@ -91,3 +91,22 @@ it('recovers from repeated polling errors without retrying a command', async () 
     jest.useRealTimers();
   }
 });
+
+it.each([
+  [403, /local operator with settings access/],
+  [409, /local SQLite workspace/],
+] as const)('explains unavailable controls for status %i', async (status, reason) => {
+  global.fetch = jest.fn().mockResolvedValue({ ok: false, status });
+  render(<RecallSettingsSection />);
+  expect(await screen.findByText(reason)).toBeInTheDocument();
+  expect(screen.queryByRole('button')).not.toBeInTheDocument();
+});
+
+it('shows a recoverable command conflict without treating SQLite as unsupported', async () => {
+  global.fetch = jest.fn().mockResolvedValueOnce(await reply({ ...initial, status: 'installed' }))
+    .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ detail: 'Wait for the active encoder to stop.' }) });
+  render(<RecallSettingsSection />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Semantic recall' }));
+  expect(await screen.findByText('Wait for the active encoder to stop.')).toBeInTheDocument();
+  expect(screen.getByText('Retry')).toBeInTheDocument();
+});

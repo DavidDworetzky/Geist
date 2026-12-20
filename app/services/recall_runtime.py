@@ -1,5 +1,6 @@
 """Device-local recall preference and one cancellable maintenance worker."""
 
+import logging
 from concurrent.futures import CancelledError
 from threading import Condition, Event, Thread
 from typing import NamedTuple
@@ -12,6 +13,7 @@ from app.security import storage_key
 from app.services import history_index, local_models, semantic_history_index, semantic_recall
 
 
+logger = logging.getLogger(__name__)
 _MODEL = local_models.HISTORY_ENCODER
 _INTERVAL = 30
 _STOP_TIMEOUT = 1.0
@@ -120,8 +122,10 @@ class RecallRuntime:
                 previous = key
             except CancelledError:
                 return
-            except Exception:
+            except Exception as error:
                 # No paths, transcript data or native runtime errors in diagnostics.
+                if self._progress.phase != "error":
+                    logger.warning("Recall maintenance failed (%s)", type(error).__name__)
                 self._progress = Progress("error")
                 previous = None
             if cancel.wait(_INTERVAL):
@@ -178,10 +182,11 @@ class RecallRuntime:
             elif action == "remove":
                 store.remove_artifact(_MODEL.id)
             return store.status(_MODEL.id)
-        except Exception:
+        except Exception as error:
             # Broken inventory must not strand the operator with recall enabled.
             if action not in {"disable", "clear", "status"}:
                 raise
+            logger.warning("Recall model store unavailable (%s)", type(error).__name__)
             return {"status": "unavailable", "runtime_ready": False}
 
     def control(self, workspace: int, action: str = "status") -> dict:

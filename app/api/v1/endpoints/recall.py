@@ -1,5 +1,6 @@
 """Local operator controls for the pinned history encoder and derived data."""
 
+import logging
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -10,6 +11,7 @@ from app.services.local_models import InsufficientStorageError
 from app.services.recall_runtime import RecallConflictError, RecallRuntime
 
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 _manage = require_operator_capability(OperatorCapability.SETTINGS_WRITE)
 
@@ -33,7 +35,8 @@ def _control(
         raise HTTPException(409, str(error)) from None
     except InsufficientStorageError:
         raise HTTPException(507, "Free disk space before downloading the encoder.") from None
-    except Exception:
+    except Exception as error:
+        logger.warning("Recall control %s failed (%s)", action, type(error).__name__)
         raise HTTPException(
             503, "Local recall controls are unavailable. Check storage and retry."
         ) from None
