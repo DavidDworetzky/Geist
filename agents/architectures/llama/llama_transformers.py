@@ -2,7 +2,6 @@ import transformers
 import torch
 import os
 import logging
-from huggingface_hub import login
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
 # Set up logging
@@ -24,16 +23,21 @@ class LlamaTransformer:
         logger.info(f"Model loaded. Model size: {self.model.num_parameters()} parameters")
 
     def download_model(self):
-        # Login to Hugging Face
-        token = os.environ.get("HUGGING_FACE_HUB_TOKEN")
-        if not token:
-            raise ValueError("HUGGING_FACE_HUB_TOKEN not found in environment variables")
-        login(token=token)
+        from app.services.provider_credentials import ProviderCredentialService
 
-        # Download model and tokenizer
+        token = ProviderCredentialService.resolve_hugging_face_token()
+        if not token:
+            raise ValueError(
+                "Hugging Face token not found in Settings or environment variables "
+                "(HUGGING_FACE_HUB_TOKEN / HF_TOKEN)"
+            )
+
+        # Download model and tokenizer directly with token (avoid persisting plaintext via login())
         print(f"Downloading model to {self.weights_dir}")
-        AutoModelForCausalLM.from_pretrained(self.model_id, cache_dir=self.weights_dir)
-        AutoTokenizer.from_pretrained(self.model_id, cache_dir=self.weights_dir)
+        AutoModelForCausalLM.from_pretrained(
+            self.model_id, cache_dir=self.weights_dir, token=token
+        )
+        AutoTokenizer.from_pretrained(self.model_id, cache_dir=self.weights_dir, token=token)
 
     def complete(self, system_prompt: str, user_prompt: str, streaming:bool = False):
         # Check if model exists, if not, download it
