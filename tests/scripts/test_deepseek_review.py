@@ -2142,3 +2142,43 @@ def test_main_retries_single_pass_at_lower_effort_and_posts_findings() -> None:
     assert [comment["line"] for comment in review_call[2]["comments"]] == [11]
     assert "Review unavailable" not in review_call[2]["body"]
     assert "Retried at reasoning effort `low`" in review_call[2]["body"]
+
+
+def test_run_agentic_review_sends_finalize_prompt_when_the_first_turn_is_cut_off() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [changed_file("app/service.py", status="modified")]
+        final_messages: list[list[dict[str, Any]]] = []
+        responses: list[Any] = [
+            deepseek.OutputLimitError(usage=reasoning_heavy_usage(16_000)),
+            deepseek.ParsedTurn(
+                content='{"summary": "From initial diffs.", "findings": []}',
+                tool_calls=[],
+                reasoning_details=None,
+                finish_reason="stop",
+                usage={"cost": 0.01},
+            ),
+        ]
+
+        def fake_complete(
+            messages: list[dict[str, Any]], *, with_tools: bool, remaining_seconds: float
+        ) -> Any:
+            if not with_tools:
+                final_messages.append(json.loads(json.dumps(messages)))
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        outcome = deepseek.run_agentic_review(
+            {"number": 1, "title": "t"},
+            files,
+            repo=repo,
+            complete_turn=fake_complete,
+            conventions="",
+        )
+
+    assert outcome.summary == "From initial diffs."
+    assert outcome.turns == 2
+    assert [msg["role"] for msg in final_messages[0]] == ["system", "user", "user"]
+    assert final_messages[0][-1]["content"] == deepseek.FINALIZE_PROMPT

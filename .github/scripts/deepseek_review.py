@@ -2239,6 +2239,7 @@ def run_agentic_review(
     consecutive_stalled_turns = 0
     final_review: dict[str, Any] | None = None
     reduced_effort: list[str] = []
+    exploration_cut_off = False
 
     try:
         while turns_used < exploration_limit:
@@ -2258,6 +2259,7 @@ def run_agentic_review(
                 # with the evidence gathered so far.
                 turns_used += 1
                 usage.add(error.usage)
+                exploration_cut_off = True
                 print(
                     f"::warning::DeepSeek exploration turn {turns_used} hit the output-token "
                     "limit; finalizing with the tool results gathered so far."
@@ -2320,7 +2322,7 @@ def run_agentic_review(
                 break
 
         if final_review is None:
-            if messages[-1]["role"] != "user":
+            if messages[-1]["role"] != "user" or exploration_cut_off:
                 messages.append({"role": "user", "content": FINALIZE_PROMPT})
             remaining_final = max(30.0, deadline - clock())
             try:
