@@ -50,22 +50,27 @@ class TailnetAccess:
         await self.app(scope, receive, send)
 
     async def monitor(self, server):
-        while not server.should_exit:
-            try:
+        try:
+            while not server.should_exit:
                 current = await asyncio.to_thread(network)
-                if current.local != self.net.local:
+                if (current.local.id, current.local.host) != (
+                    self.net.local.id,
+                    self.net.local.host,
+                ):
                     raise TailnetError("Tailscale device changed")
-            except TailnetError:
-                if server.should_exit:
-                    return
-                self.lost = True
-                self.expires = 0
-                server.should_exit = True
-                print("Tailscale disconnected or changed. Restart hosting.", flush=True)
+                self.net = current
+                self.expires = time.monotonic() + self.EXPIRE_SECONDS
+                await asyncio.sleep(self.REFRESH_SECONDS)
+        except Exception as error:
+            if server.should_exit:
                 return
-            self.net = current
-            self.expires = time.monotonic() + self.EXPIRE_SECONDS
-            await asyncio.sleep(self.REFRESH_SECONDS)
+            self.lost = True
+            self.expires = 0
+            server.should_exit = True
+            reason = (
+                "disconnected or changed" if isinstance(error, TailnetError) else "monitor failed"
+            )
+            print(f"Tailscale {reason}. Restart hosting.", flush=True)
 
 
 def run_host(args) -> int:

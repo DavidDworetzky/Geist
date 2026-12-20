@@ -333,12 +333,22 @@ def pair(target: Confirm):
     return {"status": "paired", "model": model["id"], "provider": "geist-host-" + fingerprint}
 
 
+def _saved_identity(peer: dict) -> str | None:
+    if "tailscale" not in peer:
+        return None
+    identity = peer["tailscale"]
+    if not isinstance(identity, str) or not re.fullmatch("[a-f0-9]{64}", identity):
+        raise ValueError("Invalid saved Tailscale identity. Inspect the host again.")
+    return identity
+
+
 def create_paired_agent(fingerprint, agent_context, model, generation_config) -> OnlineAgent:
     from agents.online_agent import OnlineAgent
 
     peer = json.loads(record_path(fingerprint).read_text())
     if peer["model"] != model:
         raise ValueError("Host model changed; select the model again")
+    identity = _saved_identity(peer)
     base_url = peer["base"] + "/v1"
     agent = OnlineAgent(
         agent_context,
@@ -351,10 +361,11 @@ def create_paired_agent(fingerprint, agent_context, model, generation_config) ->
         max_retries=1,
     )
     agent.client.close()
-    if "tailscale" in peer:
-        if not re.fullmatch("[a-f0-9]{64}", str(peer["tailscale"])):
-            raise ValueError("Invalid saved Tailscale identity. Inspect the host again.")
-        agent.client = transport(peer["cert"], base_url=base_url, identity=peer["tailscale"])
+    if identity is not None:
+        try:
+            agent.client = transport(peer["cert"], base_url=base_url, identity=identity)
+        except _TailnetConnectionError as error:
+            raise ValueError(str(error)) from None
     else:
         agent.client = transport(peer["cert"], base_url=base_url)
     return agent
@@ -375,6 +386,7 @@ def paired_models():
                     and isinstance(record["tools"], bool)
                 ):
                     raise ValueError
+                identity = _saved_identity(record)
             except (OSError, ValueError, TypeError, KeyError):
                 logging.getLogger(__name__).warning(
                     "Skipping unreadable inference peer %s", path.name
@@ -388,7 +400,7 @@ def paired_models():
                     "provider": provider,
                     "name": record["model"]
                     + " · "
-                    + ("Tailscale · " if "tailscale" in record else "")
+                    + ("Tailscale · " if identity is not None else "")
                     + record["base"].removeprefix("https://"),
                     "context_window": None,
                     "max_output_tokens": None,

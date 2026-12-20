@@ -28,6 +28,16 @@ test('selects a Tailscale peer without LAN discovery and binds confirmation to i
     body: JSON.stringify({ host: '100.64.0.2', port: 8443, tailscale: true, fingerprint, identity: 'id' }),
   }));
   expect(screen.queryByText('Find servers')).toBeNull();
+  fireEvent.change(screen.getByLabelText('Port'), { target: { value: '9000' } });
+  expect(screen.queryByText('Confirm pairing')).toBeNull();
+  expect(screen.queryByText(/Approve client code/)).toBeNull();
+  responses.inspect = { fingerprint, identity: 'other-port' };
+  fireEvent.click(screen.getByText('Inspect host'));
+  fireEvent.click(await screen.findByText('Confirm pairing'));
+  await screen.findByText(/Approve client code/);
+  expect(mock).toHaveBeenLastCalledWith('/api/v1/inference-hosts/pair', expect.objectContaining({
+    body: JSON.stringify({ host: '100.64.0.2', port: 9000, tailscale: true, fingerprint, identity: 'other-port' }),
+  }));
 });
 
 test('requires fingerprint inspection and host approval before remote selection', async () => {

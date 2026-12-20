@@ -93,6 +93,50 @@ def test_discovery_and_pinned_identity(status, monkeypatch):
         client.pair(client.Confirm(**target.model_dump(), **inspected))
 
 
+@pytest.mark.parametrize("identity", [None, "invalid", 10**63])
+def test_invalid_saved_identity_is_not_offered_or_loaded(tmp_path, monkeypatch, identity):
+    monkeypatch.setattr(client, "default_data_dir", lambda: tmp_path)
+    fingerprint = "a" * 64
+    path = client.record_path(fingerprint)
+    path.parent.mkdir()
+    record = {"model": "demo", "base": "https://100.64.1.2:8443", "tools": False}
+    path.write_text(json.dumps({**record, "tailscale": identity}))
+    assert not list(client.paired_models())
+    with pytest.raises(ValueError, match="Invalid saved Tailscale identity"):
+        client.create_paired_agent(fingerprint, None, "demo", {})
+
+
+def test_offline_paired_agent_reports_configuration_error(status, tmp_path, monkeypatch):
+    monkeypatch.setattr(client, "default_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(client.ssl.SSLContext, "load_verify_locations", lambda *a, **kw: None)
+    fingerprint = "a" * 64
+    path = client.record_path(fingerprint)
+    path.parent.mkdir()
+    path.write_text(
+        json.dumps(
+            {
+                "model": "demo",
+                "base": "https://100.64.1.2:8443",
+                "tools": False,
+                "cert": "test",
+                "token": "test",
+                "tailscale": "b" * 64,
+            }
+        )
+    )
+    status["BackendState"] = "Stopped"
+    assert len(list(client.paired_models())) == 1
+    with pytest.raises(ValueError, match="Connect to Tailscale"):
+        client.create_paired_agent(fingerprint, None, "demo", {})
+
+
+@pytest.mark.parametrize("address", ["100.100.0.5", "100.100.100.5", "100.100.100.100"])
+def test_reserved_ranges_are_not_discoverable(status, address):
+    # https://tailscale.com/docs/reference/reserved-ip-addresses
+    status["Peer"]["p"]["TailscaleIPs"] = [address]
+    assert ts.network().peers == ()
+
+
 def test_reject_unverified_devices(status):
     for host in (
         "localhost",
@@ -148,6 +192,7 @@ async def test_slow_refresh_has_headroom_and_stale_peers_expire(status, monkeypa
     now = 0.0
     monkeypatch.setattr(console, "time", SimpleNamespace(monotonic=lambda: now))
     gate = TailnetAccess(FastAPI(), ts.network())
+    status["Self"]["DNSName"] = "renamed.test.ts.net."
     server = SimpleNamespace(should_exit=False)
     remaining = []
 
@@ -164,6 +209,7 @@ async def test_slow_refresh_has_headroom_and_stale_peers_expire(status, monkeypa
 
     monkeypatch.setattr(console, "asyncio", SimpleNamespace(to_thread=slow_lookup, sleep=sleep))
     await gate.monitor(server)
+    assert not gate.lost and gate.net.local.name == "renamed.test.ts.net"
     assert min(remaining) >= 2
     assert gate.expires == pytest.approx(now - gate.REFRESH_SECONDS + 10)
     now = gate.expires
@@ -172,16 +218,18 @@ async def test_slow_refresh_has_headroom_and_stale_peers_expire(status, monkeypa
         assert (await session.get("/")).status_code == 403
 
 
-@pytest.mark.parametrize(("disconnect", "expected"), [(False, 0), (True, 1)])
-def test_host_exit_status(tmp_path, monkeypatch, disconnect, expected):
+@pytest.mark.parametrize(
+    "failure", [None, ts.TailnetError("offline"), RuntimeError("lookup failed")]
+)
+def test_host_exit_status(tmp_path, monkeypatch, failure):
     address = ipaddress.ip_address("127.0.0.1")
     net = ts.Tailnet(ts.Device("self", str(address), "home"), ())
-    monkeypatch.setattr(console, "network", Mock(side_effect=[net, ts.TailnetError("offline")]))
+    monkeypatch.setattr(console, "network", Mock(side_effect=[net, failure]))
     monkeypatch.setattr(console, "ensure_identity", lambda path: (path / "test.pem", "test"))
     monkeypatch.setattr(console, "InferenceModel", Mock())
 
     async def serve_until_exit(server, listener, ready):
-        if not disconnect:
+        if failure is None:
             server.should_exit = True
         async with asyncio.timeout(5):
             while not server.should_exit:
@@ -197,4 +245,4 @@ def test_host_exit_status(tmp_path, monkeypatch, disconnect, expected):
         llama_device=None,
         allow_system_ram=False,
     )
-    assert console.serve(args, address, tmp_path) == expected
+    assert console.serve(args, address, tmp_path) == (1 if failure else 0)
