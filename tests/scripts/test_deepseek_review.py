@@ -1740,6 +1740,100 @@ def test_main_uses_deepseek_defaults_and_ignores_legacy_qwen_env_var() -> None:
     )
 
 
+def test_cap_findings_per_severity_keeps_the_first_three_at_each_severity() -> None:
+    findings = [finding(title=f"high {index}") for index in range(5)] + [
+        finding(severity="low", title="low 0"),
+        finding(severity="low", title="low 1"),
+    ]
+
+    kept, dropped = deepseek.cap_findings_per_severity(findings)
+
+    assert [item.title for item in kept] == ["high 0", "high 1", "high 2", "low 0", "low 1"]
+    assert dropped == {"high": 2}
+    assert deepseek.cap_findings_per_severity([]) == ([], {})
+
+
+def test_format_review_body_notes_findings_dropped_by_the_severity_cap() -> None:
+    outcome = deepseek.ReviewOutcome(
+        summary="s", findings=[], commentable_lines={}, reviewed_paths=[], skipped=[], unreviewed=[]
+    )
+    options: dict[str, Any] = {"model": "m", "reasoning_effort": "high", "head_sha": "abc"}
+
+    body = deepseek.format_review_body(
+        outcome, inline=[finding()], general=[], over_cap={"low": 1, "critical": 4}, **options
+    )
+    uncapped = deepseek.format_review_body(outcome, inline=[finding()], general=[], **options)
+
+    assert "**Findings:** 1 high (1 inline).\n\n" in body
+    assert "_Not posted (over the 3-per-severity cap): 4 critical, 1 low._" in body
+    assert "Not posted" not in uncapped
+
+
+def test_main_posts_at_most_three_findings_per_severity() -> None:
+    def raw(severity: str, category: str, line: int, title: str) -> dict[str, Any]:
+        return {
+            "severity": severity,
+            "category": category,
+            "path": "app/a.py",
+            "line": line,
+            "title": title,
+            "detail": "d",
+        }
+
+    raw_findings = [raw("medium", "correctness", 11, f"medium {index}") for index in range(5)]
+    raw_findings.append(raw("low", "tests", 0, "low 0"))
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        event_path = Path(tmp_dir) / "event.json"
+        event_path.write_text(
+            json.dumps(
+                {
+                    "repository": {"full_name": "o/r"},
+                    "pull_request": {"number": 12, "draft": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        github = mock.Mock()
+        github.request.side_effect = [
+            {
+                "number": 12,
+                "title": "t",
+                "body": "",
+                "base": {"ref": "main"},
+                "head": {"ref": "b", "sha": "abcdef1234567890"},
+            },
+            None,
+        ]
+        github.paginate.return_value = [changed_file("app/a.py", status="added")]
+        environment = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_TOKEN": "gh-token",
+            "OPENROUTER_API_KEY": "or-key",
+        }
+        with (
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(deepseek, "GitHubClient", return_value=github),
+            mock.patch.object(
+                deepseek,
+                "request_review",
+                return_value=({"summary": "ok", "findings": raw_findings}, {"cost": 0.001}),
+            ),
+        ):
+            assert deepseek.main() == 0
+
+    method, path, payload = github.request.call_args.args
+    assert (method, path) == ("POST", "/repos/o/r/pulls/12/reviews")
+    assert [comment["body"].split("\n")[0] for comment in payload["comments"]] == [
+        f"**Medium · correctness:** medium {index}" for index in range(3)
+    ]
+    body = payload["body"]
+    assert "**Findings:** 3 medium, 1 low (3 inline)." in body
+    assert "_Not posted (over the 3-per-severity cap): 2 medium._" in body
+    assert "medium 3" not in body and "medium 4" not in body
+    assert "4. **Low · tests:** low 0 — `app/a.py` · not attached to a diff line" in body
+
+
 def test_main_respects_deepseek_env_var_overrides() -> None:
     with tempfile.TemporaryDirectory() as tmp_dir:
         event_path = Path(tmp_dir) / "event.json"

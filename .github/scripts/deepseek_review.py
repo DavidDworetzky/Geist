@@ -52,6 +52,7 @@ MAX_LISTED_OMISSIONS = 50
 MAX_OUTPUT_TOKENS = 40_000
 MAX_AGENT_TURN_OUTPUT_TOKENS = 16_000
 MAX_FINDINGS = 20
+MAX_FINDINGS_PER_SEVERITY = 3
 MAX_INLINE_COMMENTS = 12
 MAX_FINDING_CHARS = 4_000
 # The summary repeats inline findings in full elsewhere, so it keeps a shorter copy.
@@ -209,6 +210,8 @@ shown in that file's diff (an added or context line). Use 0 when the finding is 
 tied to one changed line.
 - Order findings from most to least severe. Merge duplicates: report a repeated \
 pattern once and name the other locations.
+- Only the first 3 findings at each severity are posted, so \
+list the most important first within a severity.
 - Do not report style preferences, formatting, naming taste, or issues a linter or \
 type checker would catch unless they hide a bug.
 - Do not praise the change, restate the diff, or pad the review. If there are no \
@@ -2060,6 +2063,22 @@ def normalize_findings(raw_findings: list[Any]) -> list[Finding]:
     return findings[:MAX_FINDINGS]
 
 
+def cap_findings_per_severity(
+    findings: list[Finding], limit: int = MAX_FINDINGS_PER_SEVERITY
+) -> tuple[list[Finding], dict[str, int]]:
+    """Keep the first `limit` findings at each severity; return them and the dropped counts."""
+    kept: list[Finding] = []
+    dropped: dict[str, int] = {}
+    seen: dict[str, int] = {}
+    for finding in findings:
+        seen[finding.severity] = seen.get(finding.severity, 0) + 1
+        if seen[finding.severity] <= limit:
+            kept.append(finding)
+        else:
+            dropped[finding.severity] = dropped.get(finding.severity, 0) + 1
+    return kept, dropped
+
+
 def _classify_agentic_files(
     files: list[dict[str, Any]], repo: BareGitRepo
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]], dict[str, frozenset[int]]]:
@@ -2617,6 +2636,7 @@ def format_review_body(
     model: str,
     reasoning_effort: str,
     head_sha: str,
+    over_cap: dict[str, int] | None = None,
 ) -> str:
     findings = inline + general
     tally = (
@@ -2625,6 +2645,17 @@ def format_review_body(
         else "**Findings:** none."
     )
     header = ["### DeepSeek review", "", outcome.summary, "", tally]
+    if over_cap:
+        dropped = ", ".join(
+            f"{over_cap[severity]} {severity}" for severity in SEVERITIES if over_cap.get(severity)
+        )
+        header.extend(
+            [
+                "",
+                f"_Not posted (over the {MAX_FINDINGS_PER_SEVERITY}-per-severity cap): "
+                f"{dropped}._",
+            ]
+        )
     scope = [
         f"- Model `{model}` with reasoning effort `{reasoning_effort}` reviewed "
         f"{len(outcome.reviewed_paths)} file(s) at `{head_sha[:12]}`.",
@@ -2886,16 +2917,16 @@ def main() -> int:
     print(f"::notice title=DeepSeek review usage::{usage_line}")
     write_step_summary(usage_line)
 
-    inline, general = split_findings(outcome.findings, outcome.commentable_lines)
+    findings, over_cap = cap_findings_per_severity(outcome.findings)
+    inline, general = split_findings(findings, outcome.commentable_lines)
     format_options: dict[str, Any] = {
         "model": model,
         "reasoning_effort": reasoning_effort,
         "head_sha": head_sha,
+        "over_cap": over_cap,
     }
     body = format_review_body(outcome, inline=inline, general=general, **format_options)
-    fallback_body = format_review_body(
-        outcome, inline=[], general=outcome.findings, **format_options
-    )
+    fallback_body = format_review_body(outcome, inline=[], general=findings, **format_options)
     publish_review(github, repository, pull_number, head_sha, body, inline, fallback_body)
     return 0
 
