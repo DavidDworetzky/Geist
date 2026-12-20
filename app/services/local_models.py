@@ -713,6 +713,7 @@ class LocalModelManager:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="geist-model")
         self._futures: dict[str, Future[Path]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._verifying: set[str] = set()
         self._verified_files: dict[str, tuple[int, int, str]] = {}
         self._downloader = downloader
         self._artifact_support = artifact_support or local_artifact_supported
@@ -885,6 +886,9 @@ class LocalModelManager:
                 self._mark_not_installed(state, artifact)
             else:
                 state.update(path=str(target), error=None)
+            return state
+        if artifact.id in self._verifying:
+            # An explicit download is already checking this untracked snapshot.
             return state
         if self._artifact_exists(artifact, target) and state.get("status") != "installed":
             try:
@@ -1210,6 +1214,8 @@ class LocalModelManager:
 
     def request_download(self, artifact_id: str) -> dict[str, Any]:
         with self._lock:
+            if artifact_id in self._verifying:
+                raise RuntimeError("Wait for model verification to finish")
             artifact = self.get_artifact(artifact_id)
             self._require_supported(artifact)
             state = self._state_for_locked(artifact)
@@ -1381,24 +1387,58 @@ class LocalModelManager:
                 temporary.unlink(missing_ok=True)
             raise
 
+    def _verify_existing_encoder(self, artifact: LocalModelArtifact, target: Path) -> Path:
+        with self._lock:
+            if artifact.id in self._verifying:
+                raise RuntimeError("Wait for model verification to finish")
+            self._verifying.add(artifact.id)
+        try:
+            self._verify_snapshot(artifact, target)
+            size = self._payload_size(target)
+            with self._lock:
+                state = self._states.setdefault(artifact.id, {})
+                state.update(
+                    status="installed",
+                    path=str(target),
+                    error=None,
+                    sha256=None,
+                    bytes_downloaded=size,
+                    total_bytes=size,
+                    progress_unit="bytes",
+                    progress_completed=size,
+                    progress_total=size,
+                )
+                self._save_index_locked()
+            return target
+        except (OSError, ValueError):
+            with self._lock:
+                self._mark_not_installed(self._states.setdefault(artifact.id, {}), artifact)
+                self._save_index_locked()
+            raise
+        finally:
+            with self._lock:
+                self._verifying.discard(artifact.id)
+
     def _download_snapshot_artifact(self, artifact: LocalModelArtifact) -> Path:
         target = self._artifact_path(artifact)
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
         temporary = self._partial_path(artifact)
         temporary.mkdir(parents=True, exist_ok=True)
         if artifact.validation_profile == "history_e5":
-            history_encoder.verify_layout(temporary)
+            if target.is_dir():
+                return self._verify_existing_encoder(artifact, target)
+            try:
+                history_encoder.prepare_download(temporary)
+            except history_encoder.EncoderUnavailableError as error:
+                with self._lock:
+                    state = self._state_for_locked(artifact)
+                    state.update(status="failed", error=str(error))
+                    self._save_index_locked()
+                raise
         partial_size = self._payload_size(temporary)
         with self._lock:
             state = self._state_for_locked(artifact)
             if state.get("status") == "installed" and target.is_dir():
-                if artifact.validation_profile == "history_e5":
-                    try:
-                        self._verify_snapshot(artifact, target)
-                    except (OSError, ValueError):
-                        self._mark_not_installed(state, artifact)
-                        self._save_index_locked()
-                        raise
                 return target
             state.update(
                 status="downloading",
@@ -1680,6 +1720,8 @@ class LocalModelManager:
         """Remove managed weights without following paths outside the model store."""
 
         with self._lock:
+            if artifact_id in self._verifying:
+                raise RuntimeError("Wait for model verification to finish")
             artifact = self.get_artifact(artifact_id)
             state = self._state_for_locked(artifact)
             if state.get("status") in {"queued", "downloading"}:

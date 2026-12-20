@@ -34,7 +34,10 @@ geist history-encoder remove
   (487,725,595 bytes plus local metadata) through the existing model manager
   with Hub authentication disabled. It uses the manager's capacity check,
   staging directory and completion manifest. A failed verification prevents
-  publication. Rerun the command after an interrupted download.
+  publication. Rerun the command after an interrupted download. The retry
+  keeps the Hub cache and discards incomplete files named after pinned inputs.
+  If unexpected files prevent a retry, inspect the partial download before
+  using `geist history-encoder remove` to clear the model and staging area.
 - `check` uses a fixed, synthetic query. Success reports 384 dimensions.
   Missing files, a missing runtime, invalid output or a load failure result
   in a nonzero exit. The command never prints an embedding or a transcript.

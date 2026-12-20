@@ -209,6 +209,84 @@ def test_local_only_loader_rejects_token_overflow_before_inference(snapshot, mon
         encoder.HistoryEncoder(snapshot).encode(["long text"], "passage")
 
 
+@pytest.mark.parametrize("recover", [False, True])
+def test_download_digest_does_not_block_inventory(snapshot, monkeypatch, recover):
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(snapshot / "home"))
+    store = models.history_encoder_store()
+    artifact = models.HISTORY_ENCODER
+    target = store._artifact_path(artifact)
+    target.mkdir(parents=True)
+    for name in encoder.FILES:
+        (target / name).write_bytes((snapshot / name).read_bytes())
+    store._write_directory_manifest(artifact, target)
+    if not recover:
+        assert store.status(artifact.id)["status"] == "installed"
+    entered, release = Event(), Event()
+    calls = []
+    verify = encoder.verify_files
+
+    def pause(path, *, digests=True):
+        if digests:
+            calls.append(path)
+            entered.set()
+            assert release.wait(5)
+        verify(path, digests=digests)
+
+    monkeypatch.setattr(encoder, "verify_files", pause)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            download = pool.submit(store.download_artifact, artifact.id)
+            try:
+                assert entered.wait(2)
+                status = pool.submit(store.status, artifact.id).result(timeout=2)
+                assert status["status"] == ("not_installed" if recover else "installed")
+                assert len(pool.submit(store.list_artifacts).result(timeout=2)) == 1
+                with pytest.raises(RuntimeError, match="verification"):
+                    store.remove_artifact(artifact.id)
+            finally:
+                release.set()
+            assert download.result(timeout=2) == target
+        assert store.status(artifact.id)["status"] == "installed"
+        assert calls == [target]
+    finally:
+        store.shutdown()
+
+
+def test_cli_partial_download_retry_and_invalid_layout(snapshot, monkeypatch, capsys):
+    import huggingface_hub
+
+    home = snapshot / "home"
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(home))
+    store = models.history_encoder_store()
+    partial = store._partial_path(models.HISTORY_ENCODER)
+    store.shutdown()
+    partial.mkdir(parents=True)
+    stray = partial / "private-name"
+    stray.write_bytes(b"unknown")
+    leftover = partial / "model.safetensors.incomplete"
+    leftover.write_bytes(b"partial")
+    cache = partial / ".cache"
+    cache.mkdir()
+    marker = cache / "resume"
+    marker.write_bytes(b"keep")
+
+    def fetch(**kwargs):
+        assert Path(kwargs["local_dir"]) == partial
+        assert marker.read_bytes() == b"keep"
+        assert not leftover.exists()
+        for name in encoder.FILES:
+            (partial / name).write_bytes((snapshot / name).read_bytes())
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fetch)
+    assert cli.main(["history-encoder", "download"]) == 1
+    error = capsys.readouterr().err
+    assert "partial download" in error and str(home) not in error and "private-name" not in error
+    assert stray.exists() and leftover.exists()
+    stray.unlink()
+    assert cli.main(["history-encoder", "download"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "installed"
+
+
 def test_cli_lifecycle_only_download_fetches(snapshot, tmp_path, monkeypatch, capsys):
     import huggingface_hub
 
@@ -264,7 +342,15 @@ def test_cli_lifecycle_only_download_fetches(snapshot, tmp_path, monkeypatch, ca
     assert invoke("remove")["status"] == "not_installed"
     assert not weights.exists()
     assert len(requests) == 1
-    assert not (home / "index.json").exists()
+    assert list(home.rglob("index.json")) == [index]
+    default = models.LocalModelManager()
+    try:
+        assert default.index_path == home / "index.json"
+        assert not default.index_path.exists()
+        with pytest.raises(KeyError):
+            default.get_artifact(models.HISTORY_ENCODER.id)
+    finally:
+        default.shutdown()
     assert (snapshot / "model.safetensors").exists()
 
 

@@ -64,11 +64,13 @@ def _check(cancel: Event | None) -> None:
         raise CancelledError
 
 
-def verify_layout(directory: Path) -> None:
+def verify_layout(directory: Path, *, staging: bool = False) -> None:
     """Check the top level before using a staging directory or reading a managed manifest."""
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("Missing local encoder directory")
     allowed = {*FILES, ".cache", ".geist-artifact.json"}
+    if staging:
+        allowed.update(f"{name}.incomplete" for name in FILES)
     for item in directory.iterdir():
         if item.is_symlink() or item.name not in allowed:
             raise ValueError("Unexpected file in local encoder snapshot")
@@ -77,6 +79,18 @@ def verify_layout(directory: Path) -> None:
                 raise ValueError("Invalid local encoder cache directory")
         elif not item.is_file():
             raise ValueError("Invalid local encoder file")
+
+
+def prepare_download(directory: Path) -> None:
+    """Keep the Hub cache and discard only recognized, regular partial inputs."""
+    try:
+        verify_layout(directory, staging=True)
+        for name in FILES:
+            (directory / f"{name}.incomplete").unlink(missing_ok=True)
+    except (OSError, ValueError):
+        raise EncoderUnavailableError(
+            "Invalid encoder partial download. Run 'geist history-encoder remove' and retry."
+        ) from None
 
 
 def verify_files(directory: Path, cancel: Event | None = None, *, digests: bool = True) -> None:
