@@ -672,7 +672,7 @@ def test_semantic_scope_and_source_binding(database, tmp_path, encoder):
     for role, name in enumerate(("user", "ai")):
         offset = role * semantic._RECORD_SIZE
         source = bytes.fromhex(
-            search._source_id(ChatSession(user_id=1, chat_session_id=1), turn, 0, name)
+            search.message_source_id(ChatSession(user_id=1, chat_session_id=1), turn, 0, name)
         )
         assert source not in disk
         assert semantic._HEADER.unpack_from(records, offset) == (

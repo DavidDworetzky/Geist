@@ -1116,3 +1116,36 @@ def test_snapshot_downloader_pins_revision_and_reports_file_progress(
     assert captured["token"] == "secret"
     assert captured["allow_patterns"] == list(artifact.allow_patterns or ())
     assert captured["max_workers"] == 1
+
+
+def test_snapshot_downloader_prefers_credential_store_token_over_env(
+    tmp_path, managers, monkeypatch
+):
+    from app.services.provider_credentials import ProviderCredentialService
+
+    artifact = _mlx_artifact()
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+    captured = {}
+
+    def snapshot_download(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "env-token")
+    monkeypatch.setenv("HF_TOKEN", "env-fallback")
+    monkeypatch.setattr(
+        ProviderCredentialService,
+        "resolve_hugging_face_token",
+        staticmethod(lambda **_kwargs: "vault-token"),
+    )
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+
+    manager._download_hugging_face_snapshot(
+        artifact, tmp_path / "snapshot", lambda _n, _total: None
+    )
+
+    assert captured["token"] == "vault-token"

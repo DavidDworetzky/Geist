@@ -136,19 +136,28 @@ def corpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
 
 
 def _messages() -> dict[Source, str]:
-    messages = {}
     with search.SessionLocal() as session:
         rows = search._recall_rows(session, 1, DESTINATION).filter_by(local_only_taint=False)
-        for row in rows.order_by(ChatSession.chat_session_id):
-            for i, turn in enumerate(json.loads(row.chat_history)):
-                for role in ("user", "ai"):
-                    ref = Source(row.chat_session_id, role, search._source_id(row, turn, i, role))
-                    messages[ref] = turn[role]
-    assert [(ref.chat, ref.role, text) for ref, text in messages.items()] == [
-        (chat, role, text)
+        eligible = [
+            (row.chat_session_id, i, role, turn[role])
+            for row in rows.order_by(ChatSession.chat_session_id)
+            for i, turn in enumerate(json.loads(row.chat_history))
+            for role in ("user", "ai")
+        ]
+    assert eligible == [
+        (chat, 0, role, text)
         for chat, pair in enumerate(CHATS, 1)
         for role, text in zip(("user", "ai"), pair, strict=True)
     ]
+    # Obtain real citation identities for the unique fixture messages before timing retrieval.
+    messages = {}
+    for chat, index, role, text in eligible:
+        params = RecallParams(query=text, match="phrase")
+        page = search.search_for_recall(1, DESTINATION, params, collect_evidence=True)
+        assert not page.truncated and page.before_chat_id is None
+        (hit,) = page.matches
+        assert (hit.chat_id, hit.turn_index, hit.role) == (chat, index, role)
+        messages[Source(hit.chat_id, hit.role, hit.source_id)] = text
     return messages
 
 

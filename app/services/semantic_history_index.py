@@ -13,9 +13,9 @@ from sqlalchemy import Engine
 
 from app.security import crypto, storage_key
 from app.services import history_encoder as e5
-from app.services.conversation_search import ROLES, message_source_id
 from app.services.embedding_service import pack_vector, unpack_vector
 from app.services.history_index import Cache, Progress, maintain_index
+from app.services.recall_ranking import ROLES, message_source_id
 
 
 VERSION = 1

@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Iterator
 from concurrent.futures import CancelledError
 from datetime import UTC, datetime
 from threading import Event
-from typing import Literal
 
 from pydantic import ValidationError
 from sqlalchemy import false
@@ -31,9 +29,10 @@ from app.schemas.conversation_search import (
     SearchParams,
     SourceLocation,
 )
-from app.services import history_index
+from app.services import history_index, recall_ranking
 from app.services.privacy_policy import get_workspace_privacy_mode
 from app.services.recall_ranking import (
+    ROLES,
     Candidate,
     preferred_occurrence,
     ranked_evidence,
@@ -43,7 +42,6 @@ from app.services.recall_ranking import (
 
 PAGE_SIZE = 32
 EVIDENCE_CHAT_LIMIT = 4 * PAGE_SIZE
-ROLES: tuple[Literal["user", "ai"], ...] = ("user", "ai")
 
 
 def _recall_rows(
@@ -75,7 +73,7 @@ def _recall_rows(
     return rows.filter(false())
 
 
-def _history(row: ChatSession) -> list:
+def conversation_history(row: ChatSession) -> list:
     try:
         history = json.loads(row.chat_history or "[]")
     except (TypeError, ValueError, RecursionError):
@@ -83,7 +81,7 @@ def _history(row: ChatSession) -> list:
     return history if isinstance(history, list) else []
 
 
-def _timestamp(turn: dict) -> datetime | None:
+def message_timestamp(turn: dict) -> datetime | None:
     try:
         value = datetime.fromisoformat(turn["timestamp"])
         return value.astimezone(UTC) if value.tzinfo else None
@@ -91,26 +89,8 @@ def _timestamp(turn: dict) -> datetime | None:
         return None
 
 
-def _source_id(row: ChatSession, turn: dict, index: int, role: str) -> str:
-    return message_source_id(row.user_id, row.chat_session_id, turn, index, role)
-
-
-def message_source_id(
-    workspace: int | None, chat: int | None, turn: dict, index: int, role: str
-) -> str:
-    turn_id = turn.get("turn_id")
-    identity = turn_id if isinstance(turn_id, str) and turn_id else index
-    # Bind legacy positions to the original pair as adjacent turns may repeat a reply.
-    fields = [
-        workspace,
-        chat,
-        identity,
-        role,
-        turn.get("timestamp"),
-        turn.get("user"),
-        turn.get("ai"),
-    ]
-    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+def message_source_id(row: ChatSession, turn: dict, index: int, role: str) -> str:
+    return recall_ranking.message_source_id(row.user_id, row.chat_session_id, turn, index, role)
 
 
 def _check_cancelled(cancellation: Event | None) -> None:
@@ -152,7 +132,7 @@ def _message_hits(
         turn = history[index]
         if not isinstance(turn, dict):
             continue
-        timestamp = _timestamp(turn)
+        timestamp = message_timestamp(turn)
         if params.date_from and (not timestamp or timestamp.date() < params.date_from):
             continue
         if params.date_to and (not timestamp or timestamp.date() > params.date_to):
@@ -189,7 +169,7 @@ def _message_hits(
                     snippet=("…" if start else "")
                     + message[start:end]
                     + ("…" if end < len(message) else ""),
-                    source_id=_source_id(row, turn, index, role),
+                    source_id=message_source_id(row, turn, index, role),
                     timestamp=timestamp,
                     local_only=bool(row.local_only_taint),
                 ),
@@ -224,7 +204,9 @@ def _scan(
             _check_cancelled(cancellation)
             scanned += 1
             last_id = row.chat_session_id
-            yield from _message_hits(row, _history(row), params, phrase, terms, cancellation)
+            yield from _message_hits(
+                row, conversation_history(row), params, phrase, terms, cancellation
+            )
 
     resume_at = None
     if isinstance(params, RecallParams):
@@ -362,13 +344,13 @@ def resolve_recall_source(
         if row is None:
             return None
         location = None
-        for index, turn in enumerate(_history(row)):
+        for index, turn in enumerate(conversation_history(row)):
             if not isinstance(turn, dict):
                 continue
             for role in ROLES:
                 if (
                     isinstance(turn.get(role), str)
-                    and _source_id(row, turn, index, role) == source_id
+                    and message_source_id(row, turn, index, role) == source_id
                 ):
                     if location is not None:
                         return None
@@ -386,7 +368,7 @@ def _saved_citation(
 ) -> tuple[CitationReference, RecallParams] | None:
     turns = [
         turn
-        for turn in _history(destination)
+        for turn in conversation_history(destination)
         if isinstance(turn, dict) and turn.get("run_id") == request.run_id
     ]
     if len(turns) != 1 or turns[0].get("status") != "completed":
@@ -428,7 +410,7 @@ def resolve_citation(workspace_id: int, request: CitationRequest) -> CitationPre
         source = rows.filter_by(chat_session_id=ref.chat_id, local_only_taint=False).one_or_none()
         if source is None:
             return None
-        history = _history(source)
+        history = conversation_history(source)
         phrase, terms = _patterns(query)
         result = None
         for candidate in _message_hits(source, history, query, phrase, terms, None):

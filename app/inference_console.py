@@ -21,19 +21,26 @@ from app.inference_pairing import (
     ensure_identity,
     ensure_private_dir,
 )
-from app.inference_tailscale import Tailnet, TailnetError, network
+from app.inference_tailscale import Tailnet, TailnetError, TailnetLookupError, network
 from app.runtime_config import default_data_dir
 
 
 class TailnetAccess:
     """Gate every HTTP request using the socket peer, including keep-alive requests."""
 
+    REFRESH_SECONDS = 2
+    EXPIRE_SECONDS = 10
+
     def __init__(self, app, net: Tailnet):
         self.app = app
         self.net = net
-        self.expires = time.monotonic() + 10
+        self.expires = time.monotonic() + self.EXPIRE_SECONDS
+        self.lost = False
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
         if scope["type"] == "http":
             client = scope.get("client")
             if (
@@ -46,19 +53,33 @@ class TailnetAccess:
         await self.app(scope, receive, send)
 
     async def monitor(self, server):
-        while not server.should_exit:
-            try:
-                current = await asyncio.to_thread(network)
-                if current.local != self.net.local:
+        try:
+            while not server.should_exit:
+                try:
+                    current = await asyncio.to_thread(network)
+                except TailnetLookupError:
+                    self.expires = 0
+                    if server.should_exit:
+                        return
+                    current = await asyncio.to_thread(network)
+                if (current.local.id, current.local.host) != (
+                    self.net.local.id,
+                    self.net.local.host,
+                ):
                     raise TailnetError("Tailscale device changed")
-            except TailnetError:
-                self.expires = 0
-                server.should_exit = True
-                print("Tailscale disconnected or changed. Restart hosting.", flush=True)
+                self.net = current
+                self.expires = time.monotonic() + self.EXPIRE_SECONDS
+                await asyncio.sleep(self.REFRESH_SECONDS)
+        except Exception as error:
+            if server.should_exit:
                 return
-            self.net = current
-            self.expires = time.monotonic() + 10
-            await asyncio.sleep(4)
+            self.lost = True
+            self.expires = 0
+            server.should_exit = True
+            reason = (
+                "disconnected or changed" if isinstance(error, TailnetError) else "monitor failed"
+            )
+            print(f"Tailscale {reason}. Restart hosting.", flush=True)
 
 
 def run_host(args) -> int:
@@ -172,7 +193,8 @@ def serve(args, address, directory) -> int:
                         monitor.cancel()
                         await asyncio.gather(monitor, return_exceptions=True)
 
-            return 0 if asyncio.run(run()) else 1
+            started = asyncio.run(run())
+            return 0 if started and not (access and access.lost) else 1
         finally:
             if discovery is not None:
                 discovery.close()
