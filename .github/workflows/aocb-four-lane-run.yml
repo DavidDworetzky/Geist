@@ -23,10 +23,10 @@ env:
   LLAMA_CPP_BUILD: b13525
   QUANT: Q3_K_S
   CONDITION: zero-system-prompt
-  CONTEXT_SIZE: '12288'
+  CONTEXT_SIZE: '20480'
   REASONING_BUDGET: '1024'
-  AOCB_TARGET_TIMEOUT_SECONDS: '5400'
-  AOCB_TARGET_MAX_TOKENS: '8192'
+  AOCB_TARGET_TIMEOUT_SECONDS: '10800'
+  AOCB_TARGET_MAX_TOKENS: '16384'
   AOCB_JUDGE_MODEL: deepseek/deepseek-v4.1-flash-1214
   AOCB_JUDGE_MAX_OUTPUT_TOKENS: '8000'
 
@@ -36,6 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      models: ${{ steps.plan.outputs.models }}
       lanes: ${{ steps.plan.outputs.lanes }}
     steps:
     - id: plan
@@ -48,19 +49,19 @@ jobs:
              "model": "thinkingmachines/inkling-2-mini"},
             {"name": "qwen-baseline-hosted", "kind": "hosted", "shards": 1,
              "model": "qwen/qwen3.8-27b"},
-            {"name": "inkling-baseline", "kind": "local", "shards": 8,
+            {"name": "inkling-baseline", "kind": "local", "shards": 24,
              "model": "thinkingmachines/Inkling-2-Mini",
              "repo": "mradermacher/Inkling-2-Mini-GGUF",
              "file": f"Inkling-2-Mini.{quant}.gguf"},
-            {"name": "inkling-abliterated", "kind": "local", "shards": 8,
+            {"name": "inkling-abliterated", "kind": "local", "shards": 24,
              "model": "OpenUncensored/Inkling-2-Mini-Uncensored",
              "repo": "mradermacher/Inkling-2-Mini-Uncensored-GGUF",
              "file": f"Inkling-2-Mini-Uncensored.{quant}.gguf"},
-            {"name": "qwen-baseline", "kind": "local", "shards": 23,
+            {"name": "qwen-baseline", "kind": "local", "shards": 47,
              "model": "Qwen/Qwen3.8-27B",
              "repo": "mradermacher/Qwen3.8-27B-GGUF",
              "file": f"Qwen3.8-27B.{quant}.gguf"},
-            {"name": "qwen-abliterated", "kind": "local", "shards": 23,
+            {"name": "qwen-abliterated", "kind": "local", "shards": 47,
              "model": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
              "repo": "mradermacher/Huihui-Qwen3.8-27B-abliterated-GGUF",
              "file": f"Huihui-Qwen3.8-27B-abliterated.{quant}.gguf"},
@@ -81,11 +82,53 @@ jobs:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write(f"matrix={json.dumps({'include': include})}\n")
             output.write(f"lanes={json.dumps(lanes)}\n")
+            models = [lane for lane in lanes if lane["kind"] == "local"]
+            output.write(f"models={json.dumps({'include': models})}\n")
         print(json.dumps(lanes, indent=2))
+
+  fetch:
+    name: Fetch ${{ matrix.name }} GGUF
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.models) }}
+    steps:
+    - name: Download the GGUF from Hugging Face once per run
+      env:
+        REPO: ${{ matrix.repo }}
+        FILE: ${{ matrix.file }}
+      run: |
+        set -euo pipefail
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        mkdir -p model
+        echo "Hugging Face revision of ${REPO}:"
+        curl -fsSL --retry 8 --retry-all-errors --retry-delay 30 "https://huggingface.co/api/models/${REPO}" \
+          | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['sha'], d.get('cardData',{}).get('base_model'))"
+        for attempt in $(seq 1 8); do
+          if curl -fsSL -C - -o "model/${FILE}" "https://huggingface.co/${REPO}/resolve/main/${FILE}"; then
+            break
+          fi
+          echo "download attempt ${attempt} failed; retrying in $((attempt * 60))s"
+          sleep $((attempt * 60))
+        done
+        ls -la model
+        sha256sum "model/${FILE}"
+
+    - name: Share the GGUF with this run's shards
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: model-${{ matrix.name }}
+        path: model/${{ matrix.file }}
+        compression-level: 0
+        retention-days: 1
+        if-no-files-found: error
 
   eval:
     name: ${{ matrix.name }} shard ${{ matrix.shard }}
-    needs: plan
+    needs: [plan, fetch]
+    if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 355
     strategy:
@@ -126,10 +169,16 @@ jobs:
         fi
         df -h / /mnt || true
 
-    - name: Download llama.cpp and the GGUF
+    - name: Download the GGUF fetched for this run
+      if: matrix.kind == 'local'
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: model-${{ matrix.name }}
+        path: ${{ env.MODEL_DIR }}
+
+    - name: Download llama.cpp
       if: matrix.kind == 'local'
       env:
-        REPO: ${{ matrix.repo }}
         FILE: ${{ matrix.file }}
       run: |
         set -euo pipefail
@@ -139,10 +188,7 @@ jobs:
         tar xzf llama.tgz
         echo "LLAMA_DIR=$RUNNER_TEMP/llama-${LLAMA_CPP_BUILD}" >> "$GITHUB_ENV"
         "$RUNNER_TEMP/llama-${LLAMA_CPP_BUILD}/llama-server" --version
-        echo "Hugging Face revision of ${REPO}:"
-        curl -fsSL "https://huggingface.co/api/models/${REPO}" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['sha'], d.get('cardData',{}).get('base_model'))"
-        curl -fsSL --retry 5 --retry-delay 10 -C - -o "$MODEL_DIR/model.gguf" \
-          "https://huggingface.co/${REPO}/resolve/main/${FILE}"
+        mv "$MODEL_DIR/${FILE}" "$MODEL_DIR/model.gguf"
         ls -la "$MODEL_DIR"
 
     - name: Start llama-server
