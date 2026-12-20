@@ -188,7 +188,12 @@ def _doctor_command(args: argparse.Namespace) -> int:
 
 
 def _history_encoder_command(args: argparse.Namespace) -> int:
-    from app.services.history_encoder import EncoderUnavailableError, HistoryEncoder, verify_files
+    from app.services.history_encoder import (
+        EncoderUnavailableError,
+        HistoryEncoder,
+        InvalidEncoderFilesError,
+        verify_files,
+    )
 
     try:
         from app.services.local_models import (
@@ -236,11 +241,15 @@ def _history_encoder_command(args: argparse.Namespace) -> int:
         return 130
     except InsufficientStorageError:
         message = "Insufficient storage for the history encoder. Free disk space and retry."
+    except (ValueError, InvalidEncoderFilesError):
+        message = "Invalid encoder files or metadata. Check the model inventory."
+        if store is not None and args.action in {"check", "download"}:
+            message += " To reinstall, run 'geist history-encoder remove' and download again."
     except EncoderUnavailableError as error:
         # Only the provider's fixed diagnostics are safe to expose.
         message = str(error)
-    except (ValueError, KeyError, TypeError):
-        message = "Invalid encoder files or metadata. Remove the snapshot and download again."
+    except (KeyError, TypeError):
+        message = "Could not read encoder state. Check the model inventory and runtime."
     except ImportError:
         message = "Missing encoder dependencies. Check the local-transformers installation."
     except Exception:

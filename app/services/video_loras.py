@@ -1,10 +1,13 @@
 """Device-local adapter library. Only the native worker sees paths."""
 
+import errno
 import hashlib
 import json
+import logging
 import math
 import os
 import re
+import shutil
 import struct
 import tempfile
 import threading
@@ -21,6 +24,11 @@ MAX_FILE = 2 * 1024**3
 MAX_HEADER = 4 * 1024**2
 CHUNK = 4 * 1024**2
 _lock = threading.RLock()
+
+
+def settings_error(local_library: bool) -> str:
+    disable = '{"loras": []}' if local_library else '{"disable_loras": true}'
+    return f"Invalid or unavailable video settings. Check the arguments or use {disable} to disable LoRAs for this render."
 
 
 class Adapter(BaseModel):
@@ -56,7 +64,7 @@ class Library(BaseModel):
         stack = self.defaults if requested is None else Stack(loras=requested)
         known = {e.id for e in self.entries}
         if any(a.id not in known for a in stack.loras):
-            raise ValueError(
+            raise AdapterUnavailableError(
                 "LoRA unavailable. Import the original file again or change the stack."
             )
         return stack.loras
@@ -68,18 +76,57 @@ def directory(workspace: int, model: str) -> Path:
     return default_data_dir() / "media" / "loras" / str(int(workspace)) / model
 
 
-def library(workspace: int, model: str = MODEL) -> Library:
+class AdapterUnavailableError(ValueError):
+    """A selected adapter has been removed since it was selected."""
+
+
+class AdapterTooLargeError(ValueError):
+    """The import exceeds the per-file size limit."""
+
+
+class LibraryUnavailableError(ValueError):
+    pass
+
+
+def library(workspace: int, model: str = MODEL, *, display_only: bool = False) -> Library:
     path = directory(workspace, model) / "library.json"
-    if not path.exists():
+    try:
+        return Library.model_validate_json(path.read_bytes())
+    except FileNotFoundError:
         return Library()
-    return Library.model_validate_json(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Cannot read LoRA library (%s)", type(exc).__name__)
+        if display_only:
+            return Library()
+        raise LibraryUnavailableError(
+            "Cannot read the LoRA library. Check local storage or disable LoRAs."
+        ) from None
 
 
 def save(folder: Path, data: Library) -> None:
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
-        tmp.write(data.model_dump_json().encode())
-    Path(tmp.name).replace(folder / "library.json")
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as tmp:
+            path = Path(tmp.name)
+            tmp.write(data.model_dump_json().encode())
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        path.replace(folder / "library.json")
+        path = None
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
+    if os.name == "posix":
+        # The rename has committed. Some filesystems do not support directory fsync.
+        try:
+            fd = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            logging.getLogger(__name__).warning("LoRA directory sync failed (errno %s)", exc.errno)
 
 
 def set_defaults(workspace: int, model: str, stack: Stack) -> Library:
@@ -96,12 +143,18 @@ def remove(workspace: int, model: str, identifier: str) -> Library:
         data = library(workspace, model)
         entry = next((e for e in data.entries if e.id == identifier), None)
         if entry is None:
-            raise ValueError("Unknown LoRA")
+            raise LookupError("Unknown LoRA")
+        previous = data.model_copy(deep=True)
         data.entries.remove(entry)
         data.defaults.loras = [a for a in data.defaults.loras if a.id != identifier]
         folder = directory(workspace, model)
         save(folder, data)
-        (folder / (entry.id + ".safetensors")).unlink(missing_ok=True)
+        try:
+            (folder / (entry.id + ".safetensors")).unlink(missing_ok=True)
+        except OSError:
+            # A locked adapter must stay discoverable so the operator can retry.
+            save(folder, previous)
+            raise
         return data
 
 
@@ -202,6 +255,15 @@ def import_file(workspace: int, model: str, name: str, source: BinaryIO) -> Libr
     folder.mkdir(exist_ok=True, parents=True, mode=0o700)
     if not re.fullmatch(r"[\w .()+-]{1,80}", name) or not name.strip():
         raise ValueError("Use a short LoRA name with letters, numbers, spaces or punctuation")
+    # Multipart uploads are already spooled. Check the destination before making a second copy.
+    if source.seekable():
+        start = source.tell()
+        remaining = source.seek(0, os.SEEK_END) - start
+        source.seek(start)
+        if remaining > MAX_FILE:
+            raise AdapterTooLargeError("LoRA exceeds 2 GiB")
+        if remaining > shutil.disk_usage(folder).free:
+            raise OSError(errno.ENOSPC, "Insufficient space for the LoRA copy")
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         path = Path(tmp) / "upload"
         size = 0
@@ -210,7 +272,7 @@ def import_file(workspace: int, model: str, name: str, source: BinaryIO) -> Libr
             while block := source.read(CHUNK):
                 size += len(block)
                 if size > MAX_FILE:
-                    raise ValueError("LoRA exceeds 2 GiB")
+                    raise AdapterTooLargeError("LoRA exceeds 2 GiB")
                 digest.update(block)
                 out.write(block)
         with path.open("rb") as stream:
@@ -218,11 +280,23 @@ def import_file(workspace: int, model: str, name: str, source: BinaryIO) -> Libr
         identifier = digest.hexdigest()
         with _lock:
             data = library(workspace, model)
-            if not any(e.id == identifier for e in data.entries):
+            known = next((e for e in data.entries if e.id == identifier), None)
+            if known and known.name != name.strip():
+                raise ValueError("This LoRA is already in the library under a different name.")
+            if not known:
                 if len(data.entries) >= 64:
                     raise ValueError("The model library already contains 64 LoRAs")
                 data.entries.append(Entry(id=identifier, name=name.strip(), size=size))
-            path.replace(folder / (identifier + ".safetensors"))
+            destination = folder / (identifier + ".safetensors")
+            if destination.is_file() and not destination.is_symlink():
+                # Keep a healthy copy in place while a worker may have it open.
+                # A re-import can still repair a damaged copy.
+                with destination.open("rb") as stored:
+                    if hashlib.file_digest(stored, "sha256").hexdigest() == identifier:
+                        if not known:
+                            save(folder, data)
+                        return data
+            path.replace(destination)
             save(folder, data)
             return data
 

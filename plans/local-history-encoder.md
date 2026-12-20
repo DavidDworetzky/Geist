@@ -34,7 +34,13 @@ geist history-encoder remove
   (487,725,595 bytes plus local metadata) through the existing model manager
   with Hub authentication disabled. It uses the manager's capacity check,
   staging directory and completion manifest. A failed verification prevents
-  publication. Rerun the command after an interrupted download.
+  publication. Rerun the command after an interrupted download. The retry
+  keeps the Hub cache and discards incomplete files named after pinned inputs.
+  If unexpected files prevent a retry, inspect the partial download before
+  using `geist history-encoder remove` to clear the model and staging area.
+  Background cancellation covers verification until the install commits.
+  The CLI verifies an existing installation synchronously. Interrupt it
+  with Ctrl+C. This check has no background download to cancel.
 - `check` uses a fixed, synthetic query. Success reports 384 dimensions.
   Missing files, a missing runtime, invalid output or a load failure result
   in a nonzero exit. The command never prints an embedding or a transcript.
@@ -69,8 +75,9 @@ disablement.
 
 - Accept 1–32 nonblank strings. Process at most eight at once. Inputs over
   8,192 characters or 512 tokens including the prefix and special tokens
-  raise `InputTooLongError`. Future indexing must split or defer long turns
-  without treating omitted content as a negative match.
+  raise `InputTooLongError` for the entire call, even if earlier batches
+  fit. No partial vectors are returned. Split or defer oversized turns
+  and retry the remaining inputs without counting omitted content as a miss.
 - Use E5's `query` or `passage` prefix, attention-mask mean pooling and L2
   normalization. Return ordered unit vectors. Bind future stored vectors to
   `ENCODING_ID`, which includes the model revision and pooling recipe.

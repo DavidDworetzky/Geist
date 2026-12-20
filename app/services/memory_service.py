@@ -21,6 +21,7 @@ from app.services.memory_processor import (
     rebuild_folder_summary,
     rebuild_profile_summary,
 )
+from app.services.memory_provenance import memory_origin
 from app.services.memory_scheduler import schedule_chat_memory
 
 
@@ -319,10 +320,7 @@ def search_memories(
             )
             query = query.filter(
                 or_(
-                    (
-                        (MemoryRecord.scope == "folder")
-                        & (MemoryRecord.folder_id == folder_id)
-                    ),
+                    ((MemoryRecord.scope == "folder") & (MemoryRecord.folder_id == folder_id)),
                     (
                         (MemoryRecord.scope == "thread")
                         & MemoryRecord.chat_session_id.in_(allowed_chat_ids)
@@ -362,6 +360,7 @@ def search_memories(
                     "memory_id": record.memory_id,
                     "scope": record.scope,
                     "record_type": record.record_type,
+                    "origin": memory_origin(record),
                     "content": record.content,
                     "folder_id": record.folder_id,
                     "chat_session_id": record.chat_session_id,
@@ -411,6 +410,7 @@ def get_profile(user_id: int) -> dict[str, Any]:
                 {
                     "memory_id": fact.memory_id,
                     "content": fact.content,
+                    "origin": memory_origin(fact),
                     "source_chat_session_id": fact.source_chat_session_id,
                 }
                 for fact in facts
@@ -441,14 +441,15 @@ def update_memory_record(
         )
         if record is None:
             return None
+        if record.content != clean_content:
+            record.user_edited = cast(Any, True)
+            record.source_message_id = None
         record.content = clean_content
         record.content_hash = hashlib.sha256(clean_content.encode("utf-8")).hexdigest()
         record.importance = cast(Any, 1.0)
         record.confidence = cast(Any, 1.0)
         embedding = (
-            session.query(MemoryEmbedding)
-            .filter(MemoryEmbedding.memory_id == memory_id)
-            .first()
+            session.query(MemoryEmbedding).filter(MemoryEmbedding.memory_id == memory_id).first()
         )
         if embedding is None:
             embedding = MemoryEmbedding(memory_id=memory_id)

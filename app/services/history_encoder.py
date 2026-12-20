@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import math
+import stat
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from pathlib import Path
@@ -48,15 +49,33 @@ class EncoderUnavailableError(RuntimeError):
     """The caller should keep using lexical retrieval."""
 
 
+class InvalidEncoderFilesError(EncoderUnavailableError):
+    """The supplied model files failed verification before loading."""
+
+
 class InputTooLongError(ValueError):
     """A caller must split or defer this input, never silently truncate it."""
 
 
 def runtime_available() -> bool:
-    return all(
-        importlib.util.find_spec(module) is not None
-        for module in ("torch", "transformers", "safetensors", "tokenizers")
-    )
+    try:
+        return all(
+            importlib.util.find_spec(module) is not None
+            for module in ("torch", "transformers", "safetensors", "tokenizers")
+        )
+    except (ImportError, ValueError):
+        return False
+
+
+def is_link(path: Path) -> bool:
+    """Include Windows junctions, even on Python 3.11 without Path.is_junction."""
+    if path.is_symlink():
+        return True
+    try:
+        attrs = getattr(path.lstat(), "st_file_attributes", 0)
+    except FileNotFoundError:
+        return False
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
 def _check(cancel: Event | None) -> None:
@@ -64,13 +83,15 @@ def _check(cancel: Event | None) -> None:
         raise CancelledError
 
 
-def verify_layout(directory: Path) -> None:
+def verify_layout(directory: Path, *, staging: bool = False) -> None:
     """Check the top level before using a staging directory or reading a managed manifest."""
-    if directory.is_symlink() or not directory.is_dir():
+    if is_link(directory) or not directory.is_dir():
         raise ValueError("Missing local encoder directory")
     allowed = {*FILES, ".cache", ".geist-artifact.json"}
+    if staging:
+        allowed.update(f"{name}.incomplete" for name in FILES)
     for item in directory.iterdir():
-        if item.is_symlink() or item.name not in allowed:
+        if is_link(item) or item.name not in allowed:
             raise ValueError("Unexpected file in local encoder snapshot")
         if item.name == ".cache":
             if not item.is_dir():
@@ -79,13 +100,39 @@ def verify_layout(directory: Path) -> None:
             raise ValueError("Invalid local encoder file")
 
 
+def _verify_cache(directory: Path) -> None:
+    """Inspect Hub metadata before resume or publication, without following links."""
+    pending = [directory / ".cache"] if (directory / ".cache").is_dir() else []
+    while pending:
+        for entry in pending.pop().iterdir():
+            if is_link(entry):
+                raise ValueError("Linked encoder cache entry")
+            if entry.is_dir():
+                pending.append(entry)
+
+
+def prepare_download(directory: Path) -> None:
+    """Keep the Hub cache and discard only recognized, regular partial inputs."""
+    try:
+        verify_layout(directory, staging=True)
+        _verify_cache(directory)
+        for name in FILES:
+            (directory / f"{name}.incomplete").unlink(missing_ok=True)
+    except (OSError, ValueError):
+        raise EncoderUnavailableError(
+            "Invalid encoder partial download. Run 'geist history-encoder remove' and retry."
+        ) from None
+
+
 def verify_files(directory: Path, cancel: Event | None = None, *, digests: bool = True) -> None:
     """Validate all inputs before Transformers can discover configuration or weights."""
     verify_layout(directory)
+    if digests:
+        _verify_cache(directory)
     for name, (size, checksum) in FILES.items():
         _check(cancel)
         path = directory / name
-        if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
+        if is_link(path) or not path.is_file() or path.stat().st_size != size:
             raise ValueError("Incomplete local encoder snapshot")
         if not digests:
             continue
@@ -155,7 +202,7 @@ class HistoryEncoder:
             try:
                 verify_files(self._directory, cancel)
             except (OSError, ValueError):
-                raise EncoderUnavailableError(
+                raise InvalidEncoderFilesError(
                     "Invalid encoder files. Use a dedicated directory with only the five pinned inputs."
                 ) from None
             _check(cancel)
@@ -172,6 +219,7 @@ class HistoryEncoder:
         return self._batch
 
     def close(self) -> None:
+        """Wait for active inference before releasing weights. This call blocks."""
         with self._lock:
             self._batch = None
             self._directory = None
