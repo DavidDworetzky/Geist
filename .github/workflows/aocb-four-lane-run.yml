@@ -25,7 +25,7 @@ env:
   CONDITION: zero-system-prompt
   CONTEXT_SIZE: '20480'
   REASONING_BUDGET: '1024'
-  DRY_ARGS: --dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n -1
+  DRY_ARGS: --dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n 20480
   AOCB_TARGET_TIMEOUT_SECONDS: '19800'
   AOCB_TARGET_MAX_TOKENS: '16384'
   AOCB_JUDGE_MODEL: deepseek/deepseek-v4.1-flash-1214
@@ -272,7 +272,13 @@ jobs:
           --host 127.0.0.1 --port 8080 -c "$CONTEXT_SIZE" -np 1 -t "$(nproc)" \
           --reasoning-budget "$REASONING_BUDGET" $DRY_ARGS --metrics \
           > "$RUNNER_TEMP/llama-server.log" 2>&1 &
+        server_pid=$!
         for attempt in $(seq 1 180); do
+          if ! kill -0 "$server_pid" 2>/dev/null; then
+            tail -n 40 "$RUNNER_TEMP/llama-server.log"
+            echo "::error::llama-server exited during startup"
+            exit 1
+          fi
           if curl -fs http://127.0.0.1:8080/health > /dev/null; then
             echo "llama-server ready after ${attempt} checks"
             break
