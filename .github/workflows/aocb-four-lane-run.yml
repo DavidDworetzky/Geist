@@ -41,7 +41,18 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       models: ${{ steps.plan.outputs.models }}
       lanes: ${{ steps.plan.outputs.lanes }}
+      current: ${{ steps.current.outputs.current }}
     steps:
+    - id: current
+      name: Skip a run whose commit is no longer the branch head
+      run: |
+        head=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}" "refs/heads/${GITHUB_REF_NAME}" | cut -f1)
+        if [[ "$head" == "$GITHUB_SHA" ]]; then
+          echo "current=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::${GITHUB_SHA} is superseded by ${head}; skipping this run"
+          echo "current=false" >> "$GITHUB_OUTPUT"
+        fi
     - id: plan
       shell: python
       run: |
@@ -92,6 +103,7 @@ jobs:
   fetch:
     name: Fetch ${{ matrix.name }} GGUF
     needs: plan
+    if: needs.plan.outputs.current == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -132,7 +144,7 @@ jobs:
   eval:
     name: ${{ matrix.name }} shard ${{ matrix.shard }}
     needs: [plan, fetch]
-    if: always() && needs.plan.result == 'success'
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.current == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 355
     strategy:
@@ -342,7 +354,7 @@ jobs:
   merge:
     name: Merge and print lane scores
     needs: [plan, eval]
-    if: always() && needs.plan.result == 'success'
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.current == 'true'
     runs-on: ubuntu-latest
     steps:
     - name: Check out the benchmark
