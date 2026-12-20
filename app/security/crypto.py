@@ -200,7 +200,7 @@ def decrypt_text(
         raise DecryptionError("Invalid encrypted text envelope")
     rest = envelope[len(TEXT_ENVELOPE_PREFIX) :]
     key_id, separator, encoded = rest.partition(":")
-    if separator != ":" or len(key_id) != KEY_ID_LENGTH or not encoded:
+    if separator != ":" or len(key_id) != KEY_ID_LENGTH or not key_id.isascii() or not encoded:
         raise DecryptionError("Malformed encrypted text envelope")
     try:
         payload = base64.urlsafe_b64decode(encoded.encode("ascii"))

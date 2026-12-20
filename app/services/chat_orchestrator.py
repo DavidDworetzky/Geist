@@ -9,7 +9,6 @@ import os
 import threading
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -83,6 +82,10 @@ TIMEOUT_MESSAGE = (
 
 
 logger = logging.getLogger(__name__)
+
+
+def _without_lora_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in arguments.items() if key != "loras"}
 
 
 def _default_security_policy(user_id: int) -> McpSecurityPolicyModel:
@@ -341,26 +344,46 @@ class ChatOrchestrator:
     def _new_invocation(self, call: ToolCall, context: ToolContext) -> ToolCall:
         arguments = json.loads(json.dumps(call.arguments))
         definition = self.registry.get(call.name, context)
+        validated = None
+        argument_error = None
         if definition and definition.arguments_model is not None:
-            # Dispatch returns a structured error for invalid arguments.
-            with suppress(ValidationError):
-                arguments = definition.arguments_model.model_validate(arguments).model_dump(
-                    mode="json"
-                )
+            try:
+                validated = definition.arguments_model.model_validate(arguments)
+                arguments = validated.model_dump(mode="json")
+            except ValidationError as exc:
+                # Video calls must fail before approval. Other tools validate at dispatch.
+                if call.name == "video.generate_local":
+                    issue = exc.errors(
+                        include_input=False, include_context=False, include_url=False
+                    )[0]
+                    location = issue["loc"]
+                    field_name = (
+                        location[0]
+                        if location and location[0] in definition.arguments_model.model_fields
+                        else "field"
+                    )
+                    argument_error = f"Invalid video argument {field_name}. {issue['msg']}"
         if call.name in media.LOCAL_TOOLS and arguments.get("seed") is None:
             import secrets
 
             arguments["seed"] = secrets.randbits(31)
         invocation = ToolCall.create(call.name, arguments)
-        if call.name == "video.generate_local" and definition and definition.arguments_model:
-            with suppress(ValidationError):
-                validated = definition.arguments_model.model_validate(arguments)
+        if call.name == "video.generate_local":
+            if validated is None:
+                context.video_argument_errors[invocation.id] = (
+                    argument_error or "Invalid video arguments."
+                )
+                return invocation
+            try:
                 requested = getattr(validated, "loras", None)
-                if getattr(validated, "disable_loras", False):
+                if not context.local_operator or getattr(validated, "disable_loras", False):
                     requested = []
-                if requested is None:
-                    requested = video_loras.library(context.workspace_id).defaults.loras
+                if requested != []:
+                    requested = video_loras.library(context.workspace_id).resolve(requested)
                 context.video_stacks[invocation.id] = [a.model_dump() for a in requested]
+            except ValueError:
+                # Never substitute later defaults for a failed approval snapshot.
+                context.video_stacks[invocation.id] = None
         return invocation
 
     @staticmethod
@@ -380,9 +403,7 @@ class ChatOrchestrator:
                 for call in message.tool_calls
             ):
                 calls = [
-                    replace(
-                        call, arguments={k: v for k, v in call.arguments.items() if k != "loras"}
-                    )
+                    replace(call, arguments=_without_lora_arguments(call.arguments))
                     if call.name == "video.generate_local"
                     else call
                     for call in message.tool_calls
@@ -636,11 +657,17 @@ class ChatOrchestrator:
 
     def _build_tool_preview(self, call: ToolCall, context: ToolContext) -> dict[str, Any] | None:
         if call.id in context.video_stacks:
-            names = {e.id: e.name for e in video_loras.library(context.workspace_id).entries}
+            stack = context.video_stacks[call.id]
+            if not context.local_operator or stack is None:
+                return None
+            names = {
+                e.id: e.name
+                for e in video_loras.library(context.workspace_id, display_only=True).entries
+            }
             return {
                 "loras": [
                     {"name": names.get(a["id"], "Unavailable"), "weight": a["weight"]}
-                    for a in context.video_stacks[call.id]
+                    for a in stack
                 ]
             }
         if call.name not in {"workspace.write_file", "workspace.edit_file"}:
@@ -706,6 +733,7 @@ class ChatOrchestrator:
         folder_id: int | None = None,
         workspace_root: str | None = None,
         interactive: bool = True,
+        local_operator: bool = False,
         agentic_mode: bool = False,
         yield_approval_wait: bool = False,
         cancellation: threading.Event | None = None,
@@ -746,7 +774,8 @@ class ChatOrchestrator:
         )
         from agents.local_agent import LocalAgent
 
-        context.local_video_library = isinstance(backend, LocalAgent)
+        context.local_operator = local_operator
+        context.local_video_library = local_operator and isinstance(backend, LocalAgent)
         if not interactive or not memory_enabled:
             context = replace(context, disabled_tools=context.disabled_tools | {HISTORY_SEARCH})
         runtime: GoalRuntime | None = None
@@ -777,6 +806,25 @@ class ChatOrchestrator:
                 # safely persist while a provider/tool thread is unwinding.
                 run.transition(status)
                 snapshot = run.persistence_snapshot()
+                # History can be read remotely. Keep the resolved local stack only
+                # in the gallery recipe and the live operator preview.
+                for message in snapshot["transcript"]:
+                    for invocation in message.get("tool_calls", []):
+                        if invocation["name"] == "video.generate_local":
+                            invocation["arguments"] = _without_lora_arguments(
+                                invocation["arguments"]
+                            )
+                            invocation.pop("preview", None)
+                snapshot["tool_calls"] = [
+                    replace(
+                        item,
+                        preview=None,
+                        arguments=_without_lora_arguments(item.arguments),
+                    )
+                    if item.name == "video.generate_local"
+                    else item
+                    for item in snapshot["tool_calls"]
+                ]
                 omit_history_excerpts(snapshot["transcript"], run.transcript)
                 snapshot["new_ai_message"] = ai_message
                 snapshot["memory_enabled"] = memory_enabled
@@ -1224,8 +1272,12 @@ class ChatOrchestrator:
                     session_approved = can_grant and self.grants.allows(
                         grant_scope, call.name, fingerprint
                     )
+                    video_error = context.video_argument_errors.get(call.id)
+                    if call.id in context.video_stacks and context.video_stacks[call.id] is None:
+                        video_error = video_loras.settings_error(context.local_video_library)
                     requires_approval = bool(
                         definition
+                        and not video_error
                         and tool_requires_approval(definition, context)
                         and not session_approved
                     )
@@ -1253,6 +1305,14 @@ class ChatOrchestrator:
                             status="failed",
                             content=f"BLOCKED: tool was not offered to this model turn: {call.name}",
                             error="tool_not_offered",
+                        )
+                    elif video_error:
+                        security_block = ToolResult(
+                            call=call,
+                            status="failed",
+                            content=video_error,
+                            summary=video_error,
+                            error="invalid_arguments",
                         )
                     if (
                         security_block is None

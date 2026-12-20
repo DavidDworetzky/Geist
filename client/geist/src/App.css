@@ -1388,6 +1388,45 @@ textarea:focus-visible {
   text-transform: uppercase;
 }
 
+.memory-source {
+  grid-column: 1 / -1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.memory-source button {
+  display: inline-block;
+  width: auto;
+  height: auto;
+  padding: 4px 0;
+  background: transparent;
+  border: none;
+  color: var(--geist-color-accent-strong);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.memory-source button:hover {
+  text-decoration: underline;
+}
+
+.memory-source-details {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--geist-color-border);
+  color: var(--geist-color-text);
+  font-size: 0.72rem;
+  line-height: 1.5;
+}
+
+.memory-source-details blockquote {
+  margin: 6px 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--geist-color-accent-strong);
+  white-space: pre-wrap;
+}
+
 .memory-explorer-error {
   color: var(--geist-color-danger);
 }
