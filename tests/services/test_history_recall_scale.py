@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import pytest
-from sqlalchemy import URL, Engine, column, create_engine, select, table
+from sqlalchemy import URL, Engine, column, create_engine, event, select, table
 from sqlalchemy.orm import sessionmaker
 
 from app.models.database.chat_session import ChatSession
@@ -275,14 +275,13 @@ def test_indexed_recall_scale(
     }
     repeats = 1 if size == 257 else 5
     opened = 0
-    original = search._history
 
-    def count_source(row):
+    @event.listens_for(search.SessionLocal, "loaded_as_persistent")
+    def count_source(session, instance):
         nonlocal opened
-        opened += 1
-        return original(row)
+        if isinstance(instance, ChatSession):
+            opened += 1
 
-    monkeypatch.setattr(search, "_history", count_source)
     expected = {}
     for mode in ("reference", "indexed"):
         if mode == "indexed":
@@ -306,8 +305,7 @@ def test_indexed_recall_scale(
                         assert page.scanned_chats == size and page.before_chat_id is None
                         targets = [size - 128] if name == "selective" else []
                         assert [hit.chat_id for hit in page.matches] == targets
-                        if mode == "indexed":
-                            assert opened == len(targets)
+                        assert opened == (len(targets) if mode == "indexed" else size)
             print(
                 json.dumps(
                     {

@@ -286,20 +286,39 @@ def _indexed_recall(
             _check_cancelled(cancellation)
             if window is None or not snapshot.current(conn):
                 return None
-        except (history_index.UnknownIndexSchemaError, OperationalError):
-            # The disposable cache can be cleared concurrently. Retry without it.
+        except history_index.UnknownIndexSchemaError:
             return None
+        except OperationalError as exc:
+            # Only a concurrent cache removal or schema change permits a fallback.
+            if str(exc.orig) == "no such table: history_filter" or str(exc.orig).startswith(
+                "no such column: history_filter."
+            ):
+                return None
+            raise
 
-        # Restrict by live source policy again. Only original turns can supply evidence.
-        scoped = _recall_rows(session, workspace_id, destination_chat_id).filter_by(
-            local_only_taint=False
-        )
-        candidates = scoped.filter(ChatSession.chat_session_id.in_(window.chat_ids))
-        page = _scan(candidates, params, cancellation, collect_evidence=True)
-        if not snapshot.current(conn) or page.scanned_chats != len(window.chat_ids):
-            # The source budget has been spent. Discard stale evidence instead of retrying.
-            return SearchPage(matches=[], before_chat_id=None, scanned_chats=0, truncated=True)
+        def verify_sources() -> SearchPage:
+            _check_cancelled(cancellation)
+            scoped = _recall_rows(session, workspace_id, destination_chat_id).filter_by(
+                local_only_taint=False
+            )
+            candidates = scoped.filter(ChatSession.chat_session_id.in_(window.chat_ids))
+            return _scan(candidates, params, cancellation, collect_evidence=True)
+
+        page = verify_sources()
+        version = snapshot.checked_version(conn)
         _check_cancelled(cancellation)
+        if version != snapshot.version or page.scanned_chats != len(window.chat_ids):
+            # A stale selection can miss new matches. Recheck only the original IDs
+            # once, under fresh scope, if both scans fit the transcript budget.
+            if window.chat_ids and page.scanned_chats + len(window.chat_ids) <= EVIDENCE_CHAT_LIMIT:
+                session.expire_all()
+                retry = verify_sources()
+                if snapshot.checked_version(conn) == version:
+                    _check_cancelled(cancellation)
+                    retry.truncated = True
+                    retry.before_chat_id = None
+                    return retry
+            return SearchPage(matches=[], before_chat_id=None, scanned_chats=0, truncated=True)
         page.scanned_chats = window.covered
         page.before_chat_id = None if page.truncated else window.before_chat_id
         return page

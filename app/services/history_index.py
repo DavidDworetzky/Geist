@@ -238,10 +238,13 @@ class IndexSnapshot:
     key: bytes = field(repr=False)
 
     def current(self, conn: Connection) -> bool:
-        """Compare on the same SQLite connection, including between read batches."""
+        return self.checked_version(conn) == self.version
+
+    def checked_version(self, conn: Connection) -> int:
+        """Read on the same SQLite connection without accepting a new key."""
         if storage_key.get_column_subkey(_PURPOSE) != self.key:
             raise DecryptionError("History key changed during search")
-        return int(conn.exec_driver_sql("PRAGMA data_version").scalar_one()) == self.version
+        return int(conn.exec_driver_sql("PRAGMA data_version").scalar_one())
 
 
 def read_snapshot(conn: Connection) -> IndexSnapshot | None:

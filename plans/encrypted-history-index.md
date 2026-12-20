@@ -231,10 +231,16 @@ controls, filter data or candidate counts.
 The reader compares SQLite's connection-local `PRAGMA data_version` across
 the operation and rechecks the storage key. A concurrent commit can
 invalidate the selection even when it changes unrelated data. Before
-source loading this restarts with a fresh scoped E1 scan. After loading,
-discard the evidence and return an empty partial page to avoid spending
-the source budget twice. A key change fails closed. Cancellation is
-checked during filtering and source verification.
+source loading this restarts with a fresh scoped E1 scan. A concurrent
+cache removal can also trigger that fallback. Database lock and I/O
+errors propagate.
+
+After loading, discard stale evidence. If both scans fit within 128
+transcripts, recheck the original candidate IDs once under fresh scope.
+Report only those freshly verified chats and mark coverage partial because
+new matches may have been missed. If the budget is insufficient or another
+write intervenes, return an empty partial page. A key change fails closed.
+Cancellation is checked during filtering and source verification.
 
 #### Reproduce the integrated benchmark
 

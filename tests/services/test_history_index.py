@@ -5,6 +5,7 @@ from threading import Event
 
 import pytest
 from sqlalchemy import inspect, select
+from sqlalchemy.exc import OperationalError
 
 from app import cli
 from app.models.database.chat_session import ChatSession
@@ -473,6 +474,52 @@ def test_edit_during_source_verification_discards_evidence(database, recall, mon
     monkeypatch.setattr(search, "ranked_evidence", edit)
     page = recall("maple")
     assert not page.matches and page.truncated
+
+
+@pytest.mark.parametrize(
+    ("budget", "writes", "expected_scans", "expected_ids"),
+    [(2, 1, 2, [1]), (2, 2, 2, []), (1, 1, 1, [])],
+)
+def test_unrelated_commit_during_verification(
+    database, recall, monkeypatch, budget, writes, expected_scans, expected_ids
+):
+    from app.services import conversation_search as search
+
+    _add(database)
+    list(index.build_index(database, 1))
+    monkeypatch.setattr(search, "EVIDENCE_CHAT_LIMIT", budget)
+    rank = search.ranked_evidence
+    scans = 0
+
+    def write_elsewhere(*args, **kwargs):
+        nonlocal scans
+        result = rank(*args, **kwargs)
+        scans += 1
+        if scans <= writes:
+            _add(database, scans + 1, user_id=2)
+        return result
+
+    monkeypatch.setattr(search, "ranked_evidence", write_elsewhere)
+    page = recall("maple")
+    assert scans == expected_scans
+    assert [hit.chat_id for hit in page.matches] == expected_ids
+    assert page.scanned_chats == len(expected_ids)
+    assert page.truncated and page.before_chat_id is None
+
+
+@pytest.mark.parametrize(
+    "message", ["database is locked", "disk I/O error", "no such table: chat_session"]
+)
+def test_database_failure_during_selection_is_not_retried(database, recall, monkeypatch, message):
+    _add(database)
+    list(index.build_index(database, 1))
+
+    def fail(*args):
+        raise OperationalError("SELECT", {}, RuntimeError(message))
+
+    monkeypatch.setattr(index, "select_candidates", fail)
+    with pytest.raises(OperationalError, match=message):
+        recall("maple")
 
 
 def test_cancel_or_lock_during_filtering_never_returns_a_miss(database, recall, monkeypatch):
