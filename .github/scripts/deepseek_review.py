@@ -64,13 +64,14 @@ OPENROUTER_TIMEOUT_SECONDS = 240
 OPENROUTER_ATTEMPTS = 2
 RETRY_BASE_SECONDS = 5
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
-REDUCED_REASONING_EFFORT = {
-    "max": "low",
-    "xhigh": "low",
-    "high": "low",
-    "medium": "low",
-    "low": "none",
-}
+# DeepSeek V4.1 Flash on OpenRouter accepts only these efforts and has no hard reasoning
+# budget, so effort is the only lever that keeps reasoning from filling max_tokens.
+REASONING_EFFORTS = ("none", "low", "high", "max")
+# Reasoning at `max` does not fit MAX_OUTPUT_TOKENS with room left for the review.
+MAX_REVIEW_REASONING_EFFORT = "high"
+# Exploration turns only choose tool calls; the final turn does the review at full effort.
+EXPLORATION_REASONING_EFFORT = "low"
+REDUCED_REASONING_EFFORT = {"max": "low", "high": "low", "low": "none"}
 REDUCED_EFFORT_MIN_SECONDS = 90.0
 
 # Agentic loop budgets (kept safely inside the 30-minute workflow timeout).
@@ -473,6 +474,14 @@ def reduced_reasoning_effort(effort: str) -> str | None:
     return REDUCED_REASONING_EFFORT.get(effort.strip().lower())
 
 
+def cap_reasoning_effort(effort: str, ceiling: str) -> str:
+    """Return effort lowered to ceiling; an effort the model does not support becomes ceiling."""
+    normalized = effort.strip().lower()
+    if normalized not in REASONING_EFFORTS:
+        return ceiling
+    return min(normalized, ceiling, key=REASONING_EFFORTS.index)
+
+
 @dataclass(frozen=True)
 class ParsedPatch:
     rendered: str
@@ -559,6 +568,8 @@ class ReviewOutcome:
     tool_calls: int = 0
     fallback_reason: str = ""
     reduced_effort: list[str] = field(default_factory=list)
+    reasoning_effort: str = ""
+    exploration_effort: str = ""
 
 
 def redact_secrets(text: str, secrets: tuple[str, ...]) -> str:
@@ -2264,6 +2275,8 @@ def run_agentic_review(
     final_review: dict[str, Any] | None = None
     reduced_effort: list[str] = []
     exploration_cut_off = False
+    reasoning_effort = cap_reasoning_effort(reasoning_effort, MAX_REVIEW_REASONING_EFFORT)
+    exploration_effort = cap_reasoning_effort(reasoning_effort, EXPLORATION_REASONING_EFFORT)
 
     try:
         while turns_used < exploration_limit:
@@ -2277,6 +2290,7 @@ def run_agentic_review(
                     remaining_seconds=min(
                         float(OPENROUTER_TIMEOUT_SECONDS), remaining_for_exploration
                     ),
+                    reasoning_effort=exploration_effort,
                 )
             except OutputLimitError as error:
                 # The cut-off turn's tool calls may be incomplete, so drop it and review
@@ -2294,7 +2308,8 @@ def run_agentic_review(
 
             if not turn.tool_calls:
                 parsed = try_parse_valid_review(turn.content)
-                if parsed is not None:
+                # A draft written at a lower exploration effort still goes to the final turn.
+                if parsed is not None and exploration_effort == reasoning_effort:
                     final_review = parsed
                     break
                 messages.append({"role": "assistant", "content": turn.content})
@@ -2354,6 +2369,7 @@ def run_agentic_review(
                     messages,
                     with_tools=False,
                     remaining_seconds=min(float(OPENROUTER_TIMEOUT_SECONDS), remaining_final),
+                    reasoning_effort=reasoning_effort,
                 )
             except OutputLimitError as error:
                 lower_effort = reduced_reasoning_effort(reasoning_effort)
@@ -2410,6 +2426,8 @@ def run_agentic_review(
         turns=turns_used,
         tool_calls=state.tool_calls_used,
         reduced_effort=reduced_effort,
+        reasoning_effort=reasoning_effort,
+        exploration_effort=exploration_effort,
     )
 
 
@@ -2432,6 +2450,7 @@ def run_review(
     failed_paths: list[str] = []
     reduced_effort: list[str] = []
     first_error: ReviewError | None = None
+    reasoning_effort = cap_reasoning_effort(reasoning_effort, MAX_REVIEW_REASONING_EFFORT)
     lower_effort = reduced_reasoning_effort(reasoning_effort)
     for index, chunk in enumerate(chunks, start=1):
         part_label = f"part {index}/{len(chunks)}"
@@ -2445,7 +2464,7 @@ def run_review(
         )
         try:
             try:
-                review, chunk_usage = complete(messages)
+                review, chunk_usage = complete(messages, reasoning_effort=reasoning_effort)
             except OutputLimitError as error:
                 if lower_effort is None:
                     raise
@@ -2492,6 +2511,7 @@ def run_review(
         truncated=[item.path for chunk in completed_chunks for item in chunk if item.truncated],
         usage=usage,
         reduced_effort=reduced_effort,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -2511,6 +2531,7 @@ def run_review_with_fallback(
     """Run the agentic tool loop when enabled and available, falling back to single-pass."""
     prior_usage = Usage()
     fallback_reason = ""
+    single_pass_effort = reasoning_effort
     if enable_tools and open_repo is not None and complete_turn is not None:
         try:
             with open_repo() as repo:
@@ -2528,6 +2549,12 @@ def run_review_with_fallback(
                     prior_usage.merge(error.accumulated_usage)
                 elif error.usage:
                     prior_usage.add(error.usage)
+            if isinstance(error, OutputLimitError):
+                # Reasoning already outran the budget on this PR, so do not spend a
+                # full-effort attempt on each part before stepping down.
+                single_pass_effort = cap_reasoning_effort(
+                    reasoning_effort, EXPLORATION_REASONING_EFFORT
+                )
             fallback_reason = redact_secrets(str(error), secrets)[:200]
             print(
                 f"::warning::Agentic DeepSeek review unavailable ({fallback_reason}); "
@@ -2540,7 +2567,7 @@ def run_review_with_fallback(
         fetch_source=fetch_source,
         complete=complete_single_pass,
         conventions=conventions,
-        reasoning_effort=reasoning_effort,
+        reasoning_effort=single_pass_effort,
     )
     if prior_usage.requests:
         outcome.usage.merge(prior_usage)
@@ -2733,20 +2760,29 @@ def format_review_body(
                 f"{dropped}._",
             ]
         )
+    review_effort = outcome.reasoning_effort or reasoning_effort
+    configured = (
+        f" (configured `{reasoning_effort}`)" if review_effort != reasoning_effort else ""
+    )
     scope = [
-        f"- Model `{model}` with reasoning effort `{reasoning_effort}` reviewed "
+        f"- Model `{model}` with reasoning effort `{review_effort}`{configured} reviewed "
         f"{len(outcome.reviewed_paths)} file(s) at `{head_sha[:12]}`.",
     ]
     if outcome.mode == "agentic":
+        exploration = (
+            f"; exploration at reasoning effort `{outcome.exploration_effort}`"
+            if outcome.exploration_effort and outcome.exploration_effort != review_effort
+            else ""
+        )
         scope.append(
             f"- Mode: agentic ({outcome.turns} turn(s), "
-            f"{outcome.tool_calls} read-only tool call(s))."
+            f"{outcome.tool_calls} read-only tool call(s){exploration})."
         )
     elif outcome.fallback_reason:
         scope.append(f"- Mode: {outcome.mode} ({outcome.fallback_reason}).")
     if outcome.reduced_effort:
         scope.append(
-            f"- Retried at reasoning effort `{reduced_reasoning_effort(reasoning_effort)}` "
+            f"- Retried at reasoning effort `{reduced_reasoning_effort(review_effort)}` "
             "after hitting the output-token limit: " + ", ".join(outcome.reduced_effort) + "."
         )
     scope.append(f"- Usage: {outcome.usage.describe()}.")
@@ -2877,6 +2913,12 @@ def main() -> int:
     reasoning_effort = (
         os.environ.get("DEEPSEEK_REVIEW_REASONING_EFFORT", "").strip() or DEFAULT_REASONING_EFFORT
     )
+    review_effort = cap_reasoning_effort(reasoning_effort, MAX_REVIEW_REASONING_EFFORT)
+    if review_effort != reasoning_effort:
+        print(
+            f"::notice::DeepSeek reasoning effort {reasoning_effort!r} runs as {review_effort!r} "
+            "so reasoning leaves room for the review in the output-token budget."
+        )
     enable_tools = parse_bool_env(os.environ.get("DEEPSEEK_REVIEW_ENABLE_TOOLS"), default=True)
     provider_ignore = parse_csv_env(os.environ.get("DEEPSEEK_REVIEW_PROVIDER_IGNORE"))
     provider_order = parse_csv_env(os.environ.get("DEEPSEEK_REVIEW_PROVIDER_ORDER"))
@@ -2914,7 +2956,7 @@ def main() -> int:
     def complete_single_pass(
         messages: list[dict[str, str]],
         *,
-        reasoning_effort: str = reasoning_effort,
+        reasoning_effort: str,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         remaining = workflow_deadline - time.monotonic()
         if remaining < 30.0:
@@ -2959,8 +3001,8 @@ def main() -> int:
         messages: list[dict[str, Any]],
         *,
         with_tools: bool,
+        reasoning_effort: str,
         remaining_seconds: float | None = None,
-        reasoning_effort: str = reasoning_effort,
     ) -> ParsedTurn:
         return request_chat_turn(
             api_key,
