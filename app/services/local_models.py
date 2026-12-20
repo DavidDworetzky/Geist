@@ -1389,7 +1389,12 @@ class LocalModelManager:
             state = self._state_for_locked(artifact)
             if state.get("status") == "installed" and target.is_dir():
                 if artifact.validation_profile == "history_e5":
-                    self._verify_snapshot(artifact, target)
+                    try:
+                        self._verify_snapshot(artifact, target)
+                    except (OSError, ValueError):
+                        self._mark_not_installed(state, artifact)
+                        self._save_index_locked()
+                        raise
                 return target
             state.update(
                 status="downloading",

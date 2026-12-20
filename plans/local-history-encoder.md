@@ -24,7 +24,10 @@ geist history-encoder remove
   installed snapshot uses a lightweight manifest, filename, link and
   size check. Use `check` for full digest verification. A snapshot with
   same-size corruption can still appear installed. If verification fails,
-  remove the snapshot before downloading again.
+  remove the snapshot before downloading again. A failed integrity check
+  during an explicit download clears the cached installation record. When
+  files exist without a trusted record, the manager performs full digest
+  verification before recovering them, even during status or removal.
   Discoverable modules do not guarantee that their native libraries load.
 - Only `download` requests network access. It explicitly requests five files
   from the [MIT-licensed revision](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3)

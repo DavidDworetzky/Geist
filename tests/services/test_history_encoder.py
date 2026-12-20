@@ -228,6 +228,13 @@ def test_cli_lifecycle_only_download_fetches(snapshot, tmp_path, monkeypatch, ca
         assert cli.main(["history-encoder", action]) == 1
         error = capsys.readouterr().err
         assert "Invalid encoder files" in error and str(home) not in error
+    # The failed download must invalidate persisted state even at the original size.
+    index = home / "history-encoder" / "index.json"
+    saved = json.loads(index.read_text(encoding="utf-8"))["states"][models.HISTORY_ENCODER.id]
+    assert saved["status"] == "not_installed" and saved["path"] is None
+    assert invoke("status")["status"] == "not_installed"
+    weights.write_bytes((snapshot / "model.safetensors").read_bytes())
+    assert invoke("status")["status"] == "installed"
     weights.write_bytes(b"short")
     assert invoke("status")["status"] == "not_installed"
     assert invoke("remove")["status"] == "not_installed"
