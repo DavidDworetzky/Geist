@@ -52,8 +52,13 @@ MAX_LISTED_OMISSIONS = 50
 MAX_OUTPUT_TOKENS = 40_000
 MAX_AGENT_TURN_OUTPUT_TOKENS = 16_000
 MAX_FINDINGS = 20
+MAX_FINDINGS_PER_SEVERITY = 3
 MAX_INLINE_COMMENTS = 12
 MAX_FINDING_CHARS = 4_000
+# The summary repeats inline findings in full elsewhere, so it keeps a shorter copy.
+MAX_INLINE_SUMMARY_CHARS = 1_500
+MIN_SUMMARY_ITEM_CHARS = 200
+SUMMARY_OMISSION_RESERVE_CHARS = 200
 MAX_COMMENT_CHARS = 60_000
 OPENROUTER_TIMEOUT_SECONDS = 240
 OPENROUTER_ATTEMPTS = 2
@@ -148,6 +153,7 @@ DOC_PATH_PATTERN = re.compile(r"(^|/)(docs|plans)/|\.(md|rst|txt)$", re.IGNORECA
 HUNK_HEADER_PATTERN = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 BACKTICK_RUN_PATTERN = re.compile(r"`+")
 MENTION_PATTERN = re.compile(r"(?<!\w)@(?=\w)")
+FENCE_PATTERN = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 
 SYSTEM_PROMPT = """\
 You are DeepSeek Review, a senior code reviewer for the Geist repository. You review \
@@ -204,6 +210,8 @@ shown in that file's diff (an added or context line). Use 0 when the finding is 
 tied to one changed line.
 - Order findings from most to least severe. Merge duplicates: report a repeated \
 pattern once and name the other locations.
+- Only the first 3 findings at each severity are posted, so \
+list the most important first within a severity.
 - Do not report style preferences, formatting, naming taste, or issues a linter or \
 type checker would catch unless they hide a bug.
 - Do not praise the change, restate the diff, or pad the review. If there are no \
@@ -2055,6 +2063,22 @@ def normalize_findings(raw_findings: list[Any]) -> list[Finding]:
     return findings[:MAX_FINDINGS]
 
 
+def cap_findings_per_severity(
+    findings: list[Finding], limit: int = MAX_FINDINGS_PER_SEVERITY
+) -> tuple[list[Finding], dict[str, int]]:
+    """Keep the first `limit` findings at each severity; return them and the dropped counts."""
+    kept: list[Finding] = []
+    dropped: dict[str, int] = {}
+    seen: dict[str, int] = {}
+    for finding in findings:
+        seen[finding.severity] = seen.get(finding.severity, 0) + 1
+        if seen[finding.severity] <= limit:
+            kept.append(finding)
+        else:
+            dropped[finding.severity] = dropped.get(finding.severity, 0) + 1
+    return kept, dropped
+
+
 def _classify_agentic_files(
     files: list[dict[str, Any]], repo: BareGitRepo
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]], dict[str, frozenset[int]]]:
@@ -2468,7 +2492,19 @@ def split_findings(
 def sanitize_markdown(text: str, limit: int) -> str:
     # Model output is shaped by untrusted PR content: it must not ping users or teams,
     # and must not forge HTML-comment markers such as Pitchblend's command marker.
+    # Cutting happens before backtick pairing so a code span split by the cut is escaped.
     text = text.replace("<!--", "&lt;!--")
+    cut = limit
+    while True:
+        clipped = text if len(text) <= cut else text[: cut - 1].rstrip() + "…"
+        sanitized = neutralize_mentions(clipped)
+        if len(sanitized) <= limit or cut <= 1:
+            return sanitized
+        cut -= len(sanitized) - limit
+
+
+def neutralize_mentions(text: str) -> str:
+    """Escape @mentions everywhere except inside paired backtick code."""
     runs = list(BACKTICK_RUN_PATTERN.finditer(text))
     next_same_length: list[int | None] = [None] * len(runs)
     next_by_length: dict[int, int] = {}
@@ -2490,21 +2526,97 @@ def sanitize_markdown(text: str, limit: int) -> str:
         position = closer.end()
         run_index = closing_index + 1
     parts.append(MENTION_PATTERN.sub("@\u200b", text[position:]))
-    text = "".join(parts)
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+    return "".join(parts)
 
 
-def format_finding(finding: Finding, *, with_location: bool = False) -> str:
-    heading = f"**{finding.severity.capitalize()} · {finding.category}:** {finding.title}"
-    if with_location and finding.path:
-        location = f"{finding.path}:{finding.line}" if finding.line else finding.path
-        heading = f"`{location}` {heading}"
-    parts = [heading]
+def finding_label(finding: Finding) -> str:
+    return f"**{finding.severity.capitalize()} · {finding.category}:** {finding.title}"
+
+
+def finding_location(finding: Finding) -> str:
+    return f"{finding.path}:{finding.line}" if finding.path and finding.line else finding.path
+
+
+def finding_body(finding: Finding) -> list[str]:
+    parts: list[str] = []
     if finding.detail:
         parts.extend(["", finding.detail])
     if finding.suggestion:
         parts.extend(["", "**Suggestion:**", finding.suggestion])
-    return sanitize_markdown("\n".join(parts), MAX_FINDING_CHARS)
+    return parts
+
+
+def format_finding(finding: Finding) -> str:
+    text = "\n".join([finding_label(finding), *finding_body(finding)])
+    return sanitize_markdown(text, MAX_FINDING_CHARS)
+
+
+def close_open_fence(text: str) -> str:
+    opener = ""
+    for line in text.splitlines():
+        match = FENCE_PATTERN.match(line)
+        if not match:
+            continue
+        marker, rest = match.groups()
+        if not opener:
+            opener = marker
+        elif marker[0] == opener[0] and len(marker) >= len(opener) and not rest.strip():
+            opener = ""
+    return f"{text}\n{opener}" if opener else text
+
+
+def format_finding_item(
+    number: int, finding: Finding, *, posted_inline: bool, limit: int | None = None
+) -> str:
+    """Render one finding as a numbered list item for the review summary.
+
+    Inline findings are capped tighter because their full text is in the inline comment.
+    `limit` lowers the cap further; list indentation is added after it is applied.
+    """
+    location = finding_location(finding)
+    placement = "inline comment" if posted_inline else "not attached to a diff line"
+    where = f"`{location}` · {placement}" if location else placement.capitalize()
+    text = "\n".join([f"{finding_label(finding)} — {where}", *finding_body(finding)])
+    cap = MAX_INLINE_SUMMARY_CHARS if posted_inline else MAX_FINDING_CHARS
+    text = close_open_fence(sanitize_markdown(text, min(cap, limit or cap)))
+    marker = f"{number}. "
+    indent = " " * len(marker)
+    lines = text.splitlines()
+    return "\n".join(
+        [marker + lines[0], *(indent + line if line.strip() else "" for line in lines[1:])]
+    )
+
+
+def fit_finding_item(
+    number: int, finding: Finding, *, posted_inline: bool, budget: int
+) -> str | None:
+    """Render a summary item within `budget` characters, or None if it cannot fit usefully."""
+    limit = budget
+    while limit >= MIN_SUMMARY_ITEM_CHARS:
+        item = format_finding_item(number, finding, posted_inline=posted_inline, limit=limit)
+        if len(item) <= budget:
+            return item
+        limit -= len(item) - budget
+    return None
+
+
+def format_finding_list(placed: list[tuple[Finding, bool]], *, budget: int) -> list[str]:
+    """Render severity-ordered summary items, stopping before the body outgrows `budget`."""
+    lines = ["", "#### Findings"]
+    remaining = budget - len("\n".join(lines)) - SUMMARY_OMISSION_RESERVE_CHARS
+    for number, (finding, posted_inline) in enumerate(placed, start=1):
+        item = fit_finding_item(
+            number, finding, posted_inline=posted_inline, budget=remaining - 2
+        )
+        if item is None:
+            omitted = len(placed) - number + 1
+            lines.extend(
+                ["", f"_{omitted} more finding(s) omitted to fit GitHub's comment size limit._"]
+            )
+            break
+        lines.extend(["", item])
+        remaining -= len(item) + 2
+    return lines
 
 
 def severity_counts(findings: list[Finding]) -> str:
@@ -2524,6 +2636,7 @@ def format_review_body(
     model: str,
     reasoning_effort: str,
     head_sha: str,
+    over_cap: dict[str, int] | None = None,
 ) -> str:
     findings = inline + general
     tally = (
@@ -2531,11 +2644,18 @@ def format_review_body(
         if findings
         else "**Findings:** none."
     )
-    sections = ["### DeepSeek review", "", outcome.summary, "", tally]
-    if general:
-        sections.extend(["", "#### Findings not attached to a diff line"])
-        for finding in general:
-            sections.extend(["", format_finding(finding, with_location=True)])
+    header = ["### DeepSeek review", "", outcome.summary, "", tally]
+    if over_cap:
+        dropped = ", ".join(
+            f"{over_cap[severity]} {severity}" for severity in SEVERITIES if over_cap.get(severity)
+        )
+        header.extend(
+            [
+                "",
+                f"_Not posted (over the {MAX_FINDINGS_PER_SEVERITY}-per-severity cap): "
+                f"{dropped}._",
+            ]
+        )
     scope = [
         f"- Model `{model}` with reasoning effort `{reasoning_effort}` reviewed "
         f"{len(outcome.reviewed_paths)} file(s) at `{head_sha[:12]}`.",
@@ -2567,17 +2687,26 @@ def format_review_body(
             "- Not reviewed (review request failed): "
             + ", ".join(f"`{path}`" for path in outcome.failed)
         )
-    sections.extend(
-        [
-            "",
-            "<details><summary>Review scope and token usage</summary>",
-            "",
-            *scope,
-            "",
-            "</details>",
-        ]
+    details = [
+        "",
+        "<details><summary>Review scope and token usage</summary>",
+        "",
+        *scope,
+        "",
+        "</details>",
+    ]
+    placed = sorted(
+        [(finding, True) for finding in inline] + [(finding, False) for finding in general],
+        key=lambda item: SEVERITIES.index(item[0].severity),
     )
-    return sanitize_markdown("\n".join(sections), MAX_COMMENT_CHARS)
+    finding_list: list[str] = []
+    if placed:
+        fixed_chars = sum(
+            len(sanitize_markdown("\n".join(part), MAX_COMMENT_CHARS)) + 1
+            for part in (header, details)
+        )
+        finding_list = format_finding_list(placed, budget=MAX_COMMENT_CHARS - fixed_chars)
+    return sanitize_markdown("\n".join([*header, *finding_list, *details]), MAX_COMMENT_CHARS)
 
 
 def publish_review(
@@ -2788,16 +2917,16 @@ def main() -> int:
     print(f"::notice title=DeepSeek review usage::{usage_line}")
     write_step_summary(usage_line)
 
-    inline, general = split_findings(outcome.findings, outcome.commentable_lines)
+    findings, over_cap = cap_findings_per_severity(outcome.findings)
+    inline, general = split_findings(findings, outcome.commentable_lines)
     format_options: dict[str, Any] = {
         "model": model,
         "reasoning_effort": reasoning_effort,
         "head_sha": head_sha,
+        "over_cap": over_cap,
     }
     body = format_review_body(outcome, inline=inline, general=general, **format_options)
-    fallback_body = format_review_body(
-        outcome, inline=[], general=outcome.findings, **format_options
-    )
+    fallback_body = format_review_body(outcome, inline=[], general=findings, **format_options)
     publish_review(github, repository, pull_number, head_sha, body, inline, fallback_body)
     return 0
 
