@@ -375,14 +375,14 @@ def test_cli_sanitizes_download_errors(tmp_path, monkeypatch, capsys, failure, m
     assert "private server" not in output.err
 
 
-def test_public_download_does_not_depend_on_display_metadata(tmp_path, monkeypatch):
+def test_public_download_does_not_depend_on_artifact_id_or_name(tmp_path, monkeypatch):
     from dataclasses import replace
 
     import huggingface_hub
 
     requests = []
     monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **kw: requests.append(kw))
-    artifact = replace(models.HISTORY_ENCODER, display_name="Renamed")
+    artifact = replace(models.HISTORY_ENCODER, id="alternate-id", display_name="Renamed")
     manager = models.LocalModelManager(tmp_path, artifacts=(artifact,))
     try:
         manager._download_hugging_face_snapshot(artifact, tmp_path, lambda *_: None)

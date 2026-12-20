@@ -1940,19 +1940,30 @@ class LocalModelManager:
         destination: Path,
         progress: Callable[[int, int | None], None],
     ) -> None:
-        if not artifact.repo_id:
+        if artifact.validation_profile == "history_e5":
+            self._fetch_snapshot(artifact, destination, progress, token=False)
+            return
+
+        token = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+
+        self._fetch_snapshot(artifact, destination, progress, token=token)
+
+    @staticmethod
+    def _fetch_snapshot(
+        artifact: LocalModelArtifact,
+        destination: Path,
+        progress: Callable[[int, int | None], None],
+        *,
+        token: str | bool | None,
+    ) -> None:
+        repo_id = artifact.repo_id
+        if not repo_id:
             raise ValueError(f"Artifact {artifact.id} does not have a snapshot repository")
 
-        from huggingface_hub import snapshot_download
-        from tqdm.auto import tqdm
+        import huggingface_hub
+        import tqdm.auto
 
-        token = (
-            False
-            if artifact.id == HISTORY_ENCODER.id
-            else os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
-        )
-
-        class SnapshotProgress(tqdm):
+        class SnapshotProgress(tqdm.auto.tqdm):
             def __init__(self, *args, **kwargs):
                 kwargs.pop("name", None)
                 kwargs.setdefault("disable", True)
@@ -1968,8 +1979,8 @@ class LocalModelManager:
                 progress(int(self.n), int(self.total) if self.total is not None else None)
                 return result
 
-        snapshot_download(
-            repo_id=artifact.repo_id,
+        huggingface_hub.snapshot_download(
+            repo_id=repo_id,
             revision=artifact.revision or "main",
             token=token,
             local_dir=str(destination),
