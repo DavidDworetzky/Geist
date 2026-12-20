@@ -37,6 +37,7 @@ from app.api.v1.endpoints.jobs import router as jobs_router
 from app.api.v1.endpoints.mcp import router as mcp_router
 from app.api.v1.endpoints.media import router as media_router
 from app.api.v1.endpoints.memory import router as memory_router
+from app.api.v1.endpoints.memory_sync import router as memory_sync_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
 from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
@@ -530,9 +531,10 @@ def authorize_requested_workspace_root(params: CompleteTextParams, request: Requ
 
     Runs before any streaming response starts so failures surface as plain HTTP errors.
     """
+    principal = get_operator_principal(request)
+    params._local_operator = principal.is_local_operator
     if params.workspace_root is None or not params.workspace_root.strip():
         return
-    principal = get_operator_principal(request)
     if not principal.has_capability(OperatorCapability.TOOLS_MANAGE):
         raise HTTPException(status_code=403, detail="Operator capability is required")
     try:
@@ -603,6 +605,7 @@ def _run_chat_completion(params: CompleteTextParams, chat_id: int | None, agent)
         return completion_to_response(completion)
     return chat_orchestrator.complete(
         backend=active_agent,
+        local_operator=params._local_operator,
         prompt=params.prompt,
         workspace_id=workspace_id,
         chat_id=chat_id,
@@ -661,6 +664,7 @@ def _stream_chat_events(
             )
             yield from chat_orchestrator.stream(
                 backend=agent,
+                local_operator=params._local_operator,
                 prompt=params.prompt,
                 workspace_id=workspace_id,
                 chat_id=chat_id,
@@ -1194,6 +1198,7 @@ def create_app(
     app.include_router(models_router, prefix="/api/v1/models", tags=["models"])
     app.include_router(jobs_router, prefix="/api/v1/jobs", tags=["jobs"])
     app.include_router(memory_router, prefix="/api/v1/memory", tags=["memory"])
+    app.include_router(memory_sync_router, prefix="/api/v1/internal/memory-sync", tags=["memory"])
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
     app.include_router(security_router, prefix="/api/v1/security", tags=["security"])

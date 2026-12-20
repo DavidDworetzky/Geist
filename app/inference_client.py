@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 
 from app.inference_pairing import atomic_write, ensure_private_dir
-from app.inference_tailscale import TailnetError, network
+from app.inference_tailscale import Tailnet, TailnetError, TailnetLookupError, network
 from app.runtime_config import default_data_dir
 
 
@@ -53,11 +53,13 @@ def devices():
         raise HTTPException(503, str(error)) from None
 
 
-def verified_target(target: Target) -> tuple[Target, str | None]:
+def verified_target(
+    target: Target, *, snapshot: Tailnet | None = None
+) -> tuple[Target, str | None]:
     if not target.tailscale:
         return target, None
     try:
-        net = network()
+        net = snapshot if snapshot is not None else network()
         peer = net.resolve(target.host)
     except TailnetError as error:
         raise HTTPException(503, str(error)) from None
@@ -102,6 +104,38 @@ def probe(target):
     return hashlib.sha256(cert).hexdigest(), ssl.DER_cert_to_PEM_cert(cert)
 
 
+class _TailnetConnectionError(httpx.ConnectError):
+    pass
+
+
+class _TransportNetwork:
+    """Share a short-lived status lookup only within one pinned client."""
+
+    TTL_SECONDS = 2
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._snapshot: Tailnet | None = None
+        self._expires = 0.0
+
+    @staticmethod
+    def _lookup() -> Tailnet:
+        try:
+            return network()
+        except TailnetLookupError:
+            return network()
+
+    def current(self) -> Tailnet:
+        with self._lock:
+            if self._snapshot is None or time.monotonic() >= self._expires:
+                try:
+                    self._snapshot = self._lookup()
+                except TailnetError as error:
+                    raise _TailnetConnectionError(str(error)) from None
+                self._expires = time.monotonic() + self.TTL_SECONDS
+            return self._snapshot
+
+
 def transport(
     cert: str, *, base_url: str | None = None, identity: str | None = None
 ) -> httpx.Client:
@@ -109,28 +143,27 @@ def transport(
     context.check_hostname = False
     context.load_verify_locations(cadata=cert)
 
-    local_address = None
-    if identity is not None:
-        try:
-            local_address = network().local.host
-        except TailnetError as error:
-            raise httpx.ConnectError(str(error)) from None
+    tailnet = _TransportNetwork() if identity is not None else None
+    local_address = tailnet.current().local.host if tailnet else None
 
     class PinnedTransport(httpx.HTTPTransport):
         def handle_request(self, request):
-            if identity is not None:
+            if tailnet is not None:
                 try:
                     resolved, current = verified_target(
-                        Target(host=request.url.host, port=request.url.port or 443, tailscale=True)
+                        Target(host=request.url.host, port=request.url.port or 443, tailscale=True),
+                        snapshot=tailnet.current(),
                     )
                 except HTTPException as error:
-                    raise httpx.ConnectError(str(error.detail)) from None
+                    raise _TailnetConnectionError(str(error.detail)) from None
                 if (
                     current != identity
                     or request.url.scheme != "https"
                     or resolved.host != request.url.host
                 ):
-                    raise httpx.ConnectError("Tailscale device changed. Inspect the host again.")
+                    raise _TailnetConnectionError(
+                        "Tailscale device changed. Inspect the host again."
+                    )
             try:
                 return super().handle_request(request)
             except httpx.ConnectError as error:
@@ -283,6 +316,8 @@ def pair(target: Confirm):
                 )
                 response.raise_for_status()
                 model = response.json()["data"][0]
+    except _TailnetConnectionError as error:
+        raise HTTPException(503, str(error)) from None
     except (httpx.HTTPError, ValueError, KeyError, IndexError):
         raise HTTPException(503, "Could not verify the inference server") from None
     ensure_private_dir(path.parent)
@@ -305,12 +340,22 @@ def pair(target: Confirm):
     return {"status": "paired", "model": model["id"], "provider": "geist-host-" + fingerprint}
 
 
+def _saved_identity(peer: dict) -> str | None:
+    if "tailscale" not in peer:
+        return None
+    identity = peer["tailscale"]
+    if not isinstance(identity, str) or not re.fullmatch("[a-f0-9]{64}", identity):
+        raise ValueError("Invalid saved Tailscale identity. Inspect the host again.")
+    return identity
+
+
 def create_paired_agent(fingerprint, agent_context, model, generation_config) -> OnlineAgent:
     from agents.online_agent import OnlineAgent
 
     peer = json.loads(record_path(fingerprint).read_text())
     if peer["model"] != model:
         raise ValueError("Host model changed; select the model again")
+    identity = _saved_identity(peer)
     base_url = peer["base"] + "/v1"
     agent = OnlineAgent(
         agent_context,
@@ -323,10 +368,11 @@ def create_paired_agent(fingerprint, agent_context, model, generation_config) ->
         max_retries=1,
     )
     agent.client.close()
-    if "tailscale" in peer:
-        if not re.fullmatch("[a-f0-9]{64}", str(peer["tailscale"])):
-            raise ValueError("Invalid saved Tailscale identity. Inspect the host again.")
-        agent.client = transport(peer["cert"], base_url=base_url, identity=peer["tailscale"])
+    if identity is not None:
+        try:
+            agent.client = transport(peer["cert"], base_url=base_url, identity=identity)
+        except _TailnetConnectionError as error:
+            raise ValueError(str(error)) from None
     else:
         agent.client = transport(peer["cert"], base_url=base_url)
     return agent
@@ -347,6 +393,7 @@ def paired_models():
                     and isinstance(record["tools"], bool)
                 ):
                     raise ValueError
+                identity = _saved_identity(record)
             except (OSError, ValueError, TypeError, KeyError):
                 logging.getLogger(__name__).warning(
                     "Skipping unreadable inference peer %s", path.name
@@ -360,7 +407,7 @@ def paired_models():
                     "provider": provider,
                     "name": record["model"]
                     + " · "
-                    + ("Tailscale · " if "tailscale" in record else "")
+                    + ("Tailscale · " if identity is not None else "")
                     + record["base"].removeprefix("https://"),
                     "context_window": None,
                     "max_output_tokens": None,
