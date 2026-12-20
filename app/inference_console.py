@@ -21,7 +21,7 @@ from app.inference_pairing import (
     ensure_identity,
     ensure_private_dir,
 )
-from app.inference_tailscale import Tailnet, TailnetError, network
+from app.inference_tailscale import Tailnet, TailnetError, TailnetLookupError, network
 from app.runtime_config import default_data_dir
 
 
@@ -38,6 +38,9 @@ class TailnetAccess:
         self.lost = False
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
         if scope["type"] == "http":
             client = scope.get("client")
             if (
@@ -52,7 +55,13 @@ class TailnetAccess:
     async def monitor(self, server):
         try:
             while not server.should_exit:
-                current = await asyncio.to_thread(network)
+                try:
+                    current = await asyncio.to_thread(network)
+                except TailnetLookupError:
+                    self.expires = 0
+                    if server.should_exit:
+                        return
+                    current = await asyncio.to_thread(network)
                 if (current.local.id, current.local.host) != (
                     self.net.local.id,
                     self.net.local.host,

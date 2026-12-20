@@ -3,7 +3,7 @@ import ipaddress
 import json
 import socket
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -93,6 +93,16 @@ def test_discovery_and_pinned_identity(status, monkeypatch):
         client.pair(client.Confirm(**target.model_dump(), **inspected))
 
 
+def test_transport_retries_only_transient_lookups(status, monkeypatch):
+    lookup = Mock(side_effect=[b"malformed", json.dumps(status).encode(), OSError(), OSError()])
+    monkeypatch.setattr(ts, "_status", lookup)
+    assert client._TransportNetwork().current().local.id == "self"
+    assert lookup.call_count == 2
+    with pytest.raises(httpx.ConnectError, match="Unable to verify Tailscale"):
+        client._TransportNetwork().current()
+    assert lookup.call_count == 4
+
+
 @pytest.mark.parametrize("identity", [None, "invalid", 10**63])
 def test_invalid_saved_identity_is_not_offered_or_loaded(tmp_path, monkeypatch, identity):
     monkeypatch.setattr(client, "default_data_dir", lambda: tmp_path)
@@ -161,6 +171,43 @@ def test_reject_unverified_devices(status):
     status["BackendState"] = "Stopped"
     with pytest.raises(HTTPException):
         client.devices()
+
+
+@pytest.mark.asyncio
+async def test_gate_rejects_websocket_before_dispatch(status):
+    app = AsyncMock()
+    send = AsyncMock()
+    gate = TailnetAccess(app, ts.network())
+    await gate({"type": "websocket", "client": ("192.168.1.2", 8443)}, AsyncMock(), send)
+    send.assert_awaited_once_with({"type": "websocket.close", "code": 1008})
+    app.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [True, False])
+async def test_monitor_blocks_requests_during_one_retry(status, monkeypatch, recover):
+    gate = TailnetAccess(FastAPI(), ts.network())
+    server = SimpleNamespace(should_exit=False)
+    attempts = 0
+
+    async def lookup(fn):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ts.TailnetLookupError("timeout")
+        assert gate.expires == 0
+        if not recover:
+            raise ts.TailnetLookupError("timeout")
+        return fn()
+
+    async def stop(delay):
+        server.should_exit = True
+
+    monkeypatch.setattr(console, "asyncio", SimpleNamespace(to_thread=lookup, sleep=stop))
+    await gate.monitor(server)
+    assert attempts == 2
+    assert gate.lost is not recover
+    assert (gate.expires > 0) is recover
 
 
 @pytest.mark.asyncio

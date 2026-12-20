@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
 
 from app.inference_pairing import atomic_write, ensure_private_dir
-from app.inference_tailscale import Tailnet, TailnetError, network
+from app.inference_tailscale import Tailnet, TailnetError, TailnetLookupError, network
 from app.runtime_config import default_data_dir
 
 
@@ -118,11 +118,18 @@ class _TransportNetwork:
         self._snapshot: Tailnet | None = None
         self._expires = 0.0
 
+    @staticmethod
+    def _lookup() -> Tailnet:
+        try:
+            return network()
+        except TailnetLookupError:
+            return network()
+
     def current(self) -> Tailnet:
         with self._lock:
             if self._snapshot is None or time.monotonic() >= self._expires:
                 try:
-                    self._snapshot = network()
+                    self._snapshot = self._lookup()
                 except TailnetError as error:
                     raise _TailnetConnectionError(str(error)) from None
                 self._expires = time.monotonic() + self.TTL_SECONDS
