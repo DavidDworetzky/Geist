@@ -203,6 +203,7 @@ def remove(model: str) -> None:
         ):
             raise ValueError("Finish or cancel pending work first")
         for key in native.MODELS[model][2]:
+            native.invalidate_verified(key)
             native.component(key).unlink(missing_ok=True)
             native.component(key).with_suffix(".part").unlink(missing_ok=True)
         _install.pop(model, None)
@@ -326,6 +327,44 @@ def cancel(workspace: int, job_id: str) -> None:
                 _cancel[job_id].set()
 
 
+def delete_job(workspace: int, job_id: str) -> None:
+    """Delete a finished media job and its files while holding the queue lock."""
+    staged_delete: Path | None = None
+    with _lock, SessionLocal() as db:
+        row = (
+            db.query(MediaJob)
+            .options(defer(MediaJob.recipe))
+            .filter_by(user_id=workspace, id=job_id)
+            .first()
+        )
+        if not row:
+            raise KeyError(job_id)
+        if row.status in PENDING or job_id in _cancel:
+            raise ValueError("Cancel generation first")
+        asset_dir = output(job_id)
+        if asset_dir.is_symlink():
+            asset_dir.unlink()
+        elif asset_dir.exists():
+            staged_delete = asset_dir.with_suffix(".deleting")
+            if staged_delete.exists():
+                shutil.rmtree(staged_delete)
+            try:
+                asset_dir.rename(staged_delete)
+            except OSError as exc:
+                raise OSError("Close playback and retry deletion") from exc
+        db.delete(row)
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            if staged_delete is not None and staged_delete.exists() and not asset_dir.exists():
+                with contextlib.suppress(OSError):
+                    staged_delete.rename(asset_dir)
+            raise
+    if staged_delete is not None:
+        shutil.rmtree(staged_delete, ignore_errors=True)
+
+
 def output(job_id: str) -> Path:
     return native.root() / "assets" / uuid.UUID(job_id).hex
 
@@ -419,10 +458,25 @@ def _consume() -> None:
 
 def _recover() -> None:
     # The process lock excludes any live render under this asset root.
-    for partial in (native.root() / "assets").glob("*.partial"):
+    assets_dir = native.root() / "assets"
+    for partial in assets_dir.glob("*.partial"):
         if re.fullmatch(r"[0-9a-f]{32}\.partial", partial.name) and not partial.is_symlink():
             shutil.rmtree(partial, ignore_errors=True)
     with _lock, SessionLocal() as db:
+        for pending_delete in assets_dir.glob("*.deleting"):
+            if (
+                not re.fullmatch(r"[0-9a-f]{32}\.deleting", pending_delete.name)
+                or pending_delete.is_symlink()
+            ):
+                continue
+            job_id = pending_delete.stem
+            row = db.query(MediaJob.id).filter_by(id=job_id).first()
+            restored_dir = output(job_id)
+            if row and not restored_dir.exists():
+                with contextlib.suppress(OSError):
+                    pending_delete.rename(restored_dir)
+            else:
+                shutil.rmtree(pending_delete, ignore_errors=True)
         for row in (
             db.query(MediaJob).options(defer(MediaJob.recipe)).filter(MediaJob.status.in_(ACTIVE))
         ):
