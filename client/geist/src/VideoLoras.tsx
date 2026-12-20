@@ -4,6 +4,27 @@ export type Selection = { id: string; weight: number };
 type Entry = { id: string; name: string; size: number };
 type Library = { entries: Entry[]; defaults: { loras: Selection[] } };
 
+async function readLibrary(res: Response, failure: string): Promise<Library> {
+  const data = await res.json().catch(() => null);
+  if (!res.ok)
+    throw new Error(typeof data?.detail === 'string' && data.detail.trim() ? data.detail : failure);
+  if (
+    !Array.isArray(data?.entries) ||
+    !Array.isArray(data?.defaults?.loras) ||
+    !data.entries.every(
+      (e: Entry) =>
+        typeof e?.id === 'string' && typeof e.name === 'string' && typeof e.size === 'number',
+    ) ||
+    !data.defaults.loras.every(
+      (a: Selection) =>
+        typeof a?.id === 'string' && typeof a.weight === 'number' && validStrength(a),
+    )
+  ) {
+    throw new Error('The server returned an unreadable LoRA library. Reopen it to refresh.');
+  }
+  return data;
+}
+
 export type DraftSelection = { id: string; weight: number | string };
 
 export function validStrength({ weight }: DraftSelection) {
@@ -73,8 +94,7 @@ function LibraryEditor({
     let active = true;
     fetch(path)
       .then(async (res) => {
-        if (!res.ok) throw new Error('Could not open the local library.');
-        const library = await res.json();
+        const library = await readLibrary(res, 'Could not open the local library.');
         if (active) {
           setData(library);
           setError('');
@@ -113,11 +133,10 @@ function LibraryEditor({
     setError('');
     try {
       const res = await fetch(path + (entry ? '/' + entry.id : ''), init);
-      const result = await res.json();
-      if (!res.ok)
-        throw new Error(
-          typeof result.detail === 'string' ? result.detail : 'Check the file and LoRA settings.',
-        );
+      const result = await readLibrary(
+        res,
+        'Could not update the local LoRA library. Reopen it to refresh.',
+      );
       setData(result);
       if (method === 'PUT') setDraft(undefined);
       if (entry) setDraft((prev) => prev?.filter((a) => a.id !== entry.id));
