@@ -9,7 +9,6 @@ import os
 import threading
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -342,11 +341,24 @@ class ChatOrchestrator:
         arguments = json.loads(json.dumps(call.arguments))
         definition = self.registry.get(call.name, context)
         validated = None
+        argument_error = None
         if definition and definition.arguments_model is not None:
-            # Dispatch returns a structured error for invalid arguments.
-            with suppress(ValidationError):
+            try:
                 validated = definition.arguments_model.model_validate(arguments)
                 arguments = validated.model_dump(mode="json")
+            except ValidationError as exc:
+                # Video calls must fail before approval. Other tools validate at dispatch.
+                if call.name == "video.generate_local":
+                    issue = exc.errors(
+                        include_input=False, include_context=False, include_url=False
+                    )[0]
+                    location = issue["loc"]
+                    field_name = (
+                        location[0]
+                        if location and location[0] in definition.arguments_model.model_fields
+                        else "field"
+                    )
+                    argument_error = f"Invalid video argument {field_name}. {issue['msg']}"
         if call.name in media.LOCAL_TOOLS and arguments.get("seed") is None:
             import secrets
 
@@ -354,7 +366,9 @@ class ChatOrchestrator:
         invocation = ToolCall.create(call.name, arguments)
         if call.name == "video.generate_local":
             if validated is None:
-                context.video_stacks[invocation.id] = None
+                context.video_argument_errors[invocation.id] = (
+                    argument_error or "Invalid video arguments."
+                )
                 return invocation
             try:
                 requested = getattr(validated, "loras", None)
@@ -1254,12 +1268,12 @@ class ChatOrchestrator:
                     session_approved = can_grant and self.grants.allows(
                         grant_scope, call.name, fingerprint
                     )
-                    invalid_video = (
-                        call.id in context.video_stacks and context.video_stacks[call.id] is None
-                    )
+                    video_error = context.video_argument_errors.get(call.id)
+                    if call.id in context.video_stacks and context.video_stacks[call.id] is None:
+                        video_error = video_loras.settings_error(context.local_video_library)
                     requires_approval = bool(
                         definition
-                        and not invalid_video
+                        and not video_error
                         and tool_requires_approval(definition, context)
                         and not session_approved
                     )
@@ -1288,11 +1302,12 @@ class ChatOrchestrator:
                             content=f"BLOCKED: tool was not offered to this model turn: {call.name}",
                             error="tool_not_offered",
                         )
-                    elif invalid_video:
+                    elif video_error:
                         security_block = ToolResult(
                             call=call,
                             status="failed",
-                            content=video_loras.settings_error(context.local_video_library),
+                            content=video_error,
+                            summary=video_error,
                             error="invalid_arguments",
                         )
                     if (

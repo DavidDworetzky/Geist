@@ -867,6 +867,13 @@ def test_preview_locality_is_bound_to_request_and_not_persisted(
         registry.shutdown()
 
 
+@pytest.mark.parametrize("weight", [1, -1, 2, -2])
+def test_whole_number_lora_strengths(weight):
+    payload = {"loras": [{"id": "a" * 64, "weight": weight}]}
+    assert video_loras.Stack.model_validate_json(json.dumps(payload)).loras[0].weight == weight
+    assert video_loras.Stack.model_validate(payload).loras[0].weight == weight
+
+
 def test_nonstreaming_invalid_video_stacks_skip_approval(client, monkeypatch):
     identifier = add_adapter(client)
     client.put("/api/v1/user-settings/", json={"video_model": video_loras.MODEL})
@@ -882,11 +889,14 @@ def test_nonstreaming_invalid_video_stacks_skip_approval(client, monkeypatch):
 
         def stream_model_turn(self, messages, tools, config):
             self.turns += 1
-            if self.turns <= len(stacks):
+            if self.turns == 1:
+                call = ToolCall.create("video.generate_local", {"prompt": "Lake", "seconds": 4})
+                yield ModelEvent.turn_complete(ModelTurn(tool_calls=[call]))
+            elif self.turns <= len(stacks) + 1:
                 tool = next(t for t in tools if t.name == "video.generate_local")
                 assert "loras" in tool.parameters_schema()["properties"]
                 call = ToolCall.create(
-                    tool.name, {"prompt": "Lake", "loras": stacks[self.turns - 1]}
+                    tool.name, {"prompt": "Lake", "loras": stacks[self.turns - 2]}
                 )
                 yield ModelEvent.turn_complete(ModelTurn(tool_calls=[call]))
             else:
@@ -908,7 +918,10 @@ def test_nonstreaming_invalid_video_stacks_skip_approval(client, monkeypatch):
             memory_enabled=False,
             local_operator=True,
         )
-        assert [t.error for t in completion.tool_calls] == ["invalid_arguments"] * 3
+        assert [t.error for t in completion.tool_calls] == ["invalid_arguments"] * 4
+        assert "seconds" in completion.tool_calls[0].result_summary
+        assert "LoRA" not in completion.tool_calls[0].result_summary
+        assert "LoRA" in completion.tool_calls[1].result_summary
         assert all(not t.requires_approval for t in completion.tool_calls)
         assert client.get(API + "/jobs").json() == []
     finally:
@@ -967,6 +980,12 @@ def test_lora_tool_visibility_freeze_and_history(client, monkeypatch):
     assert orchestrator._build_tool_preview(call, online) is None
     online.local_operator = True
     assert first not in json.dumps(call.to_dict())
+    provider_call = orchestrator._without_local_adapters(
+        [ChatMessage(role="assistant", tool_calls=[call])]
+    )[0].tool_calls[0]
+    assert set(provider_call.to_dict()) == {"id", "name", "arguments"}
+    assert "Private style" not in json.dumps(provider_call.to_openai())
+    assert first not in json.dumps(provider_call.to_openai())
     client.put(LORAS, json={"loras": []})
 
     def run(call, ctx):

@@ -190,6 +190,7 @@ class ToolContext:
     local_operator: bool = False
     local_video_library: bool = False
     video_stacks: dict[str, list[dict[str, Any]] | None] = field(default_factory=dict, repr=False)
+    video_argument_errors: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 class InvocationApproval:
