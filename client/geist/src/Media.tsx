@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import VideoLoras, { Selection } from './VideoLoras';
+import VideoLoras, { DraftSelection, normalizeStack, Selection, validStrength } from './VideoLoras';
 import './Media.css';
 
 type Kind = 'image' | 'video';
@@ -460,6 +460,8 @@ function GenerationSettings({
 }) {
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState(initial);
+  const [loras, setLoras] = useState<DraftSelection[] | null | undefined>(initial.loras);
+  const invalidStack = loras?.some((item) => !validStrength(item));
   const video = profile.kind === 'video';
   const patch = (value: Partial<Recipe>) => setForm((prev) => ({ ...prev, ...value }));
   useEffect(() => {
@@ -482,7 +484,8 @@ function GenerationSettings({
         className="media-form"
         onSubmit={(event) => {
           event.preventDefault();
-          apply(form);
+          if (invalidStack) return;
+          apply({ ...form, loras: loras ? normalizeStack(loras) : loras });
           close();
         }}
       >
@@ -568,26 +571,22 @@ function GenerationSettings({
               </>
             )}
           </div>
-          {video && (
-            <VideoLoras
-              model={profile.id}
-              value={form.loras}
-              change={(loras) => patch({ loras })}
-            />
-          )}
+          {video && <VideoLoras model={profile.id} value={loras} change={setLoras} />}
         </div>
         <footer className="media-actions">
-          <button type="button" onClick={() => patch({ ...profile.defaults, loras: null })}>
+          <button
+            type="button"
+            onClick={() => {
+              patch(profile.defaults);
+              setLoras(null);
+            }}
+          >
             Reset preset
           </button>
           <button type="button" onClick={close}>
             Cancel
           </button>
-          <button
-            className="button"
-            type="submit"
-            disabled={form.loras?.some((a) => !a.weight || Math.abs(a.weight) > 2)}
-          >
+          <button className="button" type="submit" disabled={invalidStack}>
             Apply
           </button>
         </footer>
