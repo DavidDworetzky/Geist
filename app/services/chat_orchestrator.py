@@ -358,7 +358,7 @@ class ChatOrchestrator:
                 return invocation
             try:
                 requested = getattr(validated, "loras", None)
-                if getattr(validated, "disable_loras", False):
+                if not context.local_operator or getattr(validated, "disable_loras", False):
                     requested = []
                 if requested != []:
                     requested = video_loras.library(context.workspace_id).resolve(requested)

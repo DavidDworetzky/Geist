@@ -271,7 +271,14 @@ def submit(
     options: native.Prompt,
     chat_id: int | None,
     run_id: str | None = None,
+    *,
+    local_operator: bool = False,
 ) -> dict:
+    if model == video_loras.MODEL and not local_operator:
+        if getattr(options, "loras", None):
+            raise ValueError("Only the local operator can select LoRAs")
+        # Bind the idempotency hash to Off before looking up previous jobs.
+        options = options.model_copy(update={"loras": []})
     digest = hashlib.sha256(
         json.dumps([model, options.model_dump(), chat_id], sort_keys=True).encode()
     ).hexdigest()

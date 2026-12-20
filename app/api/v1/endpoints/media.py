@@ -49,6 +49,25 @@ def loras(model: str, operator: OperatorPrincipal = Depends(local_manager)):
         raise HTTPException(503, str(exc)) from exc
 
 
+def _storage_error(exc: OSError) -> HTTPException:
+    if exc.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)} or getattr(
+        exc, "winerror", None
+    ) in {39, 112}:
+        return HTTPException(
+            507, "Cannot update the LoRA library. Check available disk space or quota."
+        )
+    if (
+        isinstance(exc, PermissionError)
+        or exc.errno in {errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS}
+        or getattr(exc, "winerror", None) in {32, 33}
+    ):
+        return HTTPException(
+            409,
+            "Cannot update the LoRA library. Check library permissions and close any open file before retrying.",
+        )
+    return HTTPException(500, "Cannot update the LoRA library. Check local storage.")
+
+
 @router.post("/loras/{model}", status_code=201)
 def import_adapter(
     model: str,
@@ -67,22 +86,7 @@ def import_adapter(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except OSError as exc:
-        if exc.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)} or getattr(
-            exc, "winerror", None
-        ) in {39, 112}:
-            raise HTTPException(
-                507, "Unable to store LoRA. Check available disk space or quota."
-            ) from exc
-        if (
-            isinstance(exc, PermissionError)
-            or exc.errno in {errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS}
-            or getattr(exc, "winerror", None) in {32, 33}
-        ):
-            raise HTTPException(
-                409,
-                "Cannot store LoRA. Check library permissions and close any open file before retrying.",
-            ) from exc
-        raise HTTPException(500, "Unable to store LoRA. Check local storage.") from exc
+        raise _storage_error(exc) from exc
 
 
 @router.put("/loras/{model}")
@@ -91,6 +95,8 @@ def save_stack(
 ):
     try:
         return video_loras.set_defaults(operator.workspace_id, model, stack)
+    except OSError as exc:
+        raise _storage_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -102,9 +108,7 @@ def delete_adapter(
     try:
         return media.remove_lora(operator.workspace_id, model, identifier)
     except OSError as exc:
-        raise HTTPException(
-            409, "Cannot remove LoRA. Check local storage and close any open file before retrying."
-        ) from exc
+        raise _storage_error(exc) from exc
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
@@ -143,6 +147,7 @@ def generate(body: Request, operator: OperatorPrincipal = Depends(_write)):
                 body.model_dump(include=set(native.Options.model_fields))
             ),
             body.chat_id,
+            local_operator=operator.is_local_operator,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc

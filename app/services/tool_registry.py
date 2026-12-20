@@ -533,21 +533,25 @@ class ToolRegistry:
                 )
             arguments = call.arguments
 
-        if (
-            call.name == "video.generate_local"
-            and (
-                call.id in context.video_stacks
-                or context.invocation_approval is not None
-                or expected_approval_fingerprint is not None
-            )
-            and context.video_stacks.get(call.id) is None
-        ):
-            return ToolResult(
-                call=call,
-                status="failed",
-                error="tool_unavailable",
-                content=video_loras.settings_error(context.local_video_library),
-            )
+        if call.name == "video.generate_local":
+            if call.id in context.video_stacks:
+                if context.video_stacks[call.id] is None:
+                    return ToolResult(
+                        call=call,
+                        status="failed",
+                        error="tool_unavailable",
+                        content=video_loras.settings_error(context.local_video_library),
+                    )
+            elif (
+                context.invocation_approval is not None or expected_approval_fingerprint is not None
+            ):
+                # An approval cannot authorize defaults that changed after the preview.
+                return ToolResult(
+                    call=call,
+                    status="failed",
+                    error="approval_stale",
+                    content="The approved video settings are missing. Request a fresh preview.",
+                )
         handler = definition.handler
         assert handler is not None  # guaranteed by ToolDefinition.__post_init__
         handler_context = replace(context, current_call_id=call.id)
@@ -750,6 +754,7 @@ def build_default_tool_registry(
                 arguments,
                 context.chat_id,
                 context.run_id,
+                local_operator=context.local_operator,
             )
             return ToolExecutionOutput(
                 content=f"Local {kind} queued. The card updates automatically.",

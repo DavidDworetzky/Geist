@@ -491,7 +491,7 @@ def test_inherited_output_handle_cannot_stall_worker(tmp_path, monkeypatch, outc
         (OSError(errno.EIO, "unknown"), 500, "local storage"),
     ],
 )
-def test_adapter_import_storage_errors(client, monkeypatch, error, status, message):
+def test_adapter_storage_errors(client, monkeypatch, error, status, message):
     def fail_import(*args):
         raise error
 
@@ -499,8 +499,15 @@ def test_adapter_import_storage_errors(client, monkeypatch, error, status, messa
     response = client.post(
         LORAS, files={"file": ("adapter.safetensors", b"test")}, data={"name": "Sample"}
     )
-    assert response.status_code == status
-    assert message in response.json()["detail"]
+    monkeypatch.setattr(video_loras, "set_defaults", fail_import)
+    monkeypatch.setattr(media, "remove_lora", fail_import)
+    for result in (
+        response,
+        client.put(LORAS, json={"loras": []}),
+        client.delete(LORAS + "/" + "a" * 64),
+    ):
+        assert result.status_code == status
+        assert message in result.json()["detail"]
 
 
 def test_adapter_import_limit(client, monkeypatch):
@@ -614,7 +621,9 @@ def test_unreadable_library_isolated_from_chat_and_gallery(client, monkeypatch):
     client.put(LORAS, json={"loras": [{"id": identifier}]})
     client.put("/api/v1/user-settings/", json={"video_model": video_loras.MODEL})
     monkeypatch.setattr(native, "render", fake_render)
-    job = media.submit(1, "good", video_loras.MODEL, native.Options(prompt="Lake"), None)
+    job = media.submit(
+        1, "good", video_loras.MODEL, native.Options(prompt="Lake"), None, local_operator=True
+    )
     wait_for(client, job["id"], "succeeded")
     path = video_loras.directory(1, video_loras.MODEL) / "library.json"
     saved = path.read_bytes()
@@ -688,6 +697,36 @@ def test_corrupt_pending_recipe_prevents_deletion(client, monkeypatch):
     assert client.get(LORAS).json()["entries"]
 
 
+def test_remote_operator_cannot_inherit_private_stack(client, monkeypatch):
+    from app.security.operator import OperatorCapability, OperatorPrincipal, get_operator_principal
+
+    identifier = add_adapter(client)
+    stack = [{"id": identifier, "weight": 0.75}]
+    client.put(LORAS, json={"loras": stack})
+    monkeypatch.setattr(native, "render", fake_render)
+    body = {"model": video_loras.MODEL, "request_id": "remote-video-1", "prompt": "Lake"}
+    principal = OperatorPrincipal(
+        "remote",
+        "remote",
+        1,
+        False,
+        frozenset({OperatorCapability.WORKSPACE_READ, OperatorCapability.WORKSPACE_WRITE}),
+    )
+    with monkeypatch.context() as patch:
+        patch.setitem(client.app.dependency_overrides, get_operator_principal, lambda: principal)
+        assert client.post(API + "/jobs", json={**body, "loras": stack}).status_code == 403
+        response = client.post(API + "/jobs", json=body)
+        assert response.status_code == 202
+        assert (
+            client.post(API + "/jobs", json={**body, "loras": []}).json()["id"]
+            == response.json()["id"]
+        )
+    job = wait_for(client, response.json()["id"], "succeeded")
+    assert not job["recipe"].get("loras")
+    assert client.get(LORAS).json()["defaults"]["loras"] == stack
+    assert client.post(API + "/jobs", json=body).status_code == 422
+
+
 def test_default_stack_and_direct_overrides(client, monkeypatch):
     first, second = add_adapter(client), add_adapter(client, 1)
     stack = [{"id": first, "weight": 0.6}, {"id": second, "weight": -0.3}]
@@ -696,6 +735,8 @@ def test_default_stack_and_direct_overrides(client, monkeypatch):
     monkeypatch.setattr(native, "render", fake_render)
     with media.text_turn(True):
         queued = client.post(API + "/jobs", json=body).json()
+        assert "recipe" not in queued and "private_loras" not in queued
+        assert first not in json.dumps(media.card(queued).to_dict())
         assert client.delete(LORAS + "/" + first).status_code == 409
     job = wait_for(client, queued["id"], "succeeded")
     assert job["recipe"]["loras"] == stack
@@ -770,6 +811,8 @@ def test_preview_locality_is_bound_to_request_and_not_persisted(
         assert events[-1].event == "done"
         with media.SessionLocal() as db:
             history = db.query(media.ChatSession).one().chat_history
+            recipe = json.loads(db.query(media.MediaJob).one().recipe)
+            assert bool(recipe.get("loras")) is local_operator
             assert identifier not in history and "Private style" not in history
     finally:
         registry.shutdown()
@@ -847,6 +890,9 @@ def test_lora_tool_visibility_freeze_and_history(client, monkeypatch):
     missing = context("absent")
     raw = ToolCall.create(name, {"prompt": "Lake"})
     missing.invocation_approval = InvocationApproval(raw)
+    result = registry.execute(raw, missing)
+    assert result.error == "approval_stale" and "fresh preview" in result.content
+    missing.video_stacks[raw.id] = None
     result = registry.execute(raw, missing)
     assert result.error == "tool_unavailable"
     assert '{"disable_loras": true}' in result.content and '"loras":' not in result.content

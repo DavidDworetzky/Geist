@@ -421,8 +421,8 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
                         remaining -= len(chunk)
                 if finished:
                     break
-                if not buffered:
-                    cancel.wait(0.01 if fd is not None else 0.25)
+                # Back off while idle, but let a verbose worker drain its small OS pipe.
+                cancel.wait(0.001 if buffered else 0.1 if fd is not None else 0.25)
         finally:
             if process.poll() is None:
                 process.kill()
