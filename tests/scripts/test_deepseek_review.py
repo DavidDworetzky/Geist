@@ -1308,11 +1308,43 @@ def test_sanitize_markdown_does_not_trust_mismatched_backtick_runs() -> None:
     assert "@\u200bOrg/team" in sanitized
 
 
-def test_format_finding_renders_severity_location_and_suggestion() -> None:
-    rendered = deepseek.format_finding(finding(), with_location=True)
+def test_format_finding_renders_severity_detail_and_suggestion() -> None:
+    rendered = deepseek.format_finding(finding())
 
-    assert rendered.startswith("`app/a.py:11` **High · correctness:** Off by one")
+    assert rendered.startswith("**High · correctness:** Off by one\n\nThe loop skips")
     assert "**Suggestion:**\nUse `range(len(items))`." in rendered
+
+
+def test_format_finding_item_renders_an_indented_list_item_with_placement() -> None:
+    inline_item = deepseek.format_finding_item(2, finding(), posted_inline=True)
+    general_item = deepseek.format_finding_item(
+        10, finding(severity="low", path="", line=0, suggestion=""), posted_inline=False
+    )
+
+    assert inline_item == (
+        "2. **High · correctness:** Off by one — `app/a.py:11` · inline comment\n"
+        "\n"
+        "   The loop skips the last item.\n"
+        "\n"
+        "   **Suggestion:**\n"
+        "   Use `range(len(items))`."
+    )
+    assert general_item == (
+        "10. **Low · correctness:** Off by one — Not attached to a diff line\n"
+        "\n"
+        "    The loop skips the last item."
+    )
+
+
+def test_format_finding_item_caps_inline_text_and_closes_cut_code_fences() -> None:
+    long_suggestion = "```python\n" + "x = 1\n" * 1_000 + "```"
+    item = deepseek.format_finding_item(
+        1, finding(suggestion=long_suggestion), posted_inline=True
+    )
+
+    assert len(item) < deepseek.MAX_INLINE_SUMMARY_CHARS * 2
+    assert item.rstrip().endswith("```")
+    assert sum(line.strip().startswith("```") for line in item.splitlines()) % 2 == 0
 
 
 def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
@@ -1349,7 +1381,16 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
 
     assert body.startswith("### DeepSeek review\n\nAdds a cache.")
     assert "**Findings:** 1 high, 1 low (1 inline)." in body
-    assert "#### Findings not attached to a diff line" in body
+    assert (
+        "#### Findings\n\n1. **High · correctness:** Off by one — `app/a.py:11` · inline comment"
+        in body
+    )
+    assert (
+        "\n2. **Low · correctness:** Off by one — `app/a.py` · not attached to a diff line"
+        in body
+    )
+    assert body.count("Off by one") == 2
+    assert body.index("#### Findings") < body.index("<details>")
     assert "`abcdef123456`" in body
     assert "prompt 12,000 tokens (1,000 cached)" in body
     assert "completion 3,000 tokens (2,000 reasoning); cost $0.0420" in body
@@ -1379,6 +1420,72 @@ def test_format_review_body_summarizes_counts_scope_and_usage() -> None:
         head_sha="abcdef1234567890",
     )
     assert "Mode: agentic (3 turn(s), 5 read-only tool call(s))." in agentic_body
+
+
+def test_sanitize_markdown_escapes_mentions_in_a_code_span_split_by_the_cut() -> None:
+    sanitized = deepseek.sanitize_markdown("intro `call @Org/team " + "x" * 50 + "`", 30)
+
+    assert "@\u200bOrg/team" in sanitized
+    assert len(sanitized) <= 30
+
+
+def test_close_open_fence_matches_tilde_and_longer_backtick_fences() -> None:
+    assert deepseek.close_open_fence("~~~python\nx = 1") == "~~~python\nx = 1\n~~~"
+    assert deepseek.close_open_fence("````\n```\nx") == "````\n```\nx\n````"
+    assert deepseek.close_open_fence("```py\nx\n```") == "```py\nx\n```"
+    assert deepseek.close_open_fence("~~~\nx\n```") == "~~~\nx\n```\n~~~"
+
+
+def test_format_review_body_stays_under_the_comment_limit_and_keeps_details() -> None:
+    outcome = deepseek.ReviewOutcome(
+        summary="Large review.",
+        findings=[],
+        commentable_lines={},
+        reviewed_paths=["app/a.py"],
+        skipped=[],
+        unreviewed=[],
+    )
+    detail = "\n".join(["line"] * 2_000)
+    findings = [finding(title=f"Finding {index}", detail=detail) for index in range(20)]
+
+    body = deepseek.format_review_body(
+        outcome, inline=[], general=findings, model="m", reasoning_effort="high", head_sha="abc"
+    )
+
+    assert len(body) <= deepseek.MAX_COMMENT_CHARS
+    assert body.rstrip().endswith("</details>")
+    assert "more finding(s) omitted to fit GitHub's comment size limit." in body
+    assert "1. **High · correctness:** Finding 0" in body
+
+
+def test_format_review_body_lists_inline_and_unattached_findings_by_severity() -> None:
+    outcome = deepseek.ReviewOutcome(
+        summary="Adds a cache.",
+        findings=[],
+        commentable_lines={},
+        reviewed_paths=["app/a.py"],
+        skipped=[],
+        unreviewed=[],
+    )
+
+    body = deepseek.format_review_body(
+        outcome,
+        inline=[finding(severity="low", title="Inline low"), finding(title="Inline high")],
+        general=[finding(severity="critical", title="Loose critical", line=0)],
+        model="m",
+        reasoning_effort="high",
+        head_sha="abcdef1234567890",
+    )
+    empty = deepseek.format_review_body(
+        outcome, inline=[], general=[], model="m", reasoning_effort="high", head_sha="abc"
+    )
+
+    assert "**Findings:** 1 critical, 1 high, 1 low (2 inline)." in body
+    titles = ["1. **Critical", "2. **High", "3. **Low"]
+    assert [body.index(title) for title in titles] == sorted(body.index(t) for t in titles)
+    assert "Loose critical — `app/a.py` · not attached to a diff line" in body
+    assert "Inline low — `app/a.py:11` · inline comment" in body
+    assert "**Findings:** none." in empty and "#### Findings" not in empty
 
 
 def test_run_review_chunks_requests_and_aggregates_results() -> None:
@@ -1631,6 +1738,100 @@ def test_main_uses_deepseek_defaults_and_ignores_legacy_qwen_env_var() -> None:
         "deepseek/deepseek-v4.1-flash-1214",
         "high",
     )
+
+
+def test_cap_findings_per_severity_keeps_the_first_three_at_each_severity() -> None:
+    findings = [finding(title=f"high {index}") for index in range(5)] + [
+        finding(severity="low", title="low 0"),
+        finding(severity="low", title="low 1"),
+    ]
+
+    kept, dropped = deepseek.cap_findings_per_severity(findings)
+
+    assert [item.title for item in kept] == ["high 0", "high 1", "high 2", "low 0", "low 1"]
+    assert dropped == {"high": 2}
+    assert deepseek.cap_findings_per_severity([]) == ([], {})
+
+
+def test_format_review_body_notes_findings_dropped_by_the_severity_cap() -> None:
+    outcome = deepseek.ReviewOutcome(
+        summary="s", findings=[], commentable_lines={}, reviewed_paths=[], skipped=[], unreviewed=[]
+    )
+    options: dict[str, Any] = {"model": "m", "reasoning_effort": "high", "head_sha": "abc"}
+
+    body = deepseek.format_review_body(
+        outcome, inline=[finding()], general=[], over_cap={"low": 1, "critical": 4}, **options
+    )
+    uncapped = deepseek.format_review_body(outcome, inline=[finding()], general=[], **options)
+
+    assert "**Findings:** 1 high (1 inline).\n\n" in body
+    assert "_Not posted (over the 3-per-severity cap): 4 critical, 1 low._" in body
+    assert "Not posted" not in uncapped
+
+
+def test_main_posts_at_most_three_findings_per_severity() -> None:
+    def raw(severity: str, category: str, line: int, title: str) -> dict[str, Any]:
+        return {
+            "severity": severity,
+            "category": category,
+            "path": "app/a.py",
+            "line": line,
+            "title": title,
+            "detail": "d",
+        }
+
+    raw_findings = [raw("medium", "correctness", 11, f"medium {index}") for index in range(5)]
+    raw_findings.append(raw("low", "tests", 0, "low 0"))
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        event_path = Path(tmp_dir) / "event.json"
+        event_path.write_text(
+            json.dumps(
+                {
+                    "repository": {"full_name": "o/r"},
+                    "pull_request": {"number": 12, "draft": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        github = mock.Mock()
+        github.request.side_effect = [
+            {
+                "number": 12,
+                "title": "t",
+                "body": "",
+                "base": {"ref": "main"},
+                "head": {"ref": "b", "sha": "abcdef1234567890"},
+            },
+            None,
+        ]
+        github.paginate.return_value = [changed_file("app/a.py", status="added")]
+        environment = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_TOKEN": "gh-token",
+            "OPENROUTER_API_KEY": "or-key",
+        }
+        with (
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(deepseek, "GitHubClient", return_value=github),
+            mock.patch.object(
+                deepseek,
+                "request_review",
+                return_value=({"summary": "ok", "findings": raw_findings}, {"cost": 0.001}),
+            ),
+        ):
+            assert deepseek.main() == 0
+
+    method, path, payload = github.request.call_args.args
+    assert (method, path) == ("POST", "/repos/o/r/pulls/12/reviews")
+    assert [comment["body"].split("\n")[0] for comment in payload["comments"]] == [
+        f"**Medium · correctness:** medium {index}" for index in range(3)
+    ]
+    body = payload["body"]
+    assert "**Findings:** 3 medium, 1 low (3 inline)." in body
+    assert "_Not posted (over the 3-per-severity cap): 2 medium._" in body
+    assert "medium 3" not in body and "medium 4" not in body
+    assert "4. **Low · tests:** low 0 — `app/a.py` · not attached to a diff line" in body
 
 
 def test_main_respects_deepseek_env_var_overrides() -> None:
