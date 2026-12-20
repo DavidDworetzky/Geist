@@ -92,12 +92,18 @@ def _timestamp(turn: dict) -> datetime | None:
 
 
 def _source_id(row: ChatSession, turn: dict, index: int, role: str) -> str:
+    return message_source_id(row.user_id, row.chat_session_id, turn, index, role)
+
+
+def message_source_id(
+    workspace: int | None, chat: int | None, turn: dict, index: int, role: str
+) -> str:
     turn_id = turn.get("turn_id")
     identity = turn_id if isinstance(turn_id, str) and turn_id else index
     # Bind legacy positions to the original pair as adjacent turns may repeat a reply.
     fields = [
-        row.user_id,
-        row.chat_session_id,
+        workspace,
+        chat,
         identity,
         role,
         turn.get("timestamp"),

@@ -88,6 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     index = commands.add_parser("history-index", help="maintain the optional local recall cache")
     index.add_argument("action", choices=("build", "clear"))
     index.add_argument("--data-dir", required=True, help="directory containing geist.sqlite3")
+    index.add_argument("--semantic", action="store_true", help="target the separate local E5 index")
     index.set_defaults(handler=_history_index_command)
 
     encoder = commands.add_parser("history-encoder", help="manage the optional local E5 encoder")
@@ -266,13 +267,13 @@ def _history_index_command(args: argparse.Namespace) -> int:
 
     from app.models.database.database_config import DatabaseConfig, create_database_engine
     from app.models.database.geist_user import DEFAULT_WORKSPACE_KEY, GeistUser
-    from app.services.history_index import build_index, clear_index
+    from app.services.history_index import Cache, build_index, clear_index
 
     url = URL.create("sqlite", database=str(path))
     engine = create_database_engine(DatabaseConfig("sqlite", str(url)))
     try:
         if args.action == "clear":
-            clear_index(engine)
+            clear_index(engine, Cache.SEMANTIC if args.semantic else Cache.FILTER)
             print("Local history index removed")
             return 0
         with engine.connect() as conn:
@@ -282,7 +283,13 @@ def _history_index_command(args: argparse.Namespace) -> int:
         if workspace is None:
             raise RuntimeError("Default workspace unavailable")
         built = current = deferred = 0
-        for batch in build_index(engine, workspace):
+        if args.semantic:
+            from app.services.semantic_history_index import build_managed_index
+
+            batches = build_managed_index(engine, workspace)
+        else:
+            batches = build_index(engine, workspace)
+        for batch in batches:
             built += batch.built
             current += batch.current
             deferred += batch.deferred

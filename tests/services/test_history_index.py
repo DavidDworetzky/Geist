@@ -1,10 +1,15 @@
 import json
+import os
 import secrets
 from concurrent.futures import CancelledError
+from pathlib import Path
+from statistics import median
 from threading import Event
+from time import perf_counter
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import inspect, select
+from sqlalchemy import column, inspect, select, table
 from sqlalchemy.exc import OperationalError
 
 from app import cli
@@ -13,7 +18,11 @@ from app.models.database.database_config import DatabaseConfig, create_database_
 from app.models.database.geist_user import GeistUser
 from app.models.database.memory import MemoryFolder
 from app.security import crypto, storage_key
+from app.services import conversation_search as search
+from app.services import history_encoder as e5
 from app.services import history_index as index
+from app.services import semantic_history_index as semantic
+from app.services.embedding_service import cosine_similarity, pack_vector, unpack_vector
 from app.services.history_filter import VERSION, build_filter, may_match, open_filter
 
 
@@ -168,21 +177,26 @@ def test_payload_binding_and_repair(database):
         "UPDATE chat_session SET memory_mode = 'private'",
         "UPDATE chat_session SET folder_id = NULL",
         "UPDATE memory_folder SET user_id = 2 WHERE folder_id = 1",
+        "UPDATE geist_user SET workspace_key = 'changed' WHERE user_id = 1",
         "DELETE FROM chat_session",
         "INSERT OR REPLACE INTO chat_session SELECT * FROM chat_session",
     ],
 )
-def test_changes_invalidate_transactionally(database, statement):
+def test_changes_invalidate_transactionally(database, statement, encoder):
     _add(database, folder_id=1)
     list(index.build_index(database, 1))
+    list(semantic.build_semantic_index(database, 1, encoder))
     with database.connect() as conn:
         conn.exec_driver_sql(statement)
         assert not conn.exec_driver_sql("SELECT 1 FROM history_filter").first()
+        assert not conn.exec_driver_sql("SELECT 1 FROM history_semantic").first()
         conn.rollback()
     assert _read(_rows(database)[0])
+    assert _vectors(_semantic_rows(database)[0])
     with database.begin() as conn:
         conn.exec_driver_sql(statement)
     assert not _rows(database)
+    assert not _semantic_rows(database)
 
 
 def test_stale_worker_cannot_republish_after_replacement(database, monkeypatch):
@@ -603,3 +617,285 @@ def test_concurrent_clear_falls_back_and_does_not_recreate_index(database, recal
     monkeypatch.setattr(index, "select_candidates", clear_then_select)
     assert recall("maple").matches[0].chat_id == 1
     assert not inspect(database).has_table("history_filter")
+
+
+_UNIT = [0.6, 0.8] + [0.0] * (e5.DIMENSIONS - 2)
+
+
+@pytest.fixture
+def encoder():
+    calls = []
+
+    def encode(texts, kind, cancel):
+        assert kind == "passage"
+        calls.extend(texts)
+        return [_UNIT] * len(texts)
+
+    return SimpleNamespace(encode=encode, calls=calls)
+
+
+def _semantic_rows(engine):
+    with engine.connect() as conn:
+        return conn.exec_driver_sql(
+            "SELECT chat_id, generation, version, payload FROM history_semantic ORDER BY chat_id"
+        ).all()
+
+
+def _vectors(row):
+    return semantic.open_vectors(
+        row.payload, index._key(index.Cache.SEMANTIC), 1, row.chat_id, row.generation, row.version
+    )
+
+
+def test_semantic_scope_and_source_binding(database, tmp_path, encoder):
+    turn = {"turn_id": "stable-id", "user": "Blue maple", "ai": "Tuesday", "tool_calls": "secret"}
+    _add(database, chat_history=json.dumps([turn, {"ai": "  ", "artifacts": "private"}]))
+    _add(database, 2, memory_mode="private")
+    _add(database, 3, folder_id=1)
+    _add(database, 4, folder_id=2)
+    _add(database, 5, local_only_taint=True)
+    _add(database, 6, memory_enabled=False)
+    _add(database, 7, user_id=2)
+    assert not inspect(database).has_table("history_semantic")
+    assert sum(p.built for p in semantic.build_semantic_index(database, 1, encoder)) == 3
+    assert (
+        encoder.calls == ["Blue maple", "Tuesday"] + ["Blue maple project", "Release Tuesday"] * 2
+    )
+    rows = _semantic_rows(database)
+    assert [r.chat_id for r in rows] == [1, 2, 3]
+    assert all(crypto.is_encrypted_bytes(row.payload) for row in rows)
+    assert not inspect(database).has_table("history_filter")
+    records = _vectors(rows[0])
+    assert len(records) == 2 * semantic._RECORD_SIZE
+    disk = (tmp_path / "geist.sqlite3").read_bytes()
+    assert pack_vector(_UNIT) not in disk and b"Blue maple" not in disk
+    for role, name in enumerate(("user", "ai")):
+        offset = role * semantic._RECORD_SIZE
+        source = bytes.fromhex(
+            search._source_id(ChatSession(user_id=1, chat_session_id=1), turn, 0, name)
+        )
+        assert source not in disk
+        assert semantic._HEADER.unpack_from(records, offset) == (
+            source,
+            0,
+            role,
+            0,
+            len(turn[name]),
+        )
+        assert records[
+            offset + semantic._HEADER.size : offset + semantic._RECORD_SIZE
+        ] == pack_vector(_UNIT)
+    encoder.calls.clear()
+    assert sum(p.current for p in semantic.build_semantic_index(database, 1, encoder)) == 3
+    assert not encoder.calls and _semantic_rows(database) == rows
+    with database.begin() as conn:
+        conn.execute(
+            ChatSession.__table__.update()
+            .where(ChatSession.chat_session_id == 1)
+            .values(chat_history=json.dumps([{**turn, "ai": "Wednesday"}]))
+        )
+    list(semantic.build_semantic_index(database, 1, encoder))
+    assert encoder.calls == ["Blue maple", "Wednesday"]
+    assert _vectors(_semantic_rows(database)[0])[:32] != records[:32]
+
+
+def test_semantic_repair_and_recipe_change(database, encoder, monkeypatch):
+    _add(database)
+    list(semantic.build_semantic_index(database, 1, encoder))
+    row = _semantic_rows(database)[0]
+    key = index._key(index.Cache.SEMANTIC)
+    for workspace, chat, generation, version in [
+        (2, 1, row.generation, row.version),
+        (1, 2, row.generation, row.version),
+        (1, 1, bytes(16), row.version),
+        (1, 1, row.generation, row.version + 1),
+    ]:
+        assert semantic.open_vectors(row.payload, key, workspace, chat, generation, version) is None
+    assert (
+        semantic.open_vectors(row.payload, index._key(), 1, 1, row.generation, row.version) is None
+    )
+    monkeypatch.setattr(e5, "ENCODING_ID", "new-revision")
+    assert _vectors(row) is None
+    assert next(semantic.build_semantic_index(database, 1, encoder)).built == 1
+    with database.begin() as conn:
+        conn.exec_driver_sql("UPDATE history_semantic SET payload = ?", (row.payload[:-1],))
+    assert next(semantic.build_semantic_index(database, 1, encoder)).built == 1
+    with database.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER history_semantic_chat_update")
+        conn.exec_driver_sql("UPDATE chat_session SET chat_history = 'invalid'")
+    assert next(semantic.build_semantic_index(database, 1, encoder)).deferred == 1
+    assert _semantic_rows(database)[0].payload is None
+
+
+def test_semantic_long_message_offsets_and_whole_chat_budget(database, encoder, monkeypatch):
+    _add(database, message="abcdefghij")
+    original = encoder.encode
+
+    def limited(texts, kind, cancel):
+        if any(len(t) > 8 for t in texts):
+            raise e5.InputTooLongError()
+        return original(texts, kind, cancel)
+
+    encoder.encode = limited
+    monkeypatch.setattr(semantic, "_MAX_PASSAGES", 3)
+    assert next(semantic.build_semantic_index(database, 1, encoder)).deferred == 1
+    assert _semantic_rows(database)[0].payload is None
+    encoder.calls.clear()
+    monkeypatch.setattr(semantic, "_MAX_PASSAGES", 4)
+    assert next(semantic.build_semantic_index(database, 1, encoder)).built == 1
+    assert encoder.calls == ["abcde", "fghij", "Release", " Tuesday"]
+    records = _vectors(_semantic_rows(database)[0])
+    assert [
+        semantic._HEADER.unpack_from(records, i * semantic._RECORD_SIZE)[2:] for i in range(4)
+    ] == [(0, 0, 5), (0, 5, 10), (1, 0, 7), (1, 7, 15)]
+
+
+@pytest.mark.parametrize("action", ["revoke", "lock", "cancel", "fail"])
+def test_semantic_interrupt_during_encode(database, encoder, monkeypatch, action):
+    _add(database)
+    _add(database, 2)
+    cancel = Event()
+    worker = semantic.build_semantic_index(database, 1, encoder, cancel=cancel)
+    first = next(worker)
+    assert first.built == 1
+
+    def interrupt(*args):
+        if action == "revoke":
+            with database.begin() as conn:
+                conn.exec_driver_sql(
+                    "UPDATE chat_session SET local_only_taint = 1 WHERE chat_session_id = 2"
+                )
+        elif action == "lock":
+            patch.setattr(storage_key, "get_storage_master_key", lambda: None)
+        elif action == "cancel":
+            cancel.set()
+        else:
+            raise e5.EncoderUnavailableError()
+        return [_UNIT, _UNIT]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(encoder, "encode", interrupt)
+        if action == "revoke":
+            assert next(worker).deferred == 1
+            assert len(_semantic_rows(database)) == 1
+            return
+        with pytest.raises(
+            {"lock": RuntimeError, "cancel": CancelledError, "fail": e5.EncoderUnavailableError}[
+                action
+            ]
+        ):
+            next(worker)
+    assert _semantic_rows(database)[1].payload is None
+    assert next(semantic.build_semantic_index(database, 1, encoder, after=first.cursor)).built == 1
+
+
+def test_semantic_empty_oversize_and_locked(database, monkeypatch, encoder):
+    _add(database, chat_history="[]")
+    _add(database, 2, chat_history=json.dumps([{"user": "a"}] * (semantic._MAX_PASSAGES + 1)))
+    with monkeypatch.context() as patch:
+        patch.setattr(storage_key, "get_storage_master_key", lambda: None)
+        with pytest.raises(RuntimeError, match="unlocked"):
+            list(semantic.build_semantic_index(database, 1, encoder))
+    assert not inspect(database).has_table("history_semantic")
+    assert list(semantic.build_semantic_index(database, 1, encoder)) == [
+        index.Progress(cursor=1, built=1),
+        index.Progress(cursor=2, deferred=1),
+    ]
+    empty, large = _semantic_rows(database)
+    assert _vectors(empty) == b"" and _vectors(large) is None
+    assert not encoder.calls
+
+
+def test_semantic_cli_isolated_and_offline(database, tmp_path, capsys, monkeypatch):
+    from app.services import local_models
+
+    _add(database)
+    list(index.build_index(database, 1))
+    original = _rows(database)
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(tmp_path / "missing"))
+    args = ["--semantic", "--data-dir", str(tmp_path)]
+    assert cli.main(["history-index", "build", *args]) == 2
+    assert "encoder" in capsys.readouterr().err
+    assert not inspect(database).has_table("history_semantic")
+    store = SimpleNamespace(
+        status=lambda _: {"status": "installed", "runtime_ready": True, "path": str(tmp_path)},
+        shutdown=lambda: None,
+    )
+    monkeypatch.setattr(local_models, "history_encoder_store", lambda: store)
+    monkeypatch.setattr(e5, "verify_files", lambda *args: None)
+    monkeypatch.setattr(e5, "_load", lambda _: lambda texts: [_UNIT] * len(texts))
+    assert cli.main(["history-index", "build", *args]) == 0
+    assert json.loads(capsys.readouterr().out) == {"built": 1, "current": 0, "deferred": 0}
+    assert _vectors(_semantic_rows(database)[0])
+    monkeypatch.setattr(storage_key, "get_storage_master_key", lambda: None)
+    monkeypatch.setattr(local_models, "history_encoder_store", lambda: pytest.fail("model access"))
+    assert cli.main(["history-index", "clear", *args]) == 0
+    assert not inspect(database).has_table("history_semantic")
+    assert _rows(database) == original
+
+
+@pytest.mark.skipif(not os.getenv("GEIST_E5_DIR"), reason="requires a local E5 snapshot")
+def test_real_semantic_backfill(database):
+    _add(database, message="blue maple " * 900)
+    encoder = e5.HistoryEncoder(Path(os.environ["GEIST_E5_DIR"]))
+    try:
+        assert next(semantic.build_semantic_index(database, 1, encoder)).built == 1
+        assert len(_vectors(_semantic_rows(database)[0])) > 2 * semantic._RECORD_SIZE
+        assert next(semantic.build_semantic_index(database, 1, encoder)).current == 1
+    finally:
+        encoder.close()
+
+
+def test_scoped_semantic_scan(database, encoder):
+    """Offline cost baseline only. Never read a payload outside the destination scope."""
+    from sqlalchemy.orm import Session
+
+    count = 1000 if os.getenv("GEIST_RECALL_SCALE") == "1" else 8
+    with database.begin() as conn:
+        conn.execute(
+            ChatSession.__table__.insert(),
+            [
+                {
+                    "chat_session_id": chat,
+                    "user_id": 1,
+                    "chat_history": json.dumps([{"user": "Request", "ai": "Reply"}] * 5),
+                }
+                for chat in range(1, count + 1)
+            ],
+        )
+    _add(database, count + 1, memory_mode="private")
+    _add(database, count + 2, folder_id=1)
+    assert sum(p.built for p in semantic.build_semantic_index(database, 1, encoder)) == count + 2
+    vectors = table(
+        "history_semantic",
+        *(column(name) for name in ("workspace_id", "chat_id", "generation", "version", "payload")),
+    )
+    v = vectors.c
+    times = []
+    with Session(database) as session:
+        for _ in range(3):
+            start = perf_counter()
+            rows = (
+                search._recall_rows(session, 1, 1)
+                .join(
+                    vectors,
+                    (v.chat_id == ChatSession.chat_session_id)
+                    & (v.workspace_id == ChatSession.user_id),
+                )
+                .with_entities(v.chat_id, v.generation, v.version, v.payload)
+            )
+            scored = size = 0
+            for row in rows.yield_per(16):
+                assert 1 <= row.chat_id <= count
+                payload = _vectors(row)
+                size += len(row.payload)
+                for offset in range(0, len(payload), semantic._RECORD_SIZE):
+                    vector = unpack_vector(
+                        payload[offset + semantic._HEADER.size : offset + semantic._RECORD_SIZE],
+                        e5.DIMENSIONS,
+                    )
+                    assert cosine_similarity(_UNIT, vector) == pytest.approx(1.0)
+                    scored += 1
+            times.append(perf_counter() - start)
+            assert scored == count * 10
+    print(f"Scoped E5 scan: {scored} passages, {size} encrypted bytes, median {median(times):.3f}s")

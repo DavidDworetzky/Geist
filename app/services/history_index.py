@@ -1,8 +1,9 @@
 """Maintenance and read-only candidate selection for the optional SQLite history index."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
+from enum import Enum
 from threading import Event
 
 from sqlalchemy import Connection, Engine, column, table, text
@@ -15,7 +16,16 @@ from app.security.crypto import DecryptionError
 from app.services.history_filter import VERSION, build_filter, may_match, open_filter, seal_filter
 
 
-_PURPOSE = "history_filter.payload"
+class Cache(Enum):
+    FILTER = "history_filter"
+    SEMANTIC = "history_semantic"
+
+    @property
+    def purpose(self) -> str:
+        return f"{self.value}.payload"
+
+
+_PURPOSE = Cache.FILTER.purpose
 _BATCH = 32
 
 # Keep filter reads bounded independently of the transcript budget.
@@ -47,10 +57,10 @@ _INVALIDATIONS = {
 }
 
 
-def _triggers() -> Iterator[tuple[str, str]]:
+def _triggers(cache: Cache) -> Iterator[tuple[str, str]]:
     for name, (table_name, fields, condition) in _INVALIDATIONS.items():
         for action in ("INSERT", "UPDATE", "DELETE"):
-            trigger = f"history_filter_{name}_{action.lower()}"
+            trigger = f"{cache.value}_{name}_{action.lower()}"
             event = f"UPDATE OF {fields}" if action == "UPDATE" else action
             predicate = condition.format(row="NEW" if action == "INSERT" else "OLD")
             if action == "UPDATE":
@@ -59,7 +69,7 @@ def _triggers() -> Iterator[tuple[str, str]]:
                 trigger,
                 (
                     f"CREATE TRIGGER {trigger} AFTER {event} ON {table_name} BEGIN "
-                    f"DELETE FROM history_filter WHERE {predicate}; END"
+                    f"DELETE FROM {cache.value} WHERE {predicate}; END"
                 ),
             )
 
@@ -68,38 +78,38 @@ class UnknownIndexSchemaError(RuntimeError):
     pass
 
 
-def _installed(conn: Connection) -> bool:
-    columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(history_filter)")}
+def _installed(conn: Connection, cache: Cache = Cache.FILTER) -> bool:
+    columns = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({cache.value})")}
     if not columns:
         return False
     if columns != set(_FILTERS.c.keys()):
-        raise UnknownIndexSchemaError("Unrecognized history filter schema")
+        raise UnknownIndexSchemaError("Unrecognized history index schema")
     existing = {
         row.name: row.sql
         for row in conn.exec_driver_sql(
             "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
         )
     }
-    return all(existing.get(name) == ddl for name, ddl in _triggers())
+    return all(existing.get(name) == ddl for name, ddl in _triggers(cache))
 
 
-def _configure(engine: Engine, *, clear: bool) -> None:
+def _configure(engine: Engine, cache: Cache, *, clear: bool) -> None:
     if engine.dialect.name != "sqlite":
         raise ValueError("History indexing requires local SQLite")
     with engine.begin() as conn:
         # SQLite's legacy driver does not automatically begin transactions for DDL.
         conn.exec_driver_sql("BEGIN IMMEDIATE")
-        if _installed(conn) and not clear:
+        if _installed(conn, cache) and not clear:
             return
-        triggers = dict(_triggers())
+        triggers = dict(_triggers(cache))
         # A missing invalidator means even apparently valid entries could be stale.
         for name in triggers:
             conn.exec_driver_sql(f"DROP TRIGGER IF EXISTS {name}")
-        conn.exec_driver_sql("DROP TABLE IF EXISTS history_filter")
+        conn.exec_driver_sql(f"DROP TABLE IF EXISTS {cache.value}")
         if clear:
             return
-        conn.exec_driver_sql("""
-            CREATE TABLE history_filter (
+        conn.exec_driver_sql(f"""
+            CREATE TABLE {cache.value} (
                 chat_id INTEGER PRIMARY KEY REFERENCES chat_session(chat_session_id) ON DELETE CASCADE,
                 workspace_id INTEGER NOT NULL,
                 generation BLOB NOT NULL,
@@ -111,9 +121,9 @@ def _configure(engine: Engine, *, clear: bool) -> None:
             conn.exec_driver_sql(ddl)
 
 
-def clear_index(engine: Engine) -> None:
+def clear_index(engine: Engine, cache: Cache = Cache.FILTER) -> None:
     """Remove derived state and invalidation hooks without needing to unlock history."""
-    _configure(engine, clear=True)
+    _configure(engine, cache, clear=True)
 
 
 # Maintenance only. Recall uses the destination-specific SQL scope instead.
@@ -124,30 +134,6 @@ _ELIGIBLE = """
          OR EXISTS (SELECT 1 FROM memory_folder f
                     WHERE f.folder_id = c.folder_id AND f.user_id = c.user_id))
 """
-_PAGE = text(f"""
-    SELECT c.chat_session_id, h.generation, h.version, h.payload
-    FROM chat_session c LEFT JOIN history_filter h
-        ON h.chat_id = c.chat_session_id AND h.workspace_id = c.user_id
-    WHERE {_ELIGIBLE} AND c.chat_session_id > :cursor
-    ORDER BY c.chat_session_id LIMIT :limit
-""")
-_RESERVE = text(f"""
-    INSERT OR REPLACE INTO history_filter(chat_id, workspace_id, generation, version)
-    SELECT c.chat_session_id, c.user_id, randomblob(16), :version FROM chat_session c
-    WHERE {_ELIGIBLE} AND c.chat_session_id = :chat
-""")
-_READ = text(f"""
-    SELECT h.generation, c.chat_history
-    FROM chat_session c JOIN history_filter h
-        ON h.chat_id = c.chat_session_id AND h.workspace_id = c.user_id
-    WHERE {_ELIGIBLE} AND c.chat_session_id = :chat AND h.payload IS NULL
-""").columns(chat_history=ChatSession.chat_history.type)
-_PUBLISH = text(f"""
-    UPDATE history_filter SET payload = :payload
-    WHERE chat_id = :chat AND workspace_id = :workspace AND generation = :generation
-        AND version = :version AND payload IS NULL
-        AND EXISTS (SELECT 1 FROM chat_session c WHERE {_ELIGIBLE} AND c.chat_session_id = :chat)
-""")
 
 
 @dataclass
@@ -158,8 +144,8 @@ class Progress:
     deferred: int = 0
 
 
-def _key() -> bytes:
-    key = storage_key.get_column_subkey(_PURPOSE)
+def _key(cache: Cache = Cache.FILTER) -> bytes:
+    key = storage_key.get_column_subkey(cache.purpose)
     if key is None:
         raise RuntimeError("History indexing requires an unlocked storage key")
     return key
@@ -178,30 +164,85 @@ def build_index(
     cancel: Event | None = None,
 ) -> Iterator[Progress]:
     """Yield committed batches. Restart from zero to repair gaps behind a saved cursor."""
+
+    def seal(history: str, key: bytes, workspace: int, chat: int, generation: bytes) -> bytes:
+        return seal_filter(build_filter(history), key, workspace, chat, generation)
+
+    return maintain_index(
+        engine,
+        workspace,
+        cache=Cache.FILTER,
+        target_version=VERSION,
+        batch_size=_BATCH,
+        open_payload=open_filter,
+        seal=seal,
+        after=after,
+        cancel=cancel,
+    )
+
+
+def maintain_index(
+    engine: Engine,
+    workspace: int,
+    *,
+    cache: Cache,
+    target_version: int,
+    batch_size: int,
+    open_payload: Callable[[bytes | None, bytes, int, int, bytes, int], bytes | None],
+    seal: Callable[[str, bytes, int, int, bytes], bytes],
+    after: int,
+    cancel: Event | None,
+) -> Iterator[Progress]:
+    """Share eligibility and generation-guarded publication across disposable caches."""
+    page = text(f"""
+        SELECT c.chat_session_id, h.generation, h.version, h.payload
+        FROM chat_session c LEFT JOIN {cache.value} h
+            ON h.chat_id = c.chat_session_id AND h.workspace_id = c.user_id
+        WHERE {_ELIGIBLE} AND c.chat_session_id > :cursor
+        ORDER BY c.chat_session_id LIMIT :limit
+    """)
+    reserve = text(f"""
+        INSERT OR REPLACE INTO {cache.value}(chat_id, workspace_id, generation, version)
+        SELECT c.chat_session_id, c.user_id, randomblob(16), :version FROM chat_session c
+        WHERE {_ELIGIBLE} AND c.chat_session_id = :chat
+    """)
+    read = text(f"""
+        SELECT h.generation, c.chat_history
+        FROM chat_session c JOIN {cache.value} h
+            ON h.chat_id = c.chat_session_id AND h.workspace_id = c.user_id
+        WHERE {_ELIGIBLE} AND c.chat_session_id = :chat AND h.payload IS NULL
+    """).columns(chat_history=ChatSession.chat_history.type)
+    publish = text(f"""
+        UPDATE {cache.value} SET payload = :payload
+        WHERE chat_id = :chat AND workspace_id = :workspace AND generation = :generation
+            AND version = :version AND payload IS NULL
+            AND EXISTS (SELECT 1 FROM chat_session c WHERE {_ELIGIBLE} AND c.chat_session_id = :chat)
+    """)
+
     _check_cancelled(cancel)
-    key = _key()
-    _configure(engine, clear=False)
+    key = _key(cache)
+    _configure(engine, cache, clear=False)
     while True:
         _check_cancelled(cancel)
-        if _key() != key:
+        if _key(cache) != key:
             raise RuntimeError("Storage key changed during history indexing")
         with engine.connect() as conn:
             rows = conn.execute(
-                _PAGE, {"workspace": workspace, "cursor": after, "limit": _BATCH}
+                page, {"workspace": workspace, "cursor": after, "limit": batch_size}
             ).all()
         if not rows:
             return
         progress = Progress(cursor=rows[-1][0])
         pending = []
         for chat, generation, version, payload in rows:
-            if open_filter(payload, key, workspace, chat, generation, version) is None:
-                pending.append({"workspace": workspace, "chat": chat, "version": VERSION})
+            if open_payload(payload, key, workspace, chat, generation, version) is None:
+                pending.append({"workspace": workspace, "chat": chat, "version": target_version})
             else:
                 progress.current += 1
         if pending:
             _check_cancelled(cancel)
             with engine.begin() as conn:
-                conn.execute(_RESERVE, pending)
+                conn.execute(reserve, pending)
 
             # Decrypt one source at a time, outside write transactions. An edit or
             # revocation removes the generation, so stale work cannot recreate it.
@@ -210,23 +251,22 @@ def build_index(
                 _check_cancelled(cancel)
                 try:
                     with engine.connect() as conn:
-                        row = conn.execute(_READ, params).first()
+                        row = conn.execute(read, params).first()
                     if row is None:
                         continue
                     generation, history = row
-                    bits = build_filter(history)
+                    sealed = seal(history, key, workspace, params["chat"], generation)
                 except (ValueError, TypeError, RecursionError):
                     # Unreadable histories remain unknown and can be retried.
                     continue
-                sealed = seal_filter(bits, key, workspace, params["chat"], generation)
                 ready.append(dict(params, generation=generation, payload=sealed))
 
             _check_cancelled(cancel)
-            if _key() != key:
+            if _key(cache) != key:
                 raise RuntimeError("Storage key changed during history indexing")
             if ready:
                 with engine.begin() as conn:
-                    progress.built = conn.execute(_PUBLISH, ready).rowcount
+                    progress.built = conn.execute(publish, ready).rowcount
             progress.deferred = len(pending) - progress.built
         after = progress.cursor
         yield progress
