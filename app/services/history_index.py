@@ -1,19 +1,34 @@
-"""Explicit maintenance of a disposable, SQLite-local encrypted recall cache."""
+"""Maintenance and read-only candidate selection for the optional SQLite history index."""
 
 from collections.abc import Iterator
 from concurrent.futures import CancelledError
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Event
 
-from sqlalchemy import Engine, text
+from sqlalchemy import Connection, Engine, column, table, text
+from sqlalchemy.orm import Query
 
 from app.models.database.chat_session import ChatSession
+from app.schemas.conversation_search import RecallParams
 from app.security import storage_key
-from app.services.history_filter import VERSION, build_filter, open_filter, seal_filter
+from app.security.crypto import DecryptionError
+from app.services.history_filter import VERSION, build_filter, may_match, open_filter, seal_filter
 
 
 _PURPOSE = "history_filter.payload"
 _BATCH = 32
+
+# Keep filter reads bounded independently of the transcript budget.
+FILTER_LIMIT = 50_000
+_READ_BATCH = 512
+_FILTERS = table(
+    "history_filter",
+    column("chat_id"),
+    column("workspace_id"),
+    column("generation"),
+    column("version"),
+    column("payload"),
+)
 
 # Changes through raw SQL, media and other writers must invalidate in the same
 # transaction. INSERT also covers SQLite REPLACE with recursive triggers off.
@@ -33,7 +48,7 @@ _INVALIDATIONS = {
 
 
 def _triggers() -> Iterator[tuple[str, str]]:
-    for name, (table, fields, condition) in _INVALIDATIONS.items():
+    for name, (table_name, fields, condition) in _INVALIDATIONS.items():
         for action in ("INSERT", "UPDATE", "DELETE"):
             trigger = f"history_filter_{name}_{action.lower()}"
             event = f"UPDATE OF {fields}" if action == "UPDATE" else action
@@ -43,10 +58,29 @@ def _triggers() -> Iterator[tuple[str, str]]:
             yield (
                 trigger,
                 (
-                    f"CREATE TRIGGER {trigger} AFTER {event} ON {table} BEGIN "
+                    f"CREATE TRIGGER {trigger} AFTER {event} ON {table_name} BEGIN "
                     f"DELETE FROM history_filter WHERE {predicate}; END"
                 ),
             )
+
+
+class UnknownIndexSchemaError(RuntimeError):
+    pass
+
+
+def _installed(conn: Connection) -> bool:
+    columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(history_filter)")}
+    if not columns:
+        return False
+    if columns != set(_FILTERS.c.keys()):
+        raise UnknownIndexSchemaError("Unrecognized history filter schema")
+    existing = {
+        row.name: row.sql
+        for row in conn.exec_driver_sql(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+        )
+    }
+    return all(existing.get(name) == ddl for name, ddl in _triggers())
 
 
 def _configure(engine: Engine, *, clear: bool) -> None:
@@ -55,22 +89,9 @@ def _configure(engine: Engine, *, clear: bool) -> None:
     with engine.begin() as conn:
         # SQLite's legacy driver does not automatically begin transactions for DDL.
         conn.exec_driver_sql("BEGIN IMMEDIATE")
-        existing = {
-            row.name: row.sql
-            for row in conn.exec_driver_sql(
-                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
-            )
-        }
-        columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(history_filter)")}
-        if columns and columns != {"chat_id", "workspace_id", "generation", "version", "payload"}:
-            raise RuntimeError("Unrecognized history filter schema")
-        triggers = dict(_triggers())
-        if (
-            not clear
-            and columns
-            and all(existing.get(name) == ddl for name, ddl in triggers.items())
-        ):
+        if _installed(conn) and not clear:
             return
+        triggers = dict(_triggers())
         # A missing invalidator means even apparently valid entries could be stale.
         for name in triggers:
             conn.exec_driver_sql(f"DROP TRIGGER IF EXISTS {name}")
@@ -95,7 +116,7 @@ def clear_index(engine: Engine) -> None:
     _configure(engine, clear=True)
 
 
-# Maintenance only. A later query must also enforce destination-specific recall scope.
+# Maintenance only. Recall uses the destination-specific SQL scope instead.
 _ELIGIBLE = """
     c.user_id = :workspace AND c.memory_enabled = 1 AND c.local_only_taint = 0
     AND EXISTS (SELECT 1 FROM geist_user WHERE user_id = c.user_id)
@@ -209,3 +230,79 @@ def build_index(
             progress.deferred = len(pending) - progress.built
         after = progress.cursor
         yield progress
+
+
+@dataclass(frozen=True)
+class IndexSnapshot:
+    version: int
+    key: bytes = field(repr=False)
+
+    def current(self, conn: Connection) -> bool:
+        """Compare on the same SQLite connection, including between read batches."""
+        if storage_key.get_column_subkey(_PURPOSE) != self.key:
+            raise DecryptionError("History key changed during search")
+        return int(conn.exec_driver_sql("PRAGMA data_version").scalar_one()) == self.version
+
+
+def read_snapshot(conn: Connection) -> IndexSnapshot | None:
+    """Check invalidation coverage without installing, repairing or writing the cache."""
+    if conn.dialect.name != "sqlite":
+        return None
+    version = conn.exec_driver_sql("PRAGMA data_version").scalar_one()
+    if not _installed(conn):
+        return None
+    key = storage_key.get_column_subkey(_PURPOSE)
+    return IndexSnapshot(version, key) if key else None
+
+
+@dataclass
+class CandidateWindow:
+    chat_ids: list[int] = field(default_factory=list)
+    covered: int = 0
+    before_chat_id: int | None = None
+
+
+def select_candidates(
+    rows: Query[ChatSession],
+    workspace: int,
+    snapshot: IndexSnapshot,
+    params: RecallParams,
+    limit: int,
+    cancel: Event | None,
+) -> CandidateWindow | None:
+    """Only a trusted negative can remove a chat from the scoped transcript scan."""
+    f = _FILTERS.c
+    chat_id = ChatSession.chat_session_id
+    # Keep missing rows in scope and apply permissions before loading any payload.
+    query = (
+        rows.outerjoin(_FILTERS, (f.chat_id == chat_id) & (f.workspace_id == ChatSession.user_id))
+        .with_entities(chat_id, f.generation, f.version, f.payload)
+        .order_by(chat_id.desc())
+    )
+    result = CandidateWindow()
+    cursor = params.before_chat_id
+    while True:
+        _check_cancelled(cancel)
+        batch = query.filter(chat_id < cursor) if cursor is not None else query
+        count = min(_READ_BATCH, FILTER_LIMIT - result.covered)
+        page = batch.limit(count).all()
+        # Release the SQLite cursor and check for changes before decrypting the batch.
+        if not snapshot.current(rows.session.connection()):
+            return None
+        for chat, generation, version, payload in page:
+            _check_cancelled(cancel)
+            bits = open_filter(payload, snapshot.key, workspace, chat, generation, version)
+            if may_match(bits, params.query, phrase=params.match == "phrase"):
+                if len(result.chat_ids) == limit:
+                    result.before_chat_id = cursor
+                    return result
+                result.chat_ids.append(chat)
+            result.covered += 1
+            cursor = chat
+        if len(page) < count:
+            return result
+        if result.covered == FILTER_LIMIT and cursor is not None:
+            older = rows.filter(chat_id < cursor).with_entities(chat_id)
+            if older.first() is not None:
+                result.before_chat_id = cursor
+            return result

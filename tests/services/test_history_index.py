@@ -328,3 +328,225 @@ def test_cli_does_not_print_or_publish_malformed_history(database, tmp_path, cap
     assert json.loads(captured.out) == {"built": 0, "current": 0, "deferred": 1}
     assert "marker" not in captured.err
     assert _rows(database)[0].payload is None
+
+
+@pytest.fixture
+def recall(database, monkeypatch):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.schemas.conversation_search import RecallParams
+    from app.services import conversation_search as search
+
+    monkeypatch.setattr(search, "SessionLocal", sessionmaker(bind=database))
+
+    def run(query, *, dest=1, cancel=None, **kwargs):
+        return search.search_for_recall(
+            1, dest, RecallParams(query=query, **kwargs), cancellation=cancel, collect_evidence=True
+        )
+
+    return run
+
+
+def test_index_applies_destination_scope_before_opening_filters(database, recall, monkeypatch):
+    _add(database)
+    _add(database, 2, memory_mode="private")
+    _add(database, 3, folder_id=1)
+    _add(database, 4, folder_id=1)
+    _add(database, 5, user_id=2)
+    _add(database, 6, memory_enabled=False)
+    _add(database, 7, local_only_taint=True)
+    list(index.build_index(database, 1))
+    list(index.build_index(database, 2))
+    opened = []
+
+    def record(payload, key, workspace, chat, generation, version):
+        opened.append((workspace, chat))
+        return open_filter(payload, key, workspace, chat, generation, version)
+
+    monkeypatch.setattr(index, "open_filter", record)
+    for dest, expected in [(1, [1]), (2, [2]), (3, [4, 3]), (5, []), (6, [])]:
+        opened.clear()
+        page = recall("maple", dest=dest)
+        assert opened == [(1, chat) for chat in expected]
+        assert page.scanned_chats == len(expected)
+        assert all(hit.chat_id in expected for hit in page.matches)
+
+
+def test_unknown_and_saturated_filters_still_verify_sources(database, recall):
+    for chat in range(1, 7):
+        _add(database, chat, f"maple {chat}")
+    _add(database, 7, "Kelvin maple")
+    _add(database, 8, "x" * 70_000 + " maple")
+    _add(database, 9, "maple out of order")
+    list(index.build_index(database, 1))
+    with database.begin() as conn:
+        conn.exec_driver_sql("UPDATE history_filter SET payload = x'00' WHERE chat_id = 1")
+        conn.exec_driver_sql("UPDATE history_filter SET payload = NULL WHERE chat_id = 2")
+        conn.exec_driver_sql("DELETE FROM history_filter WHERE chat_id = 3")
+        conn.exec_driver_sql("UPDATE history_filter SET version = 0 WHERE chat_id = 4")
+        conn.exec_driver_sql(
+            "UPDATE history_filter SET generation = randomblob(16) WHERE chat_id = 5"
+        )
+        conn.execute(
+            ChatSession.__table__.update()
+            .where(ChatSession.chat_session_id == 6)
+            .values(chat_history=json.dumps([{"user": "edited maple"}]))
+        )
+    assert {hit.chat_id for hit in recall("maple", limit=10).matches} == set(range(1, 10))
+    assert [hit.chat_id for hit in recall("Kelvin").matches] == [7]
+    assert not recall("order maple", match="phrase").matches
+    assert [hit.chat_id for hit in recall("order maple").matches] == [9]
+
+
+def test_filter_budget_and_source_budget_are_independent(database, recall, monkeypatch):
+    monkeypatch.setattr(index, "_READ_BATCH", 2)
+    monkeypatch.setattr(index, "FILTER_LIMIT", 4)
+    for chat in range(1, 6):
+        _add(database, chat, "old target" if chat == 1 else "noise")
+    list(index.build_index(database, 1))
+    first = recall("target")
+    assert not first.matches and first.before_chat_id == 2 and first.scanned_chats == 4
+    older = recall("target", before_chat_id=first.before_chat_id)
+    assert older.matches[0].chat_id == 1 and older.scanned_chats == 1
+    assert older.before_chat_id is None
+    assert recall("absent", before_chat_id=5).before_chat_id is None
+    overflow = recall("noise", limit=1)
+    assert len(overflow.matches) == 1 and overflow.before_chat_id == 2
+    assert not overflow.truncated  # Repeated evidence occupies one slot.
+
+
+def test_disabled_damaged_or_bypassed_index_keeps_e1_path(database, recall, monkeypatch):
+    from app.services import conversation_search as search
+
+    monkeypatch.setattr(search, "EVIDENCE_CHAT_LIMIT", 1)
+    _add(database, 1, "The old target is π.")
+    _add(database, 2, "new")
+    assert not recall("target").matches
+    assert not inspect(database).has_table("history_filter")
+    list(index.build_index(database, 1))
+    assert recall("target").matches
+    for query in ("π", "an"):
+        assert recall(query).before_chat_id == 2
+    with database.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER history_filter_chat_update")
+    assert recall("target").before_chat_id == 2
+    index.clear_index(database)
+    assert recall("target").before_chat_id == 2
+
+
+def test_revoke_during_filtering_restarts_with_live_scope(database, recall, monkeypatch):
+    _add(database)
+    _add(database, 2, "confidential maple")
+    list(index.build_index(database, 1))
+
+    def revoke(*args):
+        with database.begin() as conn:
+            conn.exec_driver_sql(
+                "UPDATE chat_session SET memory_enabled = 0 WHERE chat_session_id = 1"
+            )
+        return open_filter(*args)
+
+    monkeypatch.setattr(index, "open_filter", revoke)
+    page = recall("maple")
+    assert page.scanned_chats == 0 and not page.matches
+
+
+def test_edit_during_source_verification_discards_evidence(database, recall, monkeypatch):
+    from app.services import conversation_search as search
+
+    _add(database)
+    list(index.build_index(database, 1))
+    rank = search.ranked_evidence
+
+    def edit(*args, **kwargs):
+        result = rank(*args, **kwargs)
+        with database.begin() as conn:
+            conn.exec_driver_sql("UPDATE chat_session SET local_only_taint = 1")
+        return result
+
+    monkeypatch.setattr(search, "ranked_evidence", edit)
+    page = recall("maple")
+    assert not page.matches and page.truncated
+
+
+def test_cancel_or_lock_during_filtering_never_returns_a_miss(database, recall, monkeypatch):
+    _add(database)
+    list(index.build_index(database, 1))
+    stop = Event()
+
+    def interrupt(*args):
+        stop.set()
+        return open_filter(*args)
+
+    monkeypatch.setattr(index, "open_filter", interrupt)
+    with pytest.raises(CancelledError):
+        recall("absent", cancel=stop)
+
+    def lock(*args):
+        monkeypatch.setattr(storage_key, "get_storage_master_key", lambda: None)
+        return open_filter(*args)
+
+    monkeypatch.setattr(index, "open_filter", lock)
+    with pytest.raises(crypto.DecryptionError):
+        recall("absent")
+    with pytest.raises(crypto.DecryptionError):
+        recall("maple")
+
+
+def test_index_preserves_ordered_evidence_date_bounds_and_overflow(database, recall):
+    from datetime import date
+
+    for chat, message in enumerate(
+        ["old", "Design API now", "Use the API design", "Rapid API design", "Design API now"], 1
+    ):
+        _add(database, chat, message)
+    with database.begin() as conn:
+        conn.execute(
+            ChatSession.__table__.update()
+            .where(ChatSession.chat_session_id == 1)
+            .values(
+                chat_history=json.dumps(
+                    [
+                        {"user": "API design old", "timestamp": "2025-01-01T00:00:00Z"},
+                        {"ai": "API design current", "timestamp": "2026-01-01T00:00:00Z"},
+                    ]
+                )
+            )
+        )
+    options = [{}, {"match": "phrase"}, {"limit": 1}, {"date_from": date(2026, 1, 1)}]
+    reference = [recall("api design", **args) for args in options]
+    assert reference[2].truncated
+    assert [hit.snippet for hit in reference[3].matches] == ["API design current"]
+    list(index.build_index(database, 1))
+    assert [recall("api design", **args) for args in options] == reference
+
+
+def test_exact_source_limit_can_still_prove_complete_coverage(database, recall, monkeypatch):
+    from app.services import conversation_search as search
+
+    monkeypatch.setattr(search, "EVIDENCE_CHAT_LIMIT", 2)
+    _add(database, 1, "unrelated")
+    _add(database, 2, "maple orchard")
+    _add(database, 3, "maple leaf")
+    list(index.build_index(database, 1))
+    complete = recall("maple")
+    assert complete.scanned_chats == 3 and complete.before_chat_id is None
+    with database.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM history_filter WHERE chat_id = 1")
+    partial = recall("maple")
+    assert partial.matches == complete.matches
+    assert partial.scanned_chats == 2 and partial.before_chat_id == 2
+
+
+def test_concurrent_clear_falls_back_and_does_not_recreate_index(database, recall, monkeypatch):
+    _add(database)
+    list(index.build_index(database, 1))
+    select_window = index.select_candidates
+
+    def clear_then_select(*args):
+        index.clear_index(database)
+        return select_window(*args)
+
+    monkeypatch.setattr(index, "select_candidates", clear_then_select)
+    assert recall("maple").matches[0].chat_id == 1
+    assert not inspect(database).has_table("history_filter")

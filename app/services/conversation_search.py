@@ -13,6 +13,7 @@ from typing import Literal
 
 from pydantic import ValidationError
 from sqlalchemy import false
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Query, Session
 
 from app.models.database.chat_session import ChatSession
@@ -30,6 +31,7 @@ from app.schemas.conversation_search import (
     SearchParams,
     SourceLocation,
 )
+from app.services import history_index
 from app.services.privacy_policy import get_workspace_privacy_mode
 from app.services.recall_ranking import (
     Candidate,
@@ -262,6 +264,47 @@ def search_chat_messages(
         return _scan(rows, params, cancellation)
 
 
+def _indexed_recall(
+    workspace_id: int, destination_chat_id: int, params: RecallParams, cancellation: Event | None
+) -> SearchPage | None:
+    # Nothing can be ruled out for these queries. Keep the ordinary scan cheap.
+    terms = [params.query] if params.match == "phrase" else params.query.split()
+    if not params.query.isascii() or not any(len(term) >= 3 for term in terms):
+        return None
+    with SessionLocal() as session:
+        conn = session.connection()
+        try:
+            snapshot = history_index.read_snapshot(conn)
+            if snapshot is None:
+                return None
+            rows = _recall_rows(session, workspace_id, destination_chat_id).filter_by(
+                local_only_taint=False
+            )
+            window = history_index.select_candidates(
+                rows, workspace_id, snapshot, params, EVIDENCE_CHAT_LIMIT, cancellation
+            )
+            _check_cancelled(cancellation)
+            if window is None or not snapshot.current(conn):
+                return None
+        except (history_index.UnknownIndexSchemaError, OperationalError):
+            # The disposable cache can be cleared concurrently. Retry without it.
+            return None
+
+        # Restrict by live source policy again. Only original turns can supply evidence.
+        scoped = _recall_rows(session, workspace_id, destination_chat_id).filter_by(
+            local_only_taint=False
+        )
+        candidates = scoped.filter(ChatSession.chat_session_id.in_(window.chat_ids))
+        page = _scan(candidates, params, cancellation, collect_evidence=True)
+        if not snapshot.current(conn) or page.scanned_chats != len(window.chat_ids):
+            # The source budget has been spent. Discard stale evidence instead of retrying.
+            return SearchPage(matches=[], before_chat_id=None, scanned_chats=0, truncated=True)
+        _check_cancelled(cancellation)
+        page.scanned_chats = window.covered
+        page.before_chat_id = None if page.truncated else window.before_chat_id
+        return page
+
+
 def search_for_recall(
     workspace_id: int,
     destination_chat_id: int,
@@ -272,6 +315,11 @@ def search_for_recall(
     collect_evidence: bool = False,
 ) -> SearchPage:
     """Collect distinct model evidence across the budget or browse one ranked page."""
+    _check_cancelled(cancellation)
+    if collect_evidence:
+        indexed = _indexed_recall(workspace_id, destination_chat_id, params, cancellation)
+        if indexed is not None:
+            return indexed
     with SessionLocal() as session:
         rows = _recall_rows(session, workspace_id, destination_chat_id)
         if collect_evidence or not include_local_only:

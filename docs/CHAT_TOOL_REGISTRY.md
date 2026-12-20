@@ -22,7 +22,7 @@ The default registry is intentionally explicit:
 | Tool | Backing implementation | Default | Policy |
 | --- | --- | --- | --- |
 | `web.search` | `SearchAdapter.search` | yes | Bounded public search results; arbitrary URL fetch is not exposed. |
-| `history.search` | `conversation_search.search_for_recall` | yes | Explicit recall in a saved, memory-enabled interactive chat. Fresh approval shares ranked, deduplicated excerpts from up to 128 eligible chats with the active model. Local-only sources are excluded. |
+| `history.search` | `conversation_search.search_for_recall` | yes | Explicit recall in a saved, memory-enabled interactive chat. Fresh approval shares ranked, deduplicated excerpts with the active model. Opens up to 128 eligible histories and can screen up to 50,000 chats with the [optional encrypted index](../plans/encrypted-history-index.md). Local-only sources are excluded. |
 | `documents.search` | `DocumentSearchService.search` | yes | Read-only and scoped to the current workspace's uploaded files. |
 | `image.generate` | `ImageGenerationAdapter.generate_image` | when an OpenAI image key is configured | Cost-bearing network write; intended only for explicit image requests. |
 | `workspace.list_files` | `WorkspaceFileAdapter.list_files` | yes | Lists bounded source paths under `GEIST_WORKSPACE_ROOT`; common generated/vendor directories and credential files are excluded. |

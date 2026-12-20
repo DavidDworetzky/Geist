@@ -10,9 +10,11 @@ folder and pagination come from the server.
 
 Reuse the scoped scanner from #455. Exclude local-only sources from model calls
 until derived answers and subsequent provider requests can inherit the restriction.
-Rank across the full 128-chat budget as described in history-retrieval-quality.md. Report
-partial coverage and undated exclusions. Send numbered, untrusted evidence to the
-active model. Keep verified references on the tool record for the citation UI.
+Rank evidence from up to 128 histories as described in history-retrieval-quality.md.
+The optional [encrypted index](encrypted-history-index.md) can rule out nonmatches
+across up to 50,000 eligible chats. Report partial coverage and undated exclusions.
+Send numbered, untrusted evidence to the active model. Keep verified references
+on the tool record for the citation UI.
 Do not replay excerpts from saved transcripts or allow further tool actions
 after reading them. The answer itself remains ordinary chat history.
 

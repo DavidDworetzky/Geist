@@ -336,6 +336,43 @@ def test_stronger_old_match_survives_first_window_overflow_and_resolves(registry
     assert "The color is blue." in preview["snippet"]
 
 
+def test_approved_indexed_recall_verifies_old_source_and_rechecks_access(
+    registry, workspace_client, monkeypatch
+):
+    import secrets
+
+    from app.models.database import database
+    from app.security import storage_key
+    from app.services.history_index import build_index
+
+    key = secrets.token_bytes(32)
+    monkeypatch.setattr(storage_key, "get_storage_master_key", lambda: key)
+    source = _chat("The color is blue.")
+    with SessionLocal() as session:
+        session.execute(
+            ChatSession.__table__.insert(),
+            [{"user_id": 1, "chat_history": '[{"user":"Project update"}]'} for _ in range(128)],
+        )
+        session.commit()
+    dest = _chat("Destination")
+    assert sum(batch.built for batch in build_index(database.Engine, 1)) == 130
+
+    backend = Backend(ModelTurn(tool_calls=[_request()]), ModelTurn(text="Blue [1]"))
+    final = _run(registry, backend, dest)
+    payload = json.loads(backend.requests[1][0][-1]["content"])
+    assert payload["scanned_chats"] == 130 and not payload["partial"]
+    [ref] = final.tool_calls[0].preview["sources"]
+    assert ref["chat_id"] == source and ref["number"] == 1
+    params = {"destination_chat_id": dest, "run_id": final.run_id, "number": 1}
+    preview = workspace_client.post(RESOLVE, json=params).json()
+    assert preview["source_id"] == ref["source_id"]
+    assert preview["snippet"] == payload["evidence"][0]["excerpt"] == "The color is blue."
+    with SessionLocal() as session:
+        session.get(ChatSession, source).memory_enabled = False
+        session.commit()
+    assert workspace_client.post(RESOLVE, json=params).status_code == 404
+
+
 def test_duplicate_winner_follows_timestamp_and_respects_speaker(registry):
     dest = _chat("destination")
     newer = _chat("placeholder")

@@ -230,3 +230,104 @@ def test_history_filter_scale(encrypted_history: Engine, size: int) -> None:
             }
         )
     )
+
+
+def _rewrite_sources(engine: Engine, size: int) -> float:
+    """Time a committed batch of identical content re-encrypted with fresh nonces."""
+    from sqlalchemy import bindparam
+
+    rows = [{"source": i, "chat_history": _history(i, size)} for i in range(1, 33)]
+    update = ChatSession.__table__.update().where(
+        ChatSession.chat_session_id == bindparam("source")
+    )
+    started = perf_counter()
+    with engine.begin() as conn:
+        conn.execute(update, rows)
+    return round((perf_counter() - started) * 1000, 2)
+
+
+def _peak_bytes(size: int, params: RecallParams) -> int | None:
+    """Sample Python allocations separately from the timing measurements."""
+    import tracemalloc
+
+    if tracemalloc.is_tracing():
+        return None
+    tracemalloc.start()
+    try:
+        search.search_for_recall(1, size, params, collect_evidence=True)
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("size", SIZES)
+def test_indexed_recall_scale(
+    encrypted_history: Engine, size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compare actual retrieval and source identity on the same encrypted histories."""
+    from app.services.history_index import build_index
+
+    _seed(encrypted_history, size)
+    cases = {
+        "selective": RecallParams(query="red maple", match="phrase"),
+        "absent": RecallParams(query="restricted canary"),
+        "common": RecallParams(query="worker"),
+    }
+    repeats = 1 if size == 257 else 5
+    opened = 0
+    original = search._history
+
+    def count_source(row):
+        nonlocal opened
+        opened += 1
+        return original(row)
+
+    monkeypatch.setattr(search, "_history", count_source)
+    expected = {}
+    for mode in ("reference", "indexed"):
+        if mode == "indexed":
+            assert sum(batch.built for batch in build_index(encrypted_history, 1)) == size + 1
+        for name, params in cases.items():
+            samples = []
+            with monkeypatch.context() as patch:
+                if mode == "reference" and name != "common":
+                    patch.setattr(search, "EVIDENCE_CHAT_LIMIT", size)
+                for _ in range(repeats):
+                    opened = 0
+                    started = perf_counter()
+                    page = search.search_for_recall(1, size, params, collect_evidence=True)
+                    samples.append(round((perf_counter() - started) * 1000, 2))
+                    if mode == "reference":
+                        expected[name] = page
+                    assert page == expected[name]
+                    if name == "common":
+                        assert page.scanned_chats == opened == 128 and page.before_chat_id
+                    else:
+                        assert page.scanned_chats == size and page.before_chat_id is None
+                        targets = [size - 128] if name == "selective" else []
+                        assert [hit.chat_id for hit in page.matches] == targets
+                        if mode == "indexed":
+                            assert opened < size
+            print(
+                json.dumps(
+                    {
+                        "eligible": size,
+                        "mode": mode,
+                        "query": name,
+                        "opened": opened,
+                        "ms": samples,
+                        "median_ms": median(samples),
+                    }
+                ),
+                flush=True,
+            )
+
+        if size != 257:
+            peak = _peak_bytes(size, cases["selective"]) if mode == "indexed" else None
+            write_ms = _rewrite_sources(encrypted_history, size)
+            print(
+                json.dumps(
+                    {"eligible": size, "mode": mode, "peak_bytes": peak, "rewrite_32_ms": write_ms}
+                ),
+                flush=True,
+            )

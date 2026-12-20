@@ -1,16 +1,16 @@
 # Scaling encrypted conversation recall
 
-## Decision for E2a
+## Current behavior
 
-Keep E1's 128-chat budget in production. An older match can be invisible even
-with an exact phrase or a date range. The SQL limit applies before Geist opens
-the encrypted history and checks turn dates. Raising the limit trades this gap
-for a decryption, JSON parse and message scan per eligible chat.
+Approved history search can use an explicitly built SQLite cache to cover
+up to 50,000 eligible chats while opening at most 128 original histories.
+Without a usable cache E1 checks the newest 128 eligible chats. Older
+matches may be outside either budget, even with date bounds. The service
+reports incomplete coverage. Manual drawer pagination is unchanged.
 
-Use the measurements below as a baseline for evaluating candidate selection
-in E2b. E2a adds only a benchmark and this design. It creates no application
-tables, changes no permissions and introduces no new search endpoint.
-Manual drawer pagination, memory extraction and semantic search are separate.
+The E2a baseline below measures the cost of simply raising the transcript
+limit. E2b introduces optional filter storage. E2c integrates it into
+approved recall and measures the resulting searches.
 
 ## Reproduce
 
@@ -85,14 +85,14 @@ timestamps. The corpus is synthetic and repetitive, timings are machine
 dependent, and three samples cannot characterize tail latency. CI asserts
 correctness only. The E2b probe below measures candidate selection separately.
 
-## Proposed index boundary
+## Index boundary
 
-The first prototype should answer one question per eligible chat. **Can Geist
+The filter answers one question per eligible chat. **Can Geist
 safely rule this chat out?** Only a verified negative can skip a transcript.
 The encrypted chat remains the sole authority for text, dates, ranking and
 citations. An index hit never authorizes access.
 
-Evaluate an encrypted per-chat character trigram filter first. A fixed-size
+Geist uses an encrypted per-chat character trigram filter. A fixed-size
 membership filter can reject rare substrings without storing excerpts, a term
 dictionary or a persistent list of which chats share a term. It still requires
 a linear pass over eligible filters and may saturate on long chats. Measure
@@ -112,10 +112,10 @@ out of the filter.
 ### E2b — optional local storage and maintenance
 
 E2b implements the first filter prototype for the default workspace in a
-native SQLite database. Normal startup and search never create or read the
-cache. PostgreSQL, drawer search, model approvals, sync and citation
-resolution are unchanged. The maintenance command is local and has no HTTP
-or model-facing equivalent.
+native SQLite database. Normal startup and search never create the cache.
+E2c can read the cache once built. PostgreSQL, drawer search, model
+approvals, sync and citation resolution are unchanged. The maintenance
+command is local and has no HTTP or model-facing equivalent.
 
 #### Operation
 
@@ -197,29 +197,90 @@ filter for the phrase `red maple`. It preserved the target just beyond
 E1's cutoff. Candidate verification, ranking and model calls are outside
 the timer. The linear pass is still costly at 50,000 chats, and common
 terms may retain most candidates. These figures establish a prototype
-baseline. E2c still needs the release checks below.
+baseline. Integrated retrieval is measured separately below.
 
-### E2c — selection and verification
+### E2c — indexed recall
 
-- Keep per-call approval and server-selected scope. Apply `_recall_rows`
-  and the tool's local-only exclusion **before** loading any filter. Never
-  expose index records, raw candidate counts or policy controls to the model.
-- A missing, stale, corrupt or unsupported filter means unknown. For a safe
-  first implementation, use literal ASCII trigrams for ASCII queries and
-  ASCII source text. For Unicode, very short terms or unsupported matching
-  rules, include the chat whenever a negative cannot be proven. Preserve
-  case-insensitive substring, punctuation, phrase and all-keyword semantics.
-  Do not exclude by chat creation date. E1 filters individual turn timestamps.
-- Stream possible matches and unknowns through the existing scoped scanner.
-  Revalidate access and generation before using evidence. Rank and deduplicate
-  across the candidates before numbering. Reopen the original turn through
-  the existing content-bound citation resolver. Never synthesize a citation
-  or excerpt from the filter.
-- Bound work, check cancellation between batches and retain the bounded E1
-  path when indexing is disabled or unavailable. Report partial coverage
-  whenever eligible work remains or more distinct hits exist. Preserve the
-  existing unavailable result for locked or unreadable encrypted history.
-  Never report a complete miss from an incomplete index.
+Building the local cache opts approved `history.search` calls into candidate
+selection. Clear it with the command above to return to E1. Search never
+creates, repairs or rebuilds the cache. Ordinary recall pages and manual
+drawer browsing keep their existing paths. The model receives no index
+controls, filter data or candidate counts.
+
+1. For an ASCII query with at least one usable trigram, check for a local
+   SQLite cache, its expected columns, the installed invalidation triggers
+   and the active key. A missing, disabled or incompatible cache, other
+   database backends, short queries and non-ASCII queries use E1. Locked
+   encrypted sources retain the existing unavailable result.
+2. Filter eligible chat metadata through the live destination policy and
+   exclude local-only sources. Left join by workspace and chat so missing
+   entries remain candidates. Check up to 50,000 eligible rows in descending
+   ID order, in batches of 512. Treat pending, stale, corrupt and unsupported
+   filters as unknown. Only authenticated negatives can skip a transcript.
+3. Keep at most 128 possible matches or unknowns. After filling those slots,
+   keep checking filters until the next possible match or the coverage
+   limit. Report partial coverage if any eligible work remains or the
+   result limit drops distinct evidence. `scanned_chats` counts covered
+   chats, including those ruled out by their filters. Common terms, many
+   missing rows or saturated filters can still exhaust the source budget.
+4. Reapply scope and load only the selected original histories. E1 still
+   checks phrases, keywords, UTC turn dates and speaker roles, ranks and
+   deduplicates matches and generates the source references. Saved
+   citations recheck access and content independently when opened.
+
+The reader compares SQLite's connection-local `PRAGMA data_version` across
+the operation and rechecks the storage key. A concurrent commit can
+invalidate the selection even when it changes unrelated data. Before
+source loading this restarts with a fresh scoped E1 scan. After loading,
+discard the evidence and return an empty partial page to avoid spending
+the source budget twice. A key change fails closed. Cancellation is
+checked during filtering and source verification.
+
+#### Reproduce the integrated benchmark
+
+```sh
+GEIST_RECALL_SCALE=1 python -m pytest -q -s tests/services/test_history_recall_scale.py::test_indexed_recall_scale
+```
+
+Use the PowerShell environment setting above on Windows. The small CI case
+uses one repetition and checks exact page equality without timing gates.
+The full run compares five samples per query on the same synthetic corpus
+with the same toolchain as E2a. Selective (`red maple`) and absent
+(`restricted canary`) results must equal exhaustive search, including
+excerpts, order, source identities and coverage. The common query
+(`worker`) compares against the 128-chat E1 path because both modes
+reach the source cap. Timings include scoping, filter access where
+applicable, source loading and ranking. Model calls are outside the timer.
+
+#### Measurements
+
+One Windows x64 run, median milliseconds. Each pair shows the reference
+followed by indexed recall. The test prints all samples as well.
+
+| Eligible | Selective | Absent | Common |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 92 → 33 | 130 → 34 | 29 → 38 |
+| 10,000 | 920 → 325 | 1,267 → 340 | 32 → 39 |
+| 50,000 | 4,242 → 1,775 | 5,835 → 1,569 | 27 → 38 |
+
+At every size indexed recall opened one source for the selective phrase,
+zero for the absent phrase and 128 for the common term. At 50,000 the
+selective query took 1.48–1.92 seconds across the five runs. Reading
+filters remains linear. The common query paid extra work without gaining
+coverage. These synthetic timings do not predict performance for a user's
+own history, particularly with many saturated filters.
+
+Separately, the test samples peak Python allocations during one indexed
+selective search with `tracemalloc` and times one transaction re-encrypting
+32 unchanged histories before and after installation. This excludes native
+SQLite buffers. The single write samples illustrate scale and are too noisy
+to estimate a typical incremental write cost.
+
+| Eligible | Peak Python bytes | Write before / after (ms) |
+| ---: | ---: | ---: |
+| 1,000 | 1,342,263 | 5.70 / 5.71 |
+| 10,000 | 1,351,315 | 6.36 / 6.14 |
+| 50,000 | 1,368,843 | 5.11 / 6.63 |
 
 ## Privacy review and release criteria
 
@@ -236,7 +297,7 @@ aggregate counts, durations and failure categories. Never record terms,
 snippets, filters or keys in diagnostics. Avoid plaintext temporary tables,
 query caches and disk spill during rebuild.
 
-Before enabling indexed recall:
+Keep these checks in place as indexed recall evolves.
 
 - Compare against exhaustive search on these fixtures. At complete coverage
   require identical ordered sources, excerpts and citation identities and

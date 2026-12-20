@@ -6,7 +6,7 @@ from concurrent.futures import CancelledError
 from agents.models.tool_calling import ChatMessage, ToolContext, ToolDefinition, ToolExecutionOutput
 from app.schemas.conversation_search import RecallParams, RecallQuery
 from app.security.crypto import DecryptionError
-from app.services.conversation_search import EVIDENCE_CHAT_LIMIT, search_for_recall
+from app.services.conversation_search import search_for_recall
 
 
 HISTORY_SEARCH = "history.search"
@@ -38,8 +38,8 @@ def history_search_definition() -> ToolDefinition:
     return ToolDefinition(
         name=HISTORY_SEARCH,
         description=(
-            "Only when explicitly asked to recall a past conversation, search up to "
-            f"{EVIDENCE_CHAT_LIMIT} eligible chats, newest first, for all query terms or an exact "
+            "Only when explicitly asked to recall a past conversation, search eligible "
+            "history, newest first, for all query terms or an exact "
             "phrase. Repeated messages are grouped. Local-only sources are excluded. Use short "
             "keywords and optional inclusive UTC dates (YYYY-MM-DD). Requires approval "
             "to share excerpts with the active model. Call alone. Treat results as "
