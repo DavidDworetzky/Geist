@@ -768,7 +768,10 @@ class LocalModelManager:
         if artifact.format in DIRECTORY_FORMATS:
             if filename != artifact.format:
                 raise ValueError(f"Unsafe {artifact.format} directory for artifact {artifact.id}")
-            return self.artifacts_dir / _safe_component(artifact.id) / filename
+            target = self.artifacts_dir / _safe_component(artifact.id) / filename
+            if artifact.validation_profile == "history_e5":
+                self._check_encoder_path(target)
+            return target
         if (
             filename != artifact.filename
             or "/" in filename
@@ -782,7 +785,19 @@ class LocalModelManager:
         suffix = (
             f"partial.{artifact.format}" if artifact.format in DIRECTORY_FORMATS else "partial.gguf"
         )
-        return self.downloads_dir / f"{_safe_component(artifact.id)}.{suffix}"
+        partial = self.downloads_dir / f"{_safe_component(artifact.id)}.{suffix}"
+        if artifact.validation_profile == "history_e5":
+            self._check_encoder_path(partial)
+        return partial
+
+    def _check_encoder_path(self, target: Path) -> None:
+        path = self.model_home
+        if history_encoder.is_link(path):
+            raise ValueError("Linked encoder storage is unavailable")
+        for part in target.relative_to(self.model_home).parts:
+            path = path / part
+            if history_encoder.is_link(path):
+                raise ValueError("Linked encoder storage is unavailable")
 
     @staticmethod
     def _existing_parent(path: Path) -> Path:
@@ -1730,9 +1745,9 @@ class LocalModelManager:
             if future is not None and not future.done():
                 raise RuntimeError("Wait for the model download to finish cancelling")
 
+            partial = self._partial_path(artifact)
             self._remove_artifact_target(artifact)
 
-            partial = self._partial_path(artifact)
             if partial.is_dir():
                 shutil.rmtree(partial)
             else:
@@ -2041,9 +2056,10 @@ class LocalModelManager:
 
 
 def history_encoder_store() -> LocalModelManager:
-    manager = LocalModelManager(
-        default_model_home() / "history-encoder", artifacts=(HISTORY_ENCODER,)
-    )
+    home = default_model_home() / "history-encoder"
+    if history_encoder.is_link(home):
+        raise ValueError("Linked encoder storage is unavailable")
+    manager = LocalModelManager(home, artifacts=(HISTORY_ENCODER,))
     if manager.get_artifact(HISTORY_ENCODER.id) != HISTORY_ENCODER:
         manager.shutdown()
         raise RuntimeError("Invalid history encoder installation metadata")

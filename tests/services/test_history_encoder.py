@@ -83,6 +83,57 @@ def test_rejects_linked_metadata_before_reading_manifest(snapshot, monkeypatch, 
         encoder.verify_files(snapshot)
 
 
+def test_missing_runtime_spec_reports_unavailable(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(__spec__=None))
+    assert not encoder.runtime_available()
+    ready, _ = models.local_artifact_runtime_status(models.HISTORY_ENCODER)
+    assert not ready
+
+
+@pytest.mark.parametrize("location", ["root", "cache", "nested", "parent", "partial"])
+def test_junctions_are_rejected_before_download_or_removal(tmp_path, monkeypatch, location):
+    import stat
+
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(tmp_path))
+    store = models.history_encoder_store()
+    artifact = models.HISTORY_ENCODER
+    root = store._artifact_path(artifact)
+    cache = root / ".cache"
+    nested = cache / "huggingface"
+    nested.mkdir(parents=True)
+    partial = store._partial_path(artifact)
+    partial.mkdir(parents=True)
+    marker = root / "config.json"
+    marker.write_bytes(b"untouched")
+    junction = {
+        "root": root,
+        "cache": cache,
+        "nested": nested,
+        "parent": root.parent,
+        "partial": partial,
+    }[location]
+    original = Path.lstat
+
+    def lstat(path):
+        if path == junction:
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT
+            )
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    try:
+        if location in {"root", "cache", "nested"}:
+            with pytest.raises(encoder.EncoderUnavailableError, match="partial download"):
+                encoder.prepare_download(root)
+        if location in {"root", "parent", "partial"}:
+            with pytest.raises(ValueError, match="Linked"):
+                store.remove_artifact(artifact.id)
+        assert marker.read_bytes() == b"untouched"
+    finally:
+        store.shutdown()
+
+
 def test_snapshot_metadata_types(snapshot):
     (snapshot / ".cache").write_bytes(b"")
     with pytest.raises(ValueError, match="cache directory"):
@@ -330,6 +381,7 @@ def test_cli_lifecycle_only_download_fetches(snapshot, tmp_path, monkeypatch, ca
         assert cli.main(["history-encoder", action]) == 1
         error = capsys.readouterr().err
         assert "Invalid encoder files" in error and str(home) not in error
+        assert "geist history-encoder remove" in error
     # The failed download must invalidate persisted state even at the original size.
     index = home / "history-encoder" / "index.json"
     saved = json.loads(index.read_text(encoding="utf-8"))["states"][models.HISTORY_ENCODER.id]
@@ -373,6 +425,23 @@ def test_cli_sanitizes_download_errors(tmp_path, monkeypatch, capsys, failure, m
     output = capsys.readouterr()
     assert not output.out and message in output.err
     assert "private server" not in output.err
+
+
+@pytest.mark.parametrize("action", ["status", "remove", "check", "download"])
+def test_cli_malformed_inventory_does_not_suggest_removing_weights(
+    tmp_path, monkeypatch, capsys, action
+):
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(tmp_path))
+    root = tmp_path / "history-encoder"
+    root.mkdir()
+    index = root / "index.json"
+    contents = json.dumps({"states": {models.HISTORY_ENCODER.id: None}})
+    index.write_text(contents, encoding="utf-8")
+    assert cli.main(["history-encoder", action]) == 1
+    output = capsys.readouterr()
+    assert not output.out and "inventory" in output.err
+    assert str(tmp_path) not in output.err and "remove" not in output.err.lower()
+    assert index.read_text(encoding="utf-8") == contents
 
 
 def test_public_download_does_not_depend_on_artifact_id_or_name(tmp_path, monkeypatch):

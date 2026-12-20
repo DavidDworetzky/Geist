@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import math
+import stat
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from pathlib import Path
@@ -48,15 +49,33 @@ class EncoderUnavailableError(RuntimeError):
     """The caller should keep using lexical retrieval."""
 
 
+class InvalidEncoderFilesError(EncoderUnavailableError):
+    """The supplied model files failed verification before loading."""
+
+
 class InputTooLongError(ValueError):
     """A caller must split or defer this input, never silently truncate it."""
 
 
 def runtime_available() -> bool:
-    return all(
-        importlib.util.find_spec(module) is not None
-        for module in ("torch", "transformers", "safetensors", "tokenizers")
-    )
+    try:
+        return all(
+            importlib.util.find_spec(module) is not None
+            for module in ("torch", "transformers", "safetensors", "tokenizers")
+        )
+    except (ImportError, ValueError):
+        return False
+
+
+def is_link(path: Path) -> bool:
+    """Include Windows junctions, even on Python 3.11 without Path.is_junction."""
+    if path.is_symlink():
+        return True
+    try:
+        attrs = getattr(path.lstat(), "st_file_attributes", 0)
+    except FileNotFoundError:
+        return False
+    return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def _check(cancel: Event | None) -> None:
@@ -66,13 +85,13 @@ def _check(cancel: Event | None) -> None:
 
 def verify_layout(directory: Path, *, staging: bool = False) -> None:
     """Check the top level before using a staging directory or reading a managed manifest."""
-    if directory.is_symlink() or not directory.is_dir():
+    if is_link(directory) or not directory.is_dir():
         raise ValueError("Missing local encoder directory")
     allowed = {*FILES, ".cache", ".geist-artifact.json"}
     if staging:
         allowed.update(f"{name}.incomplete" for name in FILES)
     for item in directory.iterdir():
-        if item.is_symlink() or item.name not in allowed:
+        if is_link(item) or item.name not in allowed:
             raise ValueError("Unexpected file in local encoder snapshot")
         if item.name == ".cache":
             if not item.is_dir():
@@ -85,6 +104,14 @@ def prepare_download(directory: Path) -> None:
     """Keep the Hub cache and discard only recognized, regular partial inputs."""
     try:
         verify_layout(directory, staging=True)
+        # A resumed download writes into this cache. Check each level before descent.
+        pending = [directory / ".cache"] if (directory / ".cache").is_dir() else []
+        while pending:
+            for entry in pending.pop().iterdir():
+                if is_link(entry):
+                    raise ValueError("Linked encoder cache entry")
+                if entry.is_dir():
+                    pending.append(entry)
         for name in FILES:
             (directory / f"{name}.incomplete").unlink(missing_ok=True)
     except (OSError, ValueError):
@@ -99,7 +126,7 @@ def verify_files(directory: Path, cancel: Event | None = None, *, digests: bool 
     for name, (size, checksum) in FILES.items():
         _check(cancel)
         path = directory / name
-        if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
+        if is_link(path) or not path.is_file() or path.stat().st_size != size:
             raise ValueError("Incomplete local encoder snapshot")
         if not digests:
             continue
@@ -169,7 +196,7 @@ class HistoryEncoder:
             try:
                 verify_files(self._directory, cancel)
             except (OSError, ValueError):
-                raise EncoderUnavailableError(
+                raise InvalidEncoderFilesError(
                     "Invalid encoder files. Use a dedicated directory with only the five pinned inputs."
                 ) from None
             _check(cancel)
@@ -186,6 +213,7 @@ class HistoryEncoder:
         return self._batch
 
     def close(self) -> None:
+        """Wait for active inference before releasing weights. This call blocks."""
         with self._lock:
             self._batch = None
             self._directory = None

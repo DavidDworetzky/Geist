@@ -72,8 +72,9 @@ disablement.
 
 - Accept 1–32 nonblank strings. Process at most eight at once. Inputs over
   8,192 characters or 512 tokens including the prefix and special tokens
-  raise `InputTooLongError`. Future indexing must split or defer long turns
-  without treating omitted content as a negative match.
+  raise `InputTooLongError` for the entire call, even if earlier batches
+  fit. No partial vectors are returned. Split or defer oversized turns
+  and retry the remaining inputs without counting omitted content as a miss.
 - Use E5's `query` or `passage` prefix, attention-mask mean pooling and L2
   normalization. Return ordered unit vectors. Bind future stored vectors to
   `ENCODING_ID`, which includes the model revision and pooling recipe.
