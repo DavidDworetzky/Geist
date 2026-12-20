@@ -90,6 +90,91 @@ test('sends a local one-time video request without changing the default or calli
   expect(fetcher).toHaveBeenCalledTimes(4);
 });
 
+test('the dialog blocks invalid strengths and submits a negative override as a number', async () => {
+  const entry = { id: 'a'.repeat(64), name: 'Lake', size: 120 };
+  const fetcher = jest
+    .fn()
+    .mockImplementationOnce(() => response([profile]))
+    .mockImplementationOnce(() =>
+      response({ entries: [entry], defaults: { loras: [{ id: entry.id, weight: 1 }] } }),
+    )
+    .mockImplementationOnce(() => response({ chat_id: 12 }));
+  global.fetch = fetcher;
+  Object.defineProperty(window, 'crypto', {
+    configurable: true,
+    value: { randomUUID: () => 'strength-request' },
+  });
+  const done = jest.fn();
+  render(
+    <MemoryRouter>
+      <MediaComposer
+        kind="video"
+        defaults={{ video_model: profile.id }}
+        chatId={null}
+        done={done}
+      />
+    </MemoryRouter>,
+  );
+  fireEvent.change(await screen.findByLabelText('Generation prompt'), {
+    target: { value: 'Waves' },
+  });
+  fireEvent.click(screen.getByText('Advanced & LoRAs'));
+  const strength = await screen.findByLabelText('Lake strength');
+  for (const value of ['', '-', '-0', '-0.', '2.1', 'bad']) {
+    fireEvent.change(strength, { target: { value } });
+    expect(screen.getByText('Apply')).toBeDisabled();
+  }
+  fireEvent.click(screen.getByText('Reset preset'));
+  expect(strength).toHaveValue('1');
+  expect(screen.getByText('Apply')).toBeEnabled();
+  fireEvent.change(strength, { target: { value: '-0.5' } });
+  fireEvent.click(screen.getByText('Apply'));
+  fireEvent.click(screen.getByText('Generate video'));
+  await waitFor(() => expect(done).toHaveBeenCalledWith(12));
+  expect(JSON.parse(fetcher.mock.calls[2][1].body).loras).toEqual([{ id: entry.id, weight: -0.5 }]);
+});
+
+test.each([true, false])(
+  'reopening an override requires a valid library (available %s)',
+  async (available) => {
+    const entry = { id: 'a'.repeat(64), name: 'Lake', size: 120 };
+    global.fetch = jest
+      .fn()
+      .mockImplementationOnce(() => response([profile]))
+      .mockImplementationOnce(() => response({ entries: [entry], defaults: { loras: [] } }))
+      .mockImplementationOnce(() =>
+        available
+          ? response({ entries: [], defaults: { loras: [] } })
+          : Promise.reject(new Error('Unavailable')),
+      );
+    render(
+      <MemoryRouter>
+        <MediaComposer
+          kind="video"
+          defaults={{ video_model: profile.id }}
+          chatId={null}
+          done={jest.fn()}
+        />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByText('Advanced & LoRAs'));
+    fireEvent.click(await screen.findByLabelText('Lake'));
+    fireEvent.click(screen.getByText('Apply'));
+    fireEvent.click(screen.getByText('Advanced & LoRAs'));
+    expect(screen.getByText('Apply')).toBeDisabled();
+    const remove = available
+      ? await screen.findByRole('button', { name: 'Remove missing LoRA aaaaaaaa' })
+      : screen.getByText('Disable LoRAs');
+    await screen.findByRole('alert');
+    expect(screen.getByText('Apply')).toBeDisabled();
+    fireEvent.click(remove);
+    expect(screen.getByText('LoRAs · Off')).toBeVisible();
+    expect(screen.getByText('Apply')).toBeEnabled();
+    fireEvent.click(screen.getByText('Apply'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  },
+);
+
 test('recovers after a transient generation poll error', async () => {
   const fetcher = jest
     .fn()
@@ -116,6 +201,26 @@ test('video controls only change the video default', async () => {
     target: { value: 'wan-1.3b' },
   });
   expect(change).toHaveBeenCalledWith('video_model', 'wan-1.3b');
+});
+
+test('a private stack is not shown as off or silently dropped on repeat', async () => {
+  global.fetch = jest.fn(() =>
+    response({
+      kind: 'video',
+      model: profile.id,
+      status: 'succeeded',
+      private_loras: true,
+      bytes: 100,
+      recipe: { size: '832x480', prompt: 'Lake' },
+    }),
+  );
+  render(
+    <MemoryRouter>
+      <MediaCard id="private" />
+    </MemoryRouter>,
+  );
+  await screen.findByText(/repeat on the generating device/);
+  expect(screen.queryByText(/Repeat same seed/)).toBeNull();
 });
 
 test('a completed card links both exports on the current origin', async () => {

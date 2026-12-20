@@ -19,7 +19,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import defer
 
 from agents.models.chat_result import WorkArtifact
-from app.models.database.chat_session import ChatSession
+from app.models.database.chat_session import ChatSession, lock_chat_for_append
 from app.models.database.database import SessionLocal
 from app.models.database.media import MediaJob
 from app.models.database.user_settings import get_user_settings
@@ -216,12 +216,18 @@ def remove_lora(workspace: int, model: str, identifier: str) -> video_loras.Libr
             .filter_by(user_id=workspace, model=model)
             .filter(MediaJob.status.in_(PENDING))
         )
-        if any(
-            a["id"] == identifier
-            for row in pending
-            for a in json.loads(row.recipe).get("loras", [])
-        ):
-            raise ValueError("Finish or cancel jobs using this LoRA first")
+        for row in pending:
+            try:
+                recipe = json.loads(row.recipe)
+                if not isinstance(recipe, dict):
+                    raise ValueError("Invalid recipe")
+                stack = video_loras.Stack(loras=recipe.get("loras", []))
+            except (ValueError, TypeError, RecursionError):
+                raise ValueError(
+                    "Cannot verify a pending recipe. Finish or cancel the job first."
+                ) from None
+            if any(a.id == identifier for a in stack.loras):
+                raise ValueError("Finish or cancel jobs using this LoRA first")
         return video_loras.remove(workspace, model, identifier)
 
 
@@ -241,10 +247,13 @@ def public(row: MediaJob, detail: bool = False, *, local: bool = False) -> dict:
             data["recipe"] = json.loads(row.recipe)
         except (ValueError, RecursionError):
             data["recipe"] = None
-        if isinstance(data["recipe"], dict) and not local:
-            data["recipe"].pop("loras", None)
+        if isinstance(data["recipe"], dict) and not local and data["recipe"].pop("loras", None):
+            data["private_loras"] = True
         if isinstance(data["recipe"], dict) and data["recipe"].get("loras"):
-            names = {e.id: e.name for e in video_loras.library(row.user_id, row.model).entries}
+            names = {
+                e.id: e.name
+                for e in video_loras.library(row.user_id, row.model, display_only=True).entries
+            }
             data["lora_names"] = {
                 a["id"]: names.get(a["id"], "Missing LoRA") for a in data["recipe"]["loras"]
             }
@@ -262,7 +271,14 @@ def submit(
     options: native.Prompt,
     chat_id: int | None,
     run_id: str | None = None,
+    *,
+    local_operator: bool = False,
 ) -> dict:
+    if model == video_loras.MODEL and not local_operator:
+        if getattr(options, "loras", None):
+            raise ValueError("Only the local operator can select LoRAs")
+        # Bind the idempotency hash to Off before looking up previous jobs.
+        options = options.model_copy(update={"loras": []})
     digest = hashlib.sha256(
         json.dumps([model, options.model_dump(), chat_id], sort_keys=True).encode()
     ).hexdigest()
@@ -277,7 +293,7 @@ def submit(
             raise ValueError("Install this local model first")
         if db.query(MediaJob).filter(MediaJob.status.in_(PENDING)).count() >= 8:
             raise ValueError("Media queue is full")
-        if model == video_loras.MODEL:
+        if model == video_loras.MODEL and getattr(options, "loras", None) != []:
             stack = video_loras.library(workspace, model).resolve(getattr(options, "loras", None))
             options = options.model_copy(update={"loras": stack})
         spec = native.recipe(model, options, secrets.randbits(31))
@@ -303,12 +319,7 @@ def submit(
                 db.add(chat)
                 db.flush()
             else:
-                chat = (
-                    db.query(ChatSession)
-                    .filter_by(user_id=workspace, chat_session_id=chat_id)
-                    .with_for_update()
-                    .first()
-                )
+                chat = lock_chat_for_append(db, chat_id, workspace=workspace)
                 if not chat:
                     raise ValueError("Unknown chat")
             if local_only:
@@ -383,13 +394,12 @@ def _process(job_id: str, spec: dict, cancelled: threading.Event, workspace: int
         dest.parent.mkdir(exist_ok=True, parents=True)
         with reserve_device(cancelled):
             stage("loading")
-            if spec.get("loras"):
-                native.render(spec, temp, cancelled, stage, workspace=workspace)
-            else:
-                native.render(spec, temp, cancelled, stage)
+            native.render(spec, temp, cancelled, stage, workspace=workspace)
             stage("succeeded")
     except InterruptedError:
         stage("interrupted" if _stop.is_set() else "cancelled")
+    except TimeoutError:
+        stage("failed", "Native generation timed out. Try fewer steps or a shorter clip.")
     except Exception as exc:
         logging.getLogger(__name__).error(
             "Render %s failed for %s (%s)", job_id, spec.get("model"), type(exc).__name__

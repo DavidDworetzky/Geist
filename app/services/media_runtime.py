@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -281,7 +282,8 @@ def has_text_headroom() -> bool:
             timeout=4,
             check=True,
         )
-        return int(result.stdout.strip()) >= 16 * 1024
+        devices = result.stdout.splitlines()
+        return len(devices) == 1 and int(devices[0]) >= 16 * 1024
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -324,28 +326,103 @@ def check_runtime(cancel: threading.Event) -> None:
         device(folder)
 
 
+# A report consists of one short diagnostic and a staged file path.
+# Retain at most one path-sized fragment across pipe reads, never the full log.
+_MAX_RECORD = 128 * 1024
+_ADAPTER_RECORD = re.compile(
+    rb"\((\d{1,9}) / (\d{1,9})\) LoRA tensors have been applied, lora_file_path = [^\r\n]*?(adapter\d{1,2}\.safetensors)"
+)
+
+
+class _AdapterReport:
+    def __init__(self, expected: set[str]) -> None:
+        self.expected = expected
+        self.counts: dict[str, tuple[int, int]] = {}
+        self.fragment = b""
+
+    def feed(self, chunk: bytes) -> None:
+        # CR progress updates and pipe boundaries need not coincide with lines.
+        data = self.fragment + chunk
+        end = 0
+        for match in _ADAPTER_RECORD.finditer(data):
+            name = match[3].decode()
+            if name in self.expected:
+                self.counts[name] = (int(match[1]), int(match[2]))
+            end = match.end()
+        start = max(end, data.rfind(b"\n") + 1, data.rfind(b"\r") + 1, len(data) - _MAX_RECORD)
+        self.fragment = data[start:] if b"(" in data[start:] else b""
+
+    def verify(self) -> None:
+        applied = {name for name, (used, total) in self.counts.items() if used and used == total}
+        if not self.expected or applied != self.expected:
+            logging.getLogger(__name__).error(
+                "LoRA verification failed for sd-cli %s: expected %d files, applied %d, tensor counts %s",
+                VERSION,
+                len(self.expected),
+                len(applied),
+                sorted(self.counts.values()),
+            )
+            raise RuntimeError("The runtime could not apply every LoRA. Check model compatibility.")
+
+
+def _pipe_available(fd: int) -> int:
+    # This worker is the only reader. Snapshot the buffered bytes so an
+    # inherited writer cannot keep the final drain alive after sd-cli exits.
+    if sys.platform == "win32":
+        import _winapi
+        import msvcrt
+
+        try:
+            return int(_winapi.PeekNamedPipe(msvcrt.get_osfhandle(fd), 0)[0])
+        except BrokenPipeError:
+            return 0
+
+    import fcntl
+    import termios
+    from array import array
+
+    pending = array("i", [0])
+    fcntl.ioctl(fd, termios.FIONREAD, pending)
+    return pending[0]
+
+
 def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int) -> None:
     check(cancel)
-    verify_adapters = args[0] == "sd-cli" and "--lora-model-dir" in args
-    with (
-        tempfile.TemporaryFile(dir=folder) as report,
-        subprocess.Popen(
-            [str(folder / (args[0] + EXE)), *args[1:]],
-            cwd=folder,
-            env=worker_environment(folder),
-            stdin=subprocess.DEVNULL,
-            stdout=report if verify_adapters else subprocess.DEVNULL,
-            stderr=report if verify_adapters else subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ) as process,
-    ):
+    report = None
+    if args[0] == "sd-cli" and "--lora-model-dir" in args:
+        report = _AdapterReport({p.name for p in folder.glob("adapter*.safetensors")})
+    with subprocess.Popen(
+        [str(folder / (args[0] + EXE)), *args[1:]],
+        cwd=folder,
+        env=worker_environment(folder),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if report else subprocess.DEVNULL,
+        stderr=subprocess.STDOUT if report else subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as process:
         deadline = time.monotonic() + timeout
         try:
-            while process.poll() is None:
-                if cancel.wait(0.25):
-                    raise InterruptedError("Cancelled")
+            # Poll the direct child, not EOF. Popen closes our read handle
+            # on success, failure, timeout and cancellation.
+            fd = process.stdout.fileno() if process.stdout is not None else None
+            while True:
+                check(cancel)
                 if time.monotonic() > deadline:
                     raise TimeoutError("Native worker timed out")
+                finished = process.poll() is not None
+                buffered = _pipe_available(fd) if fd is not None else 0
+                if fd is not None and report is not None:
+                    remaining = buffered
+                    while remaining:
+                        chunk = os.read(fd, min(remaining, 65536))
+                        if not chunk:
+                            break
+                        report.feed(chunk)
+                        remaining -= len(chunk)
+                if finished:
+                    break
+                # Back off while idle, but let a verbose worker drain its small OS pipe.
+                cancel.wait(0.001 if buffered else 0.1 if fd is not None else 0.25)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -358,20 +435,8 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
                 f"{args[0]} failed ({process.returncode}). Check GPU memory and drivers."
             )
 
-        if verify_adapters:
-            report.seek(0)
-            applied = set()
-            for line in report:
-                match = re.search(
-                    rb"\((\d+) / (\d+)\) LoRA tensors have been applied, lora_file_path = .*?(adapter\d+\.safetensors)",
-                    line,
-                )
-                if match and int(match[1]) and match[1] == match[2]:
-                    applied.add(match[3].decode())
-            if applied != {p.name for p in folder.glob("adapter*.safetensors")}:
-                raise RuntimeError(
-                    "The runtime could not apply every LoRA. Check model compatibility."
-                )
+        if report is not None:
+            report.verify()
 
 
 def render(
