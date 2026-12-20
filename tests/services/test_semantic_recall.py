@@ -23,6 +23,7 @@ from app.security import storage_key
 from app.security.crypto import is_encrypted_text
 from app.services import conversation_search as search
 from app.services import embedding_service as hashing
+from app.services.history_encoder import HistoryEncoder, Kind
 from app.services.history_index import build_index
 
 
@@ -158,32 +159,7 @@ def _lexical(probe: Probe) -> list[Source]:
     return [Source(hit.chat_id, hit.role, hit.source_id) for hit in page.matches]
 
 
-Encode = Callable[[list[str], str], list[list[float]]]
-
-
-def _e5(directory: Path) -> Encode:
-    """Only explicitly supplied local safetensors. No Hub IDs, downloads or custom code."""
-    if not directory.is_dir():
-        raise ValueError("GEIST_E5_DIR must be an existing local model directory")
-    import torch
-    from transformers import AutoModel, AutoTokenizer
-
-    options = {"local_files_only": True, "trust_remote_code": False}
-    tokenizer = AutoTokenizer.from_pretrained(directory, **options)
-    model = AutoModel.from_pretrained(directory, use_safetensors=True, **options).eval()
-
-    @torch.inference_mode()
-    def encode(texts: list[str], prefix: str) -> list[list[float]]:
-        batch = tokenizer(
-            [f"{prefix}: {text}" for text in texts], padding=True, return_tensors="pt"
-        )
-        hidden = model(**batch).last_hidden_state
-        mask = batch.attention_mask.unsqueeze(-1)
-        pooled = (hidden * mask).sum(1) / mask.sum(1)
-        assert pooled.shape == (len(texts), 384)
-        return torch.nn.functional.normalize(pooled, dim=1).tolist()
-
-    return encode
+Encode = Callable[[list[str], Kind], list[list[float]]]
 
 
 def _hash(texts: list[str], prefix: str) -> list[list[float]]:
@@ -256,7 +232,7 @@ def _score_overlap(
     )
 
 
-def test_retrieval_comparison(corpus: Engine) -> None:
+def test_retrieval_comparison(corpus: Engine, request: pytest.FixtureRequest) -> None:
     messages = _messages()
     lexical, timings = [], []
     for probe in PROBES:
@@ -275,7 +251,10 @@ def test_retrieval_comparison(corpus: Engine) -> None:
         process = psutil.Process()
         before = process.memory_info().rss
         start = perf_counter()
-        methods.append(("e5", _e5(Path(path))))
+        encoder = HistoryEncoder(Path(path))
+        request.addfinalizer(encoder.close)
+        encoder.load()
+        methods.append(("e5", encoder.encode))
         print(
             json.dumps(
                 {

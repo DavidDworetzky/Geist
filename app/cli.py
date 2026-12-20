@@ -11,6 +11,7 @@ import socket
 import sys
 import threading
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 from app.runtime_config import (
@@ -88,6 +89,14 @@ def build_parser() -> argparse.ArgumentParser:
     index.add_argument("action", choices=("build", "clear"))
     index.add_argument("--data-dir", required=True, help="directory containing geist.sqlite3")
     index.set_defaults(handler=_history_index_command)
+
+    encoder = commands.add_parser("history-encoder", help="manage the optional local E5 encoder")
+    encoder.add_argument(
+        "action",
+        choices=("status", "download", "check", "remove"),
+        help="only download contacts Hugging Face (about 488 MB)",
+    )
+    encoder.set_defaults(handler=_history_encoder_command)
 
     return parser
 
@@ -175,6 +184,49 @@ def _doctor_command(args: argparse.Namespace) -> int:
         print(f"Database: {path_report['databasePath']}")
         print(f"Web: {path_report['webDir'] or 'not built'}")
     return 0 if report["ok"] else 1
+
+
+def _history_encoder_command(args: argparse.Namespace) -> int:
+    from app.services.history_encoder import HistoryEncoder
+    from app.services.local_models import HISTORY_ENCODER, history_encoder_store
+
+    store = None
+    try:
+        store = history_encoder_store()
+        if args.action == "download":
+            store.download_artifact(HISTORY_ENCODER.id)
+        elif args.action == "remove":
+            store.remove_artifact(HISTORY_ENCODER.id)
+        state = store.status(HISTORY_ENCODER.id)
+        report = {
+            "model": HISTORY_ENCODER.model_id,
+            "revision": HISTORY_ENCODER.revision,
+            "bytes": HISTORY_ENCODER.size_bytes,
+            "status": state["status"],
+            "runtime_available": state["runtime_ready"],
+        }
+        if args.action == "download" and state["status"] != "installed":
+            raise RuntimeError("Encoder verification failed")
+        if args.action == "check":
+            if state["status"] != "installed" or not state["runtime_ready"]:
+                print(json.dumps(report))
+                return 1
+            encoder = HistoryEncoder(Path(state["path"]))
+            try:
+                vector = encoder.encode(["Local encoder check"], "query")[0]
+                report["dimensions"] = len(vector)
+            finally:
+                encoder.close()
+        print(json.dumps(report))
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except Exception:
+        print("History encoder operation failed. Check the local installation.", file=sys.stderr)
+        return 1
+    finally:
+        if store is not None:
+            store.shutdown()
 
 
 def _history_index_command(args: argparse.Namespace) -> int:

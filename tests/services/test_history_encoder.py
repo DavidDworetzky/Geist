@@ -1,0 +1,224 @@
+"""Offline contracts for the optional history encoder and its private model store."""
+
+import hashlib
+import json
+import math
+import sys
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from app import cli
+from app.services import history_encoder as encoder
+from app.services import local_models as models
+
+
+UNIT = [1.0] + [0.0] * (encoder.DIMENSIONS - 1)
+
+
+@pytest.fixture
+def snapshot(tmp_path, monkeypatch):
+    files = {}
+    for name in encoder.FILES:
+        content = name.encode()
+        (tmp_path / name).write_bytes(content)
+        files[name] = (len(content), hashlib.sha256(content).hexdigest())
+    monkeypatch.setattr(encoder, "FILES", files)
+    return tmp_path
+
+
+def test_disabled_and_invalid_input_never_load(snapshot, monkeypatch):
+    monkeypatch.setattr(encoder, "_load", lambda _: pytest.fail("unexpected load"))
+    with pytest.raises(encoder.EncoderUnavailableError):
+        encoder.HistoryEncoder().encode(["message"], "passage")
+    provider = encoder.HistoryEncoder(snapshot)
+    for texts in ([], [" "], ["x"] * 33, ["x" * 8193]):
+        with pytest.raises(ValueError):
+            provider.encode(texts, "passage")
+    with pytest.raises(ValueError):
+        provider.encode(["message"], "wrong")
+    stopped = Event()
+    stopped.set()
+    with pytest.raises(CancelledError):
+        provider.load(stopped)
+
+
+@pytest.mark.parametrize("filename", list(encoder.FILES))
+def test_rejects_same_size_tampering_before_load(snapshot, monkeypatch, filename):
+    monkeypatch.setattr(encoder, "_load", lambda _: pytest.fail("unverified load"))
+    (snapshot / filename).write_bytes(b"!" * len(filename))
+    with pytest.raises(encoder.EncoderUnavailableError):
+        encoder.HistoryEncoder(snapshot).load()
+
+
+def test_refuses_extra_model_inputs_and_missing_weights(snapshot):
+    extra = snapshot / "adapter_config.json"
+    extra.write_text("{}")
+    with pytest.raises(ValueError, match="Unexpected"):
+        encoder.verify_files(snapshot)
+    extra.unlink()
+    (snapshot / "model.safetensors").unlink()
+    with pytest.raises(ValueError, match="Incomplete"):
+        encoder.verify_files(snapshot)
+
+
+def test_prefix_batch_order_reuse_and_close(snapshot, monkeypatch):
+    loads = []
+    batches = []
+
+    def load(directory):
+        loads.append(directory)
+
+        def run(texts):
+            batches.append(texts)
+            return [UNIT] * len(texts)
+
+        return run
+
+    monkeypatch.setattr(encoder, "_load", load)
+    provider = encoder.HistoryEncoder(snapshot)
+    assert not loads
+    assert provider.encode(["alpha"], "query") == [UNIT]
+    assert len(provider.encode([str(i) for i in range(9)], "passage")) == 9
+    assert loads == [snapshot]
+    assert batches == [["query: alpha"], [f"passage: {i}" for i in range(8)], ["passage: 8"]]
+    provider.close()
+    with pytest.raises(encoder.EncoderUnavailableError):
+        provider.encode(["alpha"], "query")
+
+
+def test_cancel_during_inference_or_while_waiting(snapshot, monkeypatch):
+    entered, release, running, waiting = Event(), Event(), Event(), Event()
+    calls = []
+
+    def run(texts):
+        calls.append(len(texts))
+        entered.set()
+        assert release.wait(5)
+        return [UNIT] * len(texts)
+
+    monkeypatch.setattr(encoder, "_load", lambda _: run)
+    provider = encoder.HistoryEncoder(snapshot)
+    with ThreadPoolExecutor(2) as pool:
+        job = pool.submit(provider.encode, ["one"] * 10, "passage", running)
+        try:
+            assert entered.wait(5)
+            other = pool.submit(provider.encode, ["two"], "query", waiting)
+            waiting.set()
+            with pytest.raises(CancelledError):
+                other.result(timeout=2)
+            running.set()
+        finally:
+            release.set()
+        with pytest.raises(CancelledError):
+            job.result(timeout=2)
+    assert calls == [8]
+
+
+@pytest.mark.parametrize("result", [[], [[1.0]], [[math.nan] * 384], [[0.0] * 384], [UNIT, UNIT]])
+def test_rejects_bad_output(snapshot, monkeypatch, result):
+    monkeypatch.setattr(encoder, "_load", lambda _: lambda texts: result)
+    with pytest.raises(encoder.EncoderUnavailableError):
+        encoder.HistoryEncoder(snapshot).encode(["one"], "query")
+
+
+def test_failures_do_not_include_input(snapshot, monkeypatch):
+    def fail(texts):
+        raise RuntimeError(str(texts))
+
+    monkeypatch.setattr(encoder, "_load", lambda _: fail)
+    with pytest.raises(encoder.EncoderUnavailableError) as caught:
+        encoder.HistoryEncoder(snapshot).encode(["private message"], "query")
+    assert "private message" not in str(caught.value)
+    monkeypatch.setattr(encoder, "_load", fail)
+    with pytest.raises(encoder.EncoderUnavailableError) as caught:
+        encoder.HistoryEncoder(snapshot).load()
+    assert str(snapshot) not in str(caught.value)
+
+
+def test_local_only_loader_rejects_token_overflow_before_inference(snapshot, monkeypatch):
+    class Tokenizer:
+        @staticmethod
+        def from_pretrained(directory, **kwargs):
+            assert directory == snapshot
+            assert kwargs == {"local_files_only": True, "trust_remote_code": False}
+            return Tokenizer()
+
+        def __call__(self, texts, **kwargs):
+            assert kwargs["truncation"] is False
+            return SimpleNamespace(input_ids=SimpleNamespace(shape=(len(texts), 513)))
+
+    class Model:
+        @staticmethod
+        def from_pretrained(directory, **kwargs):
+            assert directory == snapshot
+            assert kwargs == {
+                "local_files_only": True,
+                "trust_remote_code": False,
+                "use_safetensors": True,
+            }
+            return Model()
+
+        def to(self, device):
+            assert device == "cpu"
+            return self
+
+        def eval(self):
+            return self
+
+        def __call__(self, **kwargs):
+            pytest.fail("no inference on truncated passages")
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(inference_mode=lambda: lambda fn: fn))
+    monkeypatch.setitem(
+        sys.modules, "transformers", SimpleNamespace(AutoModel=Model, AutoTokenizer=Tokenizer)
+    )
+    with pytest.raises(encoder.InputTooLongError):
+        encoder.HistoryEncoder(snapshot).encode(["long text"], "passage")
+
+
+def test_cli_lifecycle_only_download_fetches(snapshot, tmp_path, monkeypatch, capsys):
+    import huggingface_hub
+
+    home = tmp_path / "model-home"
+    monkeypatch.setenv("GEIST_MODEL_HOME", str(home))
+    monkeypatch.setattr(encoder, "runtime_available", lambda: True)
+    monkeypatch.setattr(encoder, "_load", lambda _: lambda texts: [UNIT])
+    requests = []
+
+    def fetch(**kwargs):
+        requests.append(kwargs)
+        for name in encoder.FILES:
+            (Path(kwargs["local_dir"]) / name).write_bytes((snapshot / name).read_bytes())
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fetch)
+
+    def invoke(action, expected=0):
+        assert cli.main(["history-encoder", action]) == expected
+        output = capsys.readouterr().out
+        assert str(home) not in output and "Local encoder check" not in output
+        return json.loads(output)
+
+    assert invoke("status")["status"] == "not_installed"
+    assert invoke("check", 1)["status"] == "not_installed"
+    assert not requests and not home.exists()
+    assert models.HISTORY_ENCODER not in models.CURATED_LOCAL_ARTIFACTS
+    assert invoke("download")["status"] == "installed"
+    assert len(requests) == 1
+    options = requests[0]
+    assert options["repo_id"] == encoder.MODEL_ID and options["revision"] == encoder.REVISION
+    assert options["token"] is False and set(options["allow_patterns"]) == set(encoder.FILES)
+    assert invoke("check")["dimensions"] == 384
+    monkeypatch.setattr(encoder, "runtime_available", lambda: False)
+    assert not invoke("check", 1)["runtime_available"]
+    weights = next(home.rglob("model.safetensors"))
+    weights.write_bytes(b"!" * weights.stat().st_size)
+    assert invoke("status")["status"] == "not_installed"
+    assert invoke("remove")["status"] == "not_installed"
+    assert not weights.exists()
+    assert len(requests) == 1
+    assert not (home / "index.json").exists()
+    assert (snapshot / "model.safetensors").exists()

@@ -33,6 +33,7 @@ from huggingface_hub import hf_hub_url
 
 from agents.architectures.llama_server_process import llama_server_runtime_available
 from app.runtime_config import default_data_dir
+from app.services import history_encoder
 
 
 logger = logging.getLogger(__name__)
@@ -447,6 +448,26 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
 )
 
 
+# Separate from chat and voice inventories. Only the operator CLI manages this snapshot.
+HISTORY_ENCODER = LocalModelArtifact(
+    id="multilingual-e5-small",
+    model_id=history_encoder.MODEL_ID,
+    display_name="Multilingual E5 Small",
+    format="snapshot",
+    filename="snapshot",
+    modality="embedding",
+    backend="transformers_cpu",
+    runtime="transformers_cpu",
+    validation_profile="history_e5",
+    repo_id=history_encoder.MODEL_ID,
+    revision=history_encoder.REVISION,
+    allow_patterns=tuple(history_encoder.FILES),
+    size_bytes=sum(size for size, _ in history_encoder.FILES.values()),
+    license="MIT",
+    license_url=f"https://huggingface.co/{history_encoder.MODEL_ID}/tree/{history_encoder.REVISION}",
+)
+
+
 DownloadFunction = Callable[[LocalModelArtifact, Path, Callable[[int, int | None], None]], None]
 ArtifactSupportFunction = Callable[[LocalModelArtifact], bool]
 
@@ -652,6 +673,9 @@ def local_artifact_runtime_status(artifact: LocalModelArtifact) -> tuple[bool, s
                 "GEIST_NEMO_SPEECH_HOME or GEIST_NEMO_SPEECH_LIBRARY."
             ),
         )
+    if artifact.runtime == "transformers_cpu":
+        ready = history_encoder.runtime_available()
+        return ready, None if ready else "History encoding requires local-transformers"
     if artifact.runtime == "transformers_whisper":
         required_modules = ["transformers", "torch"]
         missing_modules = [
@@ -925,7 +949,9 @@ class LocalModelManager:
             raise ValueError("Managed MLX snapshot belongs to a different artifact")
         if artifact.revision and manifest.get("revision") != artifact.revision:
             raise ValueError("Managed MLX snapshot revision does not match the curated artifact")
-        if artifact.validation_profile == "kokoro_tts_mlx":
+        if artifact.validation_profile == "history_e5":
+            history_encoder.verify_files(path)
+        elif artifact.validation_profile == "kokoro_tts_mlx":
             kokoro_required = (
                 "config.json",
                 "kokoro-v1_0.safetensors",
@@ -1865,7 +1891,11 @@ class LocalModelManager:
         from huggingface_hub import snapshot_download
         from tqdm.auto import tqdm
 
-        token = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+        token = (
+            False
+            if artifact == HISTORY_ENCODER
+            else os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+        )
 
         class SnapshotProgress(tqdm):
             def __init__(self, *args, **kwargs):
@@ -1942,6 +1972,16 @@ class LocalModelManager:
             for cancel_event in self._cancel_events.values():
                 cancel_event.set()
         self._executor.shutdown(wait=False, cancel_futures=True)
+
+
+def history_encoder_store() -> LocalModelManager:
+    manager = LocalModelManager(
+        default_model_home() / "history-encoder", artifacts=(HISTORY_ENCODER,)
+    )
+    if manager.get_artifact(HISTORY_ENCODER.id) != HISTORY_ENCODER:
+        manager.shutdown()
+        raise RuntimeError("Invalid history encoder installation metadata")
+    return manager
 
 
 _default_manager: LocalModelManager | None = None
