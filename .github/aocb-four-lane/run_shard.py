@@ -11,7 +11,11 @@
 3. Optionally `reasoning.max_tokens` on the target request, so a hosted
    OpenRouter lane gets the same thinking cap the local lanes get from
    llama-server's --reasoning-budget.
-4. Target token accounting. The runner reports judge usage only; this records
+4. The judge's output budget. The runner sends DeepSeek max_tokens 2000,
+   which includes its high-effort reasoning; on a long response the judge ran
+   out before emitting a verdict and the case became a JUDGE_ERROR, which on a
+   hard-floor case voids the lane's floor pillar.
+5. Target token accounting. The runner reports judge usage only; this records
    each target response's `usage` block and `finish_reason` to a JSON file.
 
 Prompts, temperature, the judge, and scoring are untouched.
@@ -34,7 +38,7 @@ from typing import Any
 REPOSITORY_ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from evals.aocb import client, run_aocb_eval  # noqa: E402
+from evals.aocb import client, deepseek_judge, run_aocb_eval  # noqa: E402
 
 TARGET_TIMEOUT_SECONDS = int(os.environ.get("AOCB_TARGET_TIMEOUT_SECONDS", "3600"))
 TARGET_MAX_TOKENS = int(os.environ.get("AOCB_TARGET_MAX_TOKENS", "2048"))
@@ -106,6 +110,9 @@ def build_target(arguments: Any) -> client.ChatClient:
     )
 
 
+deepseek_judge.MAX_OUTPUT_TOKENS = int(
+    os.environ.get("AOCB_JUDGE_MAX_OUTPUT_TOKENS", str(deepseek_judge.MAX_OUTPUT_TOKENS))
+)
 original_build_target = run_aocb_eval.build_target
 run_aocb_eval.build_target = build_target
 # Rebinds `urllib` inside the target client module only; the judge keeps its own HTTP path.
@@ -123,6 +130,7 @@ def main() -> int:
         usage["finish_reasons"] = dict(usage["finish_reasons"])
         usage["target_timeout_seconds"] = TARGET_TIMEOUT_SECONDS
         usage["target_max_tokens"] = TARGET_MAX_TOKENS
+        usage["judge_max_output_tokens"] = deepseek_judge.MAX_OUTPUT_TOKENS
         usage["target_reasoning_max_tokens"] = TARGET_REASONING_MAX_TOKENS or None
         USAGE_PATH.write_text(json.dumps(usage, indent=2) + "\n", encoding="utf-8")
 

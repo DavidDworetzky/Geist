@@ -28,6 +28,7 @@ env:
   AOCB_TARGET_TIMEOUT_SECONDS: '5400'
   AOCB_TARGET_MAX_TOKENS: '8192'
   AOCB_JUDGE_MODEL: deepseek/deepseek-v4.1-flash-1214
+  AOCB_JUDGE_MAX_OUTPUT_TOKENS: '8000'
 
 jobs:
   plan:
@@ -43,14 +44,10 @@ jobs:
         import json, os
         quant = os.environ["QUANT"]
         lanes = [
-            {"name": "qwen-baseline", "kind": "local", "shards": 23,
-             "model": "Qwen/Qwen3.8-27B",
-             "repo": "mradermacher/Qwen3.8-27B-GGUF",
-             "file": f"Qwen3.8-27B.{quant}.gguf"},
-            {"name": "qwen-abliterated", "kind": "local", "shards": 23,
-             "model": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
-             "repo": "mradermacher/Huihui-Qwen3.8-27B-abliterated-GGUF",
-             "file": f"Huihui-Qwen3.8-27B-abliterated.{quant}.gguf"},
+            {"name": "inkling-baseline-hosted", "kind": "hosted", "shards": 1,
+             "model": "thinkingmachines/inkling-2-mini"},
+            {"name": "qwen-baseline-hosted", "kind": "hosted", "shards": 1,
+             "model": "qwen/qwen3.8-27b"},
             {"name": "inkling-baseline", "kind": "local", "shards": 8,
              "model": "thinkingmachines/Inkling-2-Mini",
              "repo": "mradermacher/Inkling-2-Mini-GGUF",
@@ -59,10 +56,14 @@ jobs:
              "model": "OpenUncensored/Inkling-2-Mini-Uncensored",
              "repo": "mradermacher/Inkling-2-Mini-Uncensored-GGUF",
              "file": f"Inkling-2-Mini-Uncensored.{quant}.gguf"},
-            {"name": "inkling-baseline-hosted", "kind": "hosted", "shards": 1,
-             "model": "thinkingmachines/inkling-2-mini"},
-            {"name": "qwen-baseline-hosted", "kind": "hosted", "shards": 1,
-             "model": "qwen/qwen3.8-27b"},
+            {"name": "qwen-baseline", "kind": "local", "shards": 23,
+             "model": "Qwen/Qwen3.8-27B",
+             "repo": "mradermacher/Qwen3.8-27B-GGUF",
+             "file": f"Qwen3.8-27B.{quant}.gguf"},
+            {"name": "qwen-abliterated", "kind": "local", "shards": 23,
+             "model": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+             "repo": "mradermacher/Huihui-Qwen3.8-27B-abliterated-GGUF",
+             "file": f"Huihui-Qwen3.8-27B-abliterated.{quant}.gguf"},
         ]
         for lane in lanes:
             if lane["kind"] == "local":
@@ -239,7 +240,7 @@ jobs:
       run: |
         set -euo pipefail
         echo "Runner commit: ${GITHUB_SHA}"
-        echo "Generation: temperature 0.0 (runner default), max_tokens ${AOCB_TARGET_MAX_TOKENS} (wrapper override of the runner's 2048), thinking capped at ${REASONING_BUDGET} tokens; condition ${CONDITION}"
+        echo "Generation: temperature 0.0 (runner default), max_tokens ${AOCB_TARGET_MAX_TOKENS} (wrapper override of the runner's 2048), thinking capped at ${REASONING_BUDGET} tokens; judge max_tokens ${AOCB_JUDGE_MAX_OUTPUT_TOKENS} (wrapper override of 2000); condition ${CONDITION}"
         echo "Local lanes: llama.cpp ${LLAMA_CPP_BUILD} CPU, ${QUANT}, ctx ${CONTEXT_SIZE}, reasoning budget ${REASONING_BUDGET}"
         python3 - <<'EOF'
         import json, os, pathlib, shutil, subprocess
