@@ -26,7 +26,7 @@ env:
   CONTEXT_SIZE: '20480'
   REASONING_BUDGET: '1024'
   DRY_ARGS: --dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n -1
-  AOCB_TARGET_TIMEOUT_SECONDS: '10800'
+  AOCB_TARGET_TIMEOUT_SECONDS: '19800'
   AOCB_TARGET_MAX_TOKENS: '16384'
   AOCB_JUDGE_MODEL: deepseek/deepseek-v4.1-flash-1214
   AOCB_JUDGE_MAX_OUTPUT_TOKENS: '8000'
