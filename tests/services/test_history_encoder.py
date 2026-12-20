@@ -69,6 +69,30 @@ def test_refuses_extra_model_inputs_and_missing_weights(snapshot):
         encoder.verify_files(snapshot)
 
 
+@pytest.mark.parametrize("name", [".cache", ".geist-artifact.json"])
+def test_rejects_linked_metadata_before_reading_manifest(snapshot, monkeypatch, name):
+    manifest = snapshot / ".geist-artifact.json"
+    manifest.write_text("{}")
+    (snapshot / ".cache").mkdir()
+    # Simulate the link on Windows hosts without symlink privileges.
+    original = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path.name == name or original(path))
+    with pytest.raises(ValueError, match="Unexpected"):
+        models.LocalModelManager._verify_snapshot(models.HISTORY_ENCODER, snapshot)
+    with pytest.raises(ValueError, match="Unexpected"):
+        encoder.verify_files(snapshot)
+
+
+def test_snapshot_metadata_types(snapshot):
+    (snapshot / ".cache").write_bytes(b"")
+    with pytest.raises(ValueError, match="cache directory"):
+        encoder.verify_files(snapshot)
+    (snapshot / ".cache").unlink()
+    (snapshot / ".geist-artifact.json").mkdir()
+    with pytest.raises(ValueError, match="Invalid local encoder file"):
+        encoder.verify_files(snapshot)
+
+
 def test_prefix_batch_order_reuse_and_close(snapshot, monkeypatch):
     loads = []
     batches = []

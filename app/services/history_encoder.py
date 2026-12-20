@@ -64,13 +64,24 @@ def _check(cancel: Event | None) -> None:
         raise CancelledError
 
 
-def verify_files(directory: Path, cancel: Event | None = None, *, digests: bool = True) -> None:
-    """Validate all inputs before Transformers can discover configuration or weights."""
-    if not directory.is_dir() or directory.is_symlink():
+def verify_layout(directory: Path) -> None:
+    """Check the top level before using a staging directory or reading a managed manifest."""
+    if directory.is_symlink() or not directory.is_dir():
         raise ValueError("Missing local encoder directory")
     allowed = {*FILES, ".cache", ".geist-artifact.json"}
-    if any(item.name not in allowed for item in directory.iterdir()):
-        raise ValueError("Unexpected file in local encoder snapshot")
+    for item in directory.iterdir():
+        if item.is_symlink() or item.name not in allowed:
+            raise ValueError("Unexpected file in local encoder snapshot")
+        if item.name == ".cache":
+            if not item.is_dir():
+                raise ValueError("Invalid local encoder cache directory")
+        elif not item.is_file():
+            raise ValueError("Invalid local encoder file")
+
+
+def verify_files(directory: Path, cancel: Event | None = None, *, digests: bool = True) -> None:
+    """Validate all inputs before Transformers can discover configuration or weights."""
+    verify_layout(directory)
     for name, (size, checksum) in FILES.items():
         _check(cancel)
         path = directory / name

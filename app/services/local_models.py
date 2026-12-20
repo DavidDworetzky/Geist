@@ -940,12 +940,14 @@ class LocalModelManager:
     ) -> str:
         if not path.is_dir():
             raise ValueError("Managed MLX snapshot is not a directory")
+        if artifact.validation_profile == "history_e5":
+            history_encoder.verify_layout(path)
         manifest_path = path / ".geist-artifact.json"
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError) as error:
             raise ValueError("Managed MLX snapshot is missing its completion manifest") from error
-        if manifest.get("artifact_id") != artifact.id:
+        if not isinstance(manifest, dict) or manifest.get("artifact_id") != artifact.id:
             raise ValueError("Managed MLX snapshot belongs to a different artifact")
         if artifact.revision and manifest.get("revision") != artifact.revision:
             raise ValueError("Managed MLX snapshot revision does not match the curated artifact")
@@ -1384,6 +1386,8 @@ class LocalModelManager:
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
         temporary = self._partial_path(artifact)
         temporary.mkdir(parents=True, exist_ok=True)
+        if artifact.validation_profile == "history_e5":
+            history_encoder.verify_layout(temporary)
         partial_size = self._payload_size(temporary)
         with self._lock:
             state = self._state_for_locked(artifact)
@@ -1440,6 +1444,8 @@ class LocalModelManager:
             if self._cancel_events.setdefault(artifact.id, threading.Event()).is_set():
                 raise ModelDownloadCancelledError("Model download was cancelled")
             completed = True
+            if artifact.validation_profile == "history_e5":
+                history_encoder.verify_layout(temporary)
             self._write_directory_manifest(artifact, temporary)
             self._verify_snapshot(artifact, temporary)
             target.parent.mkdir(parents=True, exist_ok=True)

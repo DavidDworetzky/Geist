@@ -23,7 +23,7 @@ from app.security import storage_key
 from app.security.crypto import is_encrypted_text
 from app.services import conversation_search as search
 from app.services import embedding_service as hashing
-from app.services.history_encoder import HistoryEncoder, Kind
+from app.services.history_encoder import MAX_INPUTS, HistoryEncoder, Kind
 from app.services.history_index import build_index
 
 
@@ -162,6 +162,22 @@ def _lexical(probe: Probe) -> list[Source]:
 Encode = Callable[[list[str], Kind], list[list[float]]]
 
 
+def _encode_passages(encode: Encode, texts: list[str]) -> list[list[float]]:
+    vectors = []
+    for start in range(0, len(texts), MAX_INPUTS):
+        vectors.extend(encode(texts[start : start + MAX_INPUTS], "passage"))
+    return vectors
+
+
+def test_passage_batches_preserve_order_across_provider_limit() -> None:
+    def encode(texts, kind):
+        assert kind == "passage" and 0 < len(texts) <= MAX_INPUTS
+        return [[float(text)] for text in texts]
+
+    texts = [str(i) for i in range(MAX_INPUTS + 1)]
+    assert _encode_passages(encode, texts) == [[float(i)] for i in range(len(texts))]
+
+
 def _hash(texts: list[str], prefix: str) -> list[list[float]]:
     return [hashing.embed_text(text) for text in texts]
 
@@ -266,7 +282,7 @@ def test_retrieval_comparison(corpus: Engine, request: pytest.FixtureRequest) ->
 
     for name, encode in methods:
         start = perf_counter()
-        vectors = encode(list(messages.values()), "passage")
+        vectors = _encode_passages(encode, list(messages.values()))
         assert all(
             math.isclose(math.hypot(*v), 1.0, abs_tol=1e-5) or (name == "hash" and not any(v))
             for v in vectors
