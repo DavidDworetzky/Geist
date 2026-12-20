@@ -125,6 +125,8 @@ def test_junctions_are_rejected_before_download_or_removal(tmp_path, monkeypatch
         if location in {"root", "cache", "nested"}:
             with pytest.raises(encoder.EncoderUnavailableError, match="partial download"):
                 encoder.prepare_download(root)
+            with pytest.raises(ValueError):
+                encoder.verify_files(root)
         if location in {"root", "parent", "partial"}:
             with pytest.raises(ValueError, match="Linked"):
                 store.remove_artifact(artifact.id)
@@ -275,12 +277,12 @@ def test_download_digest_does_not_block_inventory(snapshot, monkeypatch, recover
     calls = []
     verify = encoder.verify_files
 
-    def pause(path, *, digests=True):
+    def pause(path, cancel=None, *, digests=True):
         if digests:
             calls.append(path)
             entered.set()
             assert release.wait(5)
-        verify(path, digests=digests)
+        verify(path, cancel, digests=digests)
 
     monkeypatch.setattr(encoder, "verify_files", pause)
     try:
@@ -298,6 +300,47 @@ def test_download_digest_does_not_block_inventory(snapshot, monkeypatch, recover
             assert download.result(timeout=2) == target
         assert store.status(artifact.id)["status"] == "installed"
         assert calls == [target]
+    finally:
+        store.shutdown()
+
+
+@pytest.mark.parametrize("after_hash", [False, True])
+def test_cancel_during_download_verification(snapshot, monkeypatch, after_hash):
+    artifact = models.HISTORY_ENCODER
+    entered, release = Event(), Event()
+    verify = encoder.verify_files
+
+    def download(_artifact, destination, progress):
+        for name in encoder.FILES:
+            (destination / name).write_bytes((snapshot / name).read_bytes())
+
+    def pause(path, cancel=None, *, digests=True):
+        if after_hash:
+            verify(path, cancel, digests=digests)
+        entered.set()
+        assert release.wait(5)
+        if not after_hash:
+            verify(path, cancel, digests=digests)
+
+    store = models.LocalModelManager(
+        snapshot / "store",
+        artifacts=(artifact,),
+        downloader=download,
+        artifact_support=lambda _: True,
+    )
+    monkeypatch.setattr(encoder, "verify_files", pause)
+    try:
+        store.request_download(artifact.id)
+        try:
+            assert entered.wait(3)
+            assert store.cancel_download(artifact.id)["status"] == "cancelling"
+        finally:
+            release.set()
+        with pytest.raises(models.ModelDownloadCancelledError):
+            store._futures[artifact.id].result(timeout=3)
+        assert store.status(artifact.id)["status"] == "cancelled"
+        assert not store._artifact_path(artifact).exists()
+        assert store._partial_path(artifact).is_dir()
     finally:
         store.shutdown()
 

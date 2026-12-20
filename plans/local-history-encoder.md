@@ -38,6 +38,9 @@ geist history-encoder remove
   keeps the Hub cache and discards incomplete files named after pinned inputs.
   If unexpected files prevent a retry, inspect the partial download before
   using `geist history-encoder remove` to clear the model and staging area.
+  Background cancellation covers verification until the install commits.
+  The CLI verifies an existing installation synchronously. Interrupt it
+  with Ctrl+C. This check has no background download to cancel.
 - `check` uses a fixed, synthetic query. Success reports 384 dimensions.
   Missing files, a missing runtime, invalid output or a load failure result
   in a nonzero exit. The command never prints an embedding or a transcript.

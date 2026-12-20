@@ -21,7 +21,7 @@ import shutil
 import threading
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -955,7 +955,11 @@ class LocalModelManager:
 
     @staticmethod
     def _verify_snapshot(
-        artifact: LocalModelArtifact, path: Path, *, verify_weights: bool = True
+        artifact: LocalModelArtifact,
+        path: Path,
+        *,
+        verify_weights: bool = True,
+        cancel: threading.Event | None = None,
     ) -> str:
         if not path.is_dir():
             raise ValueError("Managed MLX snapshot is not a directory")
@@ -971,7 +975,10 @@ class LocalModelManager:
         if artifact.revision and manifest.get("revision") != artifact.revision:
             raise ValueError("Managed MLX snapshot revision does not match the curated artifact")
         if artifact.validation_profile == "history_e5":
-            history_encoder.verify_files(path, digests=verify_weights)
+            try:
+                history_encoder.verify_files(path, cancel, digests=verify_weights)
+            except CancelledError:
+                raise ModelDownloadCancelledError("Model download was cancelled") from None
         elif artifact.validation_profile == "kokoro_tts_mlx":
             kokoro_required = (
                 "config.json",
@@ -1496,19 +1503,23 @@ class LocalModelManager:
             self._require_download_capacity(artifact)
             progress(0, None)
             self._run_downloader(artifact, temporary, progress)
-            if self._cancel_events.setdefault(artifact.id, threading.Event()).is_set():
+            cancel = self._cancel_events.setdefault(artifact.id, threading.Event())
+            if cancel.is_set():
                 raise ModelDownloadCancelledError("Model download was cancelled")
             completed = True
             if artifact.validation_profile == "history_e5":
                 history_encoder.verify_layout(temporary)
             self._write_directory_manifest(artifact, temporary)
-            self._verify_snapshot(artifact, temporary)
+            self._verify_snapshot(artifact, temporary, cancel=cancel)
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists():
-                shutil.rmtree(target)
-            os.replace(temporary, target)
-            installed_size = self._payload_size(target)
+            installed_size = self._payload_size(temporary)
             with self._lock:
+                # Cancellation and publication are mutually exclusive, even after the last digest.
+                if cancel.is_set():
+                    raise ModelDownloadCancelledError("Model download was cancelled")
+                if target.exists():
+                    shutil.rmtree(target)
+                os.replace(temporary, target)
                 state = self._states[artifact.id]
                 final_total = state.get("progress_total") or state.get("progress_completed") or 1
                 progress_uses_bytes = artifact.size_bytes is not None
@@ -1536,7 +1547,7 @@ class LocalModelManager:
                     path=None,
                 )
                 self._save_index_locked()
-            if completed:
+            if completed and not cancelled:
                 shutil.rmtree(temporary, ignore_errors=True)
             raise
 

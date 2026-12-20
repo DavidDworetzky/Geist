@@ -100,18 +100,22 @@ def verify_layout(directory: Path, *, staging: bool = False) -> None:
             raise ValueError("Invalid local encoder file")
 
 
+def _verify_cache(directory: Path) -> None:
+    """Inspect Hub metadata before resume or publication, without following links."""
+    pending = [directory / ".cache"] if (directory / ".cache").is_dir() else []
+    while pending:
+        for entry in pending.pop().iterdir():
+            if is_link(entry):
+                raise ValueError("Linked encoder cache entry")
+            if entry.is_dir():
+                pending.append(entry)
+
+
 def prepare_download(directory: Path) -> None:
     """Keep the Hub cache and discard only recognized, regular partial inputs."""
     try:
         verify_layout(directory, staging=True)
-        # A resumed download writes into this cache. Check each level before descent.
-        pending = [directory / ".cache"] if (directory / ".cache").is_dir() else []
-        while pending:
-            for entry in pending.pop().iterdir():
-                if is_link(entry):
-                    raise ValueError("Linked encoder cache entry")
-                if entry.is_dir():
-                    pending.append(entry)
+        _verify_cache(directory)
         for name in FILES:
             (directory / f"{name}.incomplete").unlink(missing_ok=True)
     except (OSError, ValueError):
@@ -123,6 +127,8 @@ def prepare_download(directory: Path) -> None:
 def verify_files(directory: Path, cancel: Event | None = None, *, digests: bool = True) -> None:
     """Validate all inputs before Transformers can discover configuration or weights."""
     verify_layout(directory)
+    if digests:
+        _verify_cache(directory)
     for name, (size, checksum) in FILES.items():
         _check(cancel)
         path = directory / name
