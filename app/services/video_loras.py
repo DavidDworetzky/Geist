@@ -24,6 +24,11 @@ CHUNK = 4 * 1024**2
 _lock = threading.RLock()
 
 
+def settings_error(local_library: bool) -> str:
+    disable = '{"loras": []}' if local_library else '{"disable_loras": true}'
+    return f"Invalid or unavailable video settings. Check the arguments or use {disable} to disable LoRAs for this render."
+
+
 class Adapter(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     id: str = Field(pattern=r"^[0-9a-f]{64}$")

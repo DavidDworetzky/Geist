@@ -1,5 +1,6 @@
 """Media files stay on the authenticated Geist origin, including range requests."""
 
+import errno
 import shutil
 from typing import Literal
 
@@ -66,7 +67,22 @@ def import_adapter(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except OSError as exc:
-        raise HTTPException(507, "Unable to store LoRA. Check available disk space.") from exc
+        if exc.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)} or getattr(
+            exc, "winerror", None
+        ) in {39, 112}:
+            raise HTTPException(
+                507, "Unable to store LoRA. Check available disk space or quota."
+            ) from exc
+        if (
+            isinstance(exc, PermissionError)
+            or exc.errno in {errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS}
+            or getattr(exc, "winerror", None) in {32, 33}
+        ):
+            raise HTTPException(
+                409,
+                "Cannot store LoRA. Check library permissions and close any open file before retrying.",
+            ) from exc
+        raise HTTPException(500, "Unable to store LoRA. Check local storage.") from exc
 
 
 @router.put("/loras/{model}")

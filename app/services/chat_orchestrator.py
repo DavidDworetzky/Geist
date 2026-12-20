@@ -1291,7 +1291,7 @@ class ChatOrchestrator:
                         security_block = ToolResult(
                             call=call,
                             status="failed",
-                            content="Invalid or unavailable video settings. Check the arguments or disable LoRAs.",
+                            content=video_loras.settings_error(context.local_video_library),
                             error="invalid_arguments",
                         )
                     if (

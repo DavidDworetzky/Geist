@@ -546,7 +546,7 @@ class ToolRegistry:
                 call=call,
                 status="failed",
                 error="tool_unavailable",
-                content="Could not resolve the video settings. Retry or disable LoRAs.",
+                content=video_loras.settings_error(context.local_video_library),
             )
         handler = definition.handler
         assert handler is not None  # guaranteed by ToolDefinition.__post_init__

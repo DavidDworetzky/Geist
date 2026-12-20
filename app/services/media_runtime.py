@@ -7,13 +7,14 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -325,58 +326,107 @@ def check_runtime(cancel: threading.Event) -> None:
         device(folder)
 
 
-MAX_ADAPTER_REPORT = 4 * 1024**2
+# A report consists of one short diagnostic and a staged file path.
+# Retain at most one path-sized fragment across pipe reads, never the full log.
+_MAX_RECORD = 128 * 1024
+_ADAPTER_RECORD = re.compile(
+    rb"\((\d{1,9}) / (\d{1,9})\) LoRA tensors have been applied, lora_file_path = [^\r\n]*?(adapter\d{1,2}\.safetensors)"
+)
 
 
-def _capture_adapter_report(stream: BinaryIO, report: bytearray) -> None:
-    # Keep draining after the cap so the worker cannot block on a full pipe.
-    while chunk := stream.read(65536):
-        if len(report) < MAX_ADAPTER_REPORT:
-            report.extend(chunk[: MAX_ADAPTER_REPORT - len(report)])
+class _AdapterReport:
+    def __init__(self, expected: set[str]) -> None:
+        self.expected = expected
+        self.counts: dict[str, tuple[int, int]] = {}
+        self.fragment = b""
+
+    def feed(self, chunk: bytes) -> None:
+        # CR progress updates and pipe boundaries need not coincide with lines.
+        data = self.fragment + chunk
+        end = 0
+        for match in _ADAPTER_RECORD.finditer(data):
+            name = match[3].decode()
+            if name in self.expected:
+                self.counts[name] = (int(match[1]), int(match[2]))
+            end = match.end()
+        start = max(end, data.rfind(b"\n") + 1, data.rfind(b"\r") + 1, len(data) - _MAX_RECORD)
+        self.fragment = data[start:] if b"(" in data[start:] else b""
+
+    def verify(self) -> None:
+        applied = {name for name, (used, total) in self.counts.items() if used and used == total}
+        if not self.expected or applied != self.expected:
+            logging.getLogger(__name__).error(
+                "LoRA verification failed for sd-cli %s: expected %d files, applied %d, tensor counts %s",
+                VERSION,
+                len(self.expected),
+                len(applied),
+                sorted(self.counts.values()),
+            )
+            raise RuntimeError("The runtime could not apply every LoRA. Check model compatibility.")
 
 
-def _read_adapter_pipe(stream: BinaryIO, report: bytearray) -> None:
-    with stream:
-        _capture_adapter_report(stream, report)
+def _pipe_available(fd: int) -> int:
+    # This worker is the only reader. Snapshot the buffered bytes so an
+    # inherited writer cannot keep the final drain alive after sd-cli exits.
+    if sys.platform == "win32":
+        import _winapi
+        import msvcrt
+
+        try:
+            return int(_winapi.PeekNamedPipe(msvcrt.get_osfhandle(fd), 0)[0])
+        except BrokenPipeError:
+            return 0
+
+    import fcntl
+    import termios
+    from array import array
+
+    pending = array("i", [0])
+    fcntl.ioctl(fd, termios.FIONREAD, pending)
+    return pending[0]
 
 
 def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int) -> None:
     check(cancel)
-    verify_adapters = args[0] == "sd-cli" and "--lora-model-dir" in args
+    report = None
+    if args[0] == "sd-cli" and "--lora-model-dir" in args:
+        report = _AdapterReport({p.name for p in folder.glob("adapter*.safetensors")})
     with subprocess.Popen(
         [str(folder / (args[0] + EXE)), *args[1:]],
         cwd=folder,
         env=worker_environment(folder),
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE if verify_adapters else subprocess.DEVNULL,
-        stderr=subprocess.STDOUT if verify_adapters else subprocess.DEVNULL,
+        stdout=subprocess.PIPE if report else subprocess.DEVNULL,
+        stderr=subprocess.STDOUT if report else subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ) as process:
-        reader = None
-        report = bytearray()
-        if verify_adapters and process.stdout is not None:
-            reader = threading.Thread(
-                target=_read_adapter_pipe, args=(process.stdout, report), daemon=True
-            )
-            reader.start()
-            # The reader owns the pipe. Popen.__exit__ must not block closing
-            # a stream still held open by an inherited writer.
-            process.stdout = None
         deadline = time.monotonic() + timeout
         try:
-            while process.poll() is None:
-                if cancel.wait(0.25):
-                    raise InterruptedError("Cancelled")
+            # Poll the direct child, not EOF. Popen closes our read handle
+            # on success, failure, timeout and cancellation.
+            fd = process.stdout.fileno() if process.stdout is not None else None
+            while True:
+                check(cancel)
                 if time.monotonic() > deadline:
                     raise TimeoutError("Native worker timed out")
+                finished = process.poll() is not None
+                buffered = _pipe_available(fd) if fd is not None else 0
+                if fd is not None and report is not None:
+                    remaining = buffered
+                    while remaining:
+                        chunk = os.read(fd, min(remaining, 65536))
+                        if not chunk:
+                            break
+                        report.feed(chunk)
+                        remaining -= len(chunk)
+                if finished:
+                    break
+                if not buffered:
+                    cancel.wait(0.01 if fd is not None else 0.25)
         finally:
             if process.poll() is None:
                 process.kill()
                 process.wait()
-            if reader is not None:
-                reader.join(timeout=2)
-        if reader is not None and reader.is_alive():
-            raise TimeoutError("Timed out waiting for LoRA verification output.")
         if process.returncode:
             logging.getLogger(__name__).error(
                 "Native media command %s exited with code %d", args[0], process.returncode
@@ -385,32 +435,8 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
                 f"{args[0]} failed ({process.returncode}). Check GPU memory and drivers."
             )
 
-        if verify_adapters:
-            _verify_adapter_report([report], {p.name for p in folder.glob("adapter*.safetensors")})
-
-
-def _verify_adapter_report(report, expected: set[str]) -> None:
-    # The pinned sd-cli emits one record per file. CR progress updates
-    # sometimes put several records on one line. Never log raw native output.
-    records = re.compile(
-        rb"\((\d{1,9}) / (\d{1,9})\) LoRA tensors have been applied, lora_file_path = [^\r\n]*?(adapter\d{1,2}\.safetensors)"
-    )
-    counts = {}
-    for line in report:
-        for match in records.finditer(line):
-            name = match[3].decode()
-            if name in expected:
-                counts[name] = (int(match[1]), int(match[2]))
-    applied = {name for name, (used, total) in counts.items() if used and used == total}
-    if not expected or applied != expected:
-        logging.getLogger(__name__).error(
-            "LoRA verification failed for sd-cli %s: expected %d files, applied %d, tensor counts %s",
-            VERSION,
-            len(expected),
-            len(applied),
-            sorted(counts.values()),
-        )
-        raise RuntimeError("The runtime could not apply every LoRA. Check model compatibility.")
+        if report is not None:
+            report.verify()
 
 
 def render(

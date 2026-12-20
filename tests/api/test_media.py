@@ -5,7 +5,7 @@ import os
 import struct
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -430,31 +430,77 @@ def add_adapter(client, block=0):
     return result.json()["entries"][-1]["id"]
 
 
-def test_adapter_capture_drains_after_limit(monkeypatch):
-    monkeypatch.setattr(native, "MAX_ADAPTER_REPORT", 8)
-    stream = io.BytesIO(b"abcdefgh" + bytes(150000))
-    report = bytearray()
-    native._capture_adapter_report(stream, report)
-    assert report == b"abcdefgh"
-    assert not stream.read()
+_RECORD = b"(2 / 2) LoRA tensors have been applied, lora_file_path = /private/adapter0.safetensors"
 
 
-def test_inherited_output_handle_cannot_stall_worker(tmp_path, monkeypatch):
+def test_adapter_capture_after_verbose_output_and_split_records():
+    report = native._AdapterReport({"adapter0.safetensors"})
+    for _ in range(80):
+        report.feed(b"(progress)" * 6554)
+        assert len(report.fragment) <= native._MAX_RECORD
+    for byte in _RECORD:
+        report.feed(bytes([byte]))
+    report.verify()
+    assert report.counts == {"adapter0.safetensors": (2, 2)}
+    assert not report.fragment
+
+
+@pytest.mark.parametrize("outcome", ["success", "cancel", "timeout"])
+def test_inherited_output_handle_cannot_stall_worker(tmp_path, monkeypatch, outcome):
+    (tmp_path / "adapter0.safetensors").touch()
     read_fd, write_fd = os.pipe()
     reader = os.fdopen(read_fd, "rb")
-    process = SimpleNamespace(stdout=reader, returncode=0, poll=lambda: 0)
-    monkeypatch.setattr(native.subprocess, "Popen", lambda *a, **kw: nullcontext(process))
-    # An inherited write handle stays open even though the direct child exited.
-    # The timer bounds this regression test if the join ever becomes unbounded.
-    with os.fdopen(write_fd, "wb") as writer:
+    cancel = threading.Event()
+    process = SimpleNamespace(stdout=reader, returncode=0 if outcome == "success" else None)
+
+    @contextmanager
+    def launch(*args, **kwargs):
+        with reader:
+            if outcome == "cancel":
+                cancel.set()
+            yield process
+
+    process.poll = lambda: process.returncode
+    process.kill = lambda: setattr(process, "returncode", -1)
+    process.wait = process.poll
+    monkeypatch.setattr(native.subprocess, "Popen", launch)
+    # Keep a real writer open after the direct child has exited.
+    with os.fdopen(write_fd, "wb", buffering=0) as writer:
+        writer.write(_RECORD)
         timer = threading.Timer(6, writer.close)
         timer.start()
         try:
-            with pytest.raises(TimeoutError, match="verification output"):
-                native.execute(tmp_path, ["sd-cli", "--lora-model-dir"], threading.Event(), 60)
-            assert process.stdout is None
+            args = ["sd-cli", "--lora-model-dir"]
+            if outcome == "success":
+                native.execute(tmp_path, args, cancel, 60)
+            else:
+                with pytest.raises(InterruptedError if outcome == "cancel" else TimeoutError):
+                    native.execute(tmp_path, args, cancel, -1 if outcome == "timeout" else 60)
+                assert process.returncode == -1
+            assert reader.closed and not writer.closed
         finally:
             timer.cancel()
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "message"),
+    [
+        (PermissionError("locked"), 409, "permissions"),
+        (OSError(errno.EBUSY, "busy"), 409, "permissions"),
+        (OSError(errno.ENOSPC, "full"), 507, "disk space"),
+        (OSError(errno.EIO, "unknown"), 500, "local storage"),
+    ],
+)
+def test_adapter_import_storage_errors(client, monkeypatch, error, status, message):
+    def fail_import(*args):
+        raise error
+
+    monkeypatch.setattr(video_loras, "import_file", fail_import)
+    response = client.post(
+        LORAS, files={"file": ("adapter.safetensors", b"test")}, data={"name": "Sample"}
+    )
+    assert response.status_code == status
+    assert message in response.json()["detail"]
 
 
 def test_adapter_import_limit(client, monkeypatch):
@@ -487,9 +533,13 @@ def test_native_adapter_report(caplog):
     record = b"(2 / 2) LoRA tensors have been applied, lora_file_path = /private/adapter"
     files = {"adapter0.safetensors", "adapter1.safetensors"}
     line = record + b"0.safetensors\r" + record + b"1.safetensors"
-    native._verify_adapter_report([line], files)
+    report = native._AdapterReport(files)
+    report.feed(line)
+    report.verify()
+    report = native._AdapterReport(files)
+    report.feed(line.replace(b"(2 / 2)", b"(1 / 2)"))
     with pytest.raises(RuntimeError, match="every LoRA"):
-        native._verify_adapter_report([line.replace(b"(2 / 2)", b"(1 / 2)")], files)
+        report.verify()
     assert native.VERSION in caplog.text and "(1, 2)" in caplog.text
     assert "private" not in caplog.text
 
@@ -797,7 +847,13 @@ def test_lora_tool_visibility_freeze_and_history(client, monkeypatch):
     missing = context("absent")
     raw = ToolCall.create(name, {"prompt": "Lake"})
     missing.invocation_approval = InvocationApproval(raw)
-    assert registry.execute(raw, missing).error == "tool_unavailable"
+    result = registry.execute(raw, missing)
+    assert result.error == "tool_unavailable"
+    assert '{"disable_loras": true}' in result.content and '"loras":' not in result.content
+    local.video_stacks[raw.id] = None
+    result = registry.execute(raw, local)
+    assert result.error == "tool_unavailable"
+    assert '{"loras": []}' in result.content and "disable_loras" not in result.content
     remote_schema = registry.get(name, online)
     assert "loras" not in remote_schema.parameters_schema()["properties"]
     assert "disable_loras" in remote_schema.parameters_schema()["properties"]
