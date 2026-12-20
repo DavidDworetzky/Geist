@@ -335,12 +335,30 @@ def test_memory_source_does_not_quote_a_partial_fact_or_sensitive_title(memory_c
             assert result.status_code == 404
 
 
-def test_memory_source_does_not_disclose_locked_content(memory_client, monkeypatch):
+def test_memory_edits_do_not_restore_a_cleared_source(memory_client):
+    params = _remember(memory_client)
+    record_id = params["memory_id"]
+    with SessionLocal() as session:
+        original = session.get(MemoryRecord, record_id).content
+    url = f"/api/v1/memory/records/{record_id}"
+    memory_client.patch(url, json={"content": original}).raise_for_status()
+    assert memory_client.post(SOURCE, json=params).status_code == 200
+    for content in ("The user prefers bronze.", original):
+        memory_client.patch(url, json={"content": content}).raise_for_status()
+        with SessionLocal() as session:
+            record = session.get(MemoryRecord, record_id)
+            assert record.user_edited and record.source_message_id is None
+        assert memory_client.post(SOURCE, json=params).status_code == 404
+
+
+def test_memory_source_does_not_disclose_locked_content(memory_client, monkeypatch, caplog):
     from app.security.crypto import DecryptionError
 
     def locked(*args):
-        raise DecryptionError("locked")
+        raise DecryptionError("private failure details")
 
     monkeypatch.setattr("app.api.v1.endpoints.memory.resolve_memory_source", locked)
     response = memory_client.post(SOURCE, json={"memory_id": 1, "folder_id": None})
+    assert "Memory source decryption failed" in caplog.text
+    assert "private failure details" not in caplog.text
     assert response.status_code == 404 and response.json() == {"detail": "Source unavailable"}

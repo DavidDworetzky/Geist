@@ -620,6 +620,22 @@ def test_legacy_adoption_preserves_data_and_backup(
         assert connection.execute(text("SELECT COUNT(*) FROM agent_goal")).scalar_one() == 1
 
 
+def test_adopts_complete_unversioned_pre_media_database(legacy_database):
+    _, engine = legacy_database
+    Base.metadata.create_all(engine)
+    config = _alembic_config()
+    command.stamp(config, "head")
+    command.downgrade(config, "b5d7f9a1c3e6")
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE alembic_version"))
+    assert _classify_legacy_schema(Base.metadata, engine) == "current"
+    upgrade_database()
+    with engine.connect() as connection:
+        connection.execute(text("SELECT id FROM media_job"))
+        connection.execute(text("SELECT image_model, video_model FROM user_settings"))
+        connection.execute(text("SELECT source_message_id, user_edited FROM memory_record"))
+
+
 @pytest.mark.parametrize("unsupported_gap", ["llama_backend", "agent_goal", "media_job"])
 def test_legacy_adoption_rejects_unrecognized_gaps_without_mutating(
     legacy_database, unsupported_gap
