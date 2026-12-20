@@ -19,7 +19,7 @@
   display: flex;
   align-items: center;
 }
-.video-loras input[type='number'] {
+.video-loras input[inputmode='decimal'] {
   width: 86px;
 }
 .video-loras button {

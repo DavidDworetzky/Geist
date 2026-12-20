@@ -20,6 +20,10 @@ class TailnetError(ValueError):
     pass
 
 
+class TailnetLookupError(TailnetError):
+    """The status lookup failed before we could determine connectivity."""
+
+
 def _status() -> bytes:
     if sys.platform == "win32":
         paths = [
@@ -60,7 +64,9 @@ def _status() -> bytes:
                 process.kill()
                 raise TailnetError("Tailscale device list is too large.")
             if process.wait() != 0:
-                raise TailnetError("Start Tailscale, sign in and refresh devices.")
+                raise TailnetLookupError(
+                    "Unable to read Tailscale status. Check the connection and retry."
+                )
             return output
         finally:
             timer.cancel()
@@ -138,4 +144,6 @@ def network() -> Tailnet:
     except TailnetError:
         raise
     except (OSError, TypeError, ValueError, AttributeError, KeyError, psutil.Error):
-        raise TailnetError("Unable to verify Tailscale status. Reconnect and refresh.") from None
+        raise TailnetLookupError(
+            "Unable to verify Tailscale status. Reconnect and refresh."
+        ) from None

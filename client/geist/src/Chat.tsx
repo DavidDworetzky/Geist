@@ -1159,6 +1159,7 @@ const Chat = () => {
                     )}
 
                     <MemoryExplorer
+                      onOpenSource={openSource}
                       scope={selectedFolder ? 'folder' : 'user'}
                       folderId={selectedFolder?.folder_id ?? null}
                     />

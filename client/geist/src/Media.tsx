@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import VideoLoras, { Selection } from './VideoLoras';
+import VideoLoras, { DraftSelection, normalizeStack, Selection, validStrength } from './VideoLoras';
 import './Media.css';
 
 type Kind = 'image' | 'video';
@@ -43,6 +43,7 @@ type Job = {
   bytes: number;
   created: string;
   recipe?: Recipe;
+  private_loras?: boolean;
   lora_names?: Record<string, string>;
 };
 const base = '/api/v1/media';
@@ -95,7 +96,7 @@ function useMedia<T>(path: string, active: (data: T) => boolean) {
         if (active(value)) timer = setTimeout(poll, document.hidden ? 10000 : 2000);
       } catch (e) {
         if (ignore) return;
-        setError(String(e));
+        setError(e instanceof Error ? e.message : String(e));
         if (!(e instanceof MediaRequestError) || e.status >= 500 || [408, 429].includes(e.status)) {
           timer = setTimeout(poll, Math.min(30000, 2000 * 2 ** failures++));
         }
@@ -173,7 +174,7 @@ export function MediaSettings({
       await request('/models/' + model.id + '/' + action, 'POST');
       reload();
     } catch (e) {
-      setError(String(e));
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setPending(false);
     }
@@ -357,7 +358,7 @@ export function MediaComposer({
       setOverride(false);
       done(job.chat_id);
     } catch (err) {
-      setError(String(err));
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -459,6 +460,9 @@ function GenerationSettings({
 }) {
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState(initial);
+  const [loras, setLoras] = useState<DraftSelection[] | null | undefined>(initial.loras);
+  const [stackBlocked, setStackBlocked] = useState(Boolean(initial.loras?.length));
+  const invalidStack = stackBlocked || loras?.some((item) => !validStrength(item));
   const video = profile.kind === 'video';
   const patch = (value: Partial<Recipe>) => setForm((prev) => ({ ...prev, ...value }));
   useEffect(() => {
@@ -481,7 +485,8 @@ function GenerationSettings({
         className="media-form"
         onSubmit={(event) => {
           event.preventDefault();
-          apply(form);
+          if (invalidStack) return;
+          apply({ ...form, loras: loras ? normalizeStack(loras) : loras });
           close();
         }}
       >
@@ -570,23 +575,26 @@ function GenerationSettings({
           {video && (
             <VideoLoras
               model={profile.id}
-              value={form.loras}
-              change={(loras) => patch({ loras })}
+              value={loras}
+              change={setLoras}
+              onStackBlocked={setStackBlocked}
             />
           )}
         </div>
         <footer className="media-actions">
-          <button type="button" onClick={() => patch({ ...profile.defaults, loras: null })}>
+          <button
+            type="button"
+            onClick={() => {
+              patch(profile.defaults);
+              setLoras(null);
+            }}
+          >
             Reset preset
           </button>
           <button type="button" onClick={close}>
             Cancel
           </button>
-          <button
-            className="button"
-            type="submit"
-            disabled={form.loras?.some((a) => !a.weight || Math.abs(a.weight) > 2)}
-          >
+          <button className="button" type="submit" disabled={invalidStack}>
             Apply
           </button>
         </footer>
@@ -614,6 +622,7 @@ export function MediaCard({
   const video = job.kind === 'video';
   if (!job.recipe) return <p role="alert">{job.error || 'Recipe unavailable'}</p>;
   const recipe = job.recipe;
+  const canRepeat = !busy(job) && !job.private_loras;
   async function action(type: string) {
     if (
       type === 'delete' &&
@@ -629,7 +638,7 @@ export function MediaCard({
         await request('/jobs/' + id + '/cancel', 'POST');
         reload();
       }
-      if (type === 'repeat') {
+      if (type === 'repeat' && canRepeat) {
         const created = await request<Job>('/jobs', 'POST', {
           ...payload(recipe),
           ...(video ? { loras: recipe.loras ?? [] } : {}),
@@ -639,7 +648,7 @@ export function MediaCard({
       }
       refresh?.();
     } catch (e) {
-      setError(String(e));
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setPending(false);
     }
@@ -697,9 +706,11 @@ export function MediaCard({
         {video && (
           <p>
             LoRAs ·{' '}
-            {recipe.loras
-              ?.map((a) => (job.lora_names?.[a.id] ?? a.id.slice(0, 8)) + ' × ' + a.weight)
-              .join(', ') || 'Off'}
+            {job.private_loras
+              ? 'Private \u00b7 repeat on the generating device'
+              : recipe.loras
+                  ?.map((a) => (job.lora_names?.[a.id] ?? a.id.slice(0, 8)) + ' × ' + a.weight)
+                  .join(', ') || 'Off'}
           </p>
         )}
         {recipe.negative_prompt && <p>Avoid {recipe.negative_prompt}</p>}
@@ -717,9 +728,9 @@ export function MediaCard({
               's'
             : ''}
         </p>
-        {!busy(job) && (
+        {canRepeat && (
           <button disabled={pending} onClick={() => void action('repeat')}>
-            {job.status === 'succeeded' ? 'Regenerate' : 'Retry'} in a new chat
+            {job.status === 'succeeded' ? 'Repeat same seed' : 'Retry'} in a new chat
           </button>
         )}
       </details>
