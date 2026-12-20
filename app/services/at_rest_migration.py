@@ -50,7 +50,8 @@ def encrypt_existing_records() -> dict[str, int]:
         if inspect(session.connection()).has_table("media_job"):
             recipe_subkey = get_column_subkey("media_job.recipe")
             assert recipe_subkey is not None
-            for job_id, raw_recipe in session.execute(text("SELECT id, recipe FROM media_job")):
+            recipes = session.execute(text("SELECT id, recipe FROM media_job")).fetchall()
+            for job_id, raw_recipe in recipes:
                 if isinstance(raw_recipe, str) and not is_encrypted_text(raw_recipe):
                     encrypted = encrypt_text(raw_recipe, recipe_subkey, aad="media_job.recipe")
                     session.execute(

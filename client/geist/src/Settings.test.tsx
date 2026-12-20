@@ -511,6 +511,12 @@ describe('Settings page', () => {
     expect(screen.queryByLabelText('Local Model')).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Manage local models' }))
       .toHaveAttribute('href', '/models');
+    const source = within(screen.getByRole('group', { name: 'Model location' }));
+    fireEvent.click(source.getByRole('button', { name: 'Online' }));
+    expect(await screen.findByLabelText('Online Provider')).toBeInTheDocument();
+    fireEvent.click(source.getByRole('button', { name: 'Local' }));
+    expect(screen.getByRole('link', { name: 'Manage local models' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
   });
 
   it('shows the FastAPI detail when a settings update is rejected', async () => {
