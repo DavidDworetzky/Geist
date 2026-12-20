@@ -845,7 +845,11 @@ def test_run_agentic_review_executes_tools_preserves_reasoning_and_anchors_findi
         )
 
         def fake_complete(
-            messages: list[dict[str, Any]], *, with_tools: bool, remaining_seconds: float
+            messages: list[dict[str, Any]],
+            *,
+            with_tools: bool,
+            remaining_seconds: float,
+            reasoning_effort: str,
         ) -> Any:
             seen_messages.append(json.loads(json.dumps(messages)))
             assert with_tools is True
@@ -864,6 +868,7 @@ def test_run_agentic_review_executes_tools_preserves_reasoning_and_anchors_findi
             repo=repo,
             complete_turn=fake_complete,
             conventions="Follow AGENTS.md.",
+            reasoning_effort="low",
         )
 
     assert outcome.mode == "agentic"
@@ -931,7 +936,11 @@ def test_run_agentic_review_finalizes_prose_and_enforces_bounds_and_doom_loop() 
         observed_tool_results: list[str] = []
 
         def fake_complete(
-            messages: list[dict[str, Any]], *, with_tools: bool, remaining_seconds: float
+            messages: list[dict[str, Any]],
+            *,
+            with_tools: bool,
+            remaining_seconds: float,
+            reasoning_effort: str,
         ) -> Any:
             calls_seen.append(with_tools)
             if len(calls_seen) == 2:
@@ -974,7 +983,11 @@ def test_run_agentic_review_enforces_wall_clock_budget_and_patchless_file_suppor
             return now[0]
 
         def fake_complete(
-            messages: list[dict[str, Any]], *, with_tools: bool, remaining_seconds: float
+            messages: list[dict[str, Any]],
+            *,
+            with_tools: bool,
+            remaining_seconds: float,
+            reasoning_effort: str,
         ) -> Any:
             modes.append(with_tools)
             if with_tools:
@@ -1057,7 +1070,11 @@ def test_run_agentic_review_caps_per_turn_calls_and_cumulative_tool_chars() -> N
         )
 
         def fake_complete(
-            messages: list[dict[str, Any]], *, with_tools: bool, remaining_seconds: float
+            messages: list[dict[str, Any]],
+            *,
+            with_tools: bool,
+            remaining_seconds: float,
+            reasoning_effort: str,
         ) -> Any:
             if not with_tools:
                 final_messages.extend(messages)
@@ -1499,7 +1516,7 @@ def test_run_review_chunks_requests_and_aggregates_results() -> None:
             ),
         ]
     )
-    complete = mock.Mock(side_effect=lambda _: next(responses))
+    complete = mock.Mock(side_effect=lambda *_args, **_kwargs: next(responses))
 
     small_chunks = functools.partial(deepseek.pack_chunks, limit=400, max_chunks=2)
     with mock.patch.object(deepseek, "pack_chunks", small_chunks):
@@ -1943,11 +1960,16 @@ def test_main_runs_agentic_loop_when_full_shas_are_present() -> None:
 
     fetch_pr.assert_called_once()
     assert fetch_pr.call_args.kwargs["merge_base_sha"] == base_sha
-    chat_turn.assert_called_once()
+    # The draft from the low-effort exploration turn is rewritten by a high-effort final turn.
+    assert [call.args[2] for call in chat_turn.call_args_list] == ["low", "high"]
+    assert [call.kwargs["with_tools"] for call in chat_turn.call_args_list] == [True, False]
     review_call = github.request.call_args_list[2].args
     assert review_call[0:2] == ("POST", "/repos/o/r/pulls/15/reviews")
     assert review_call[2]["event"] == "COMMENT"
-    assert "Mode: agentic (1 turn(s), 0 read-only tool call(s))." in review_call[2]["body"]
+    assert (
+        "Mode: agentic (2 turn(s), 0 read-only tool call(s); "
+        "exploration at reasoning effort `low`)." in review_call[2]["body"]
+    )
 
 
 def test_main_skips_agentic_loop_when_tools_disabled_via_env() -> None:
@@ -1997,3 +2019,644 @@ def test_main_skips_agentic_loop_when_tools_disabled_via_env() -> None:
 
     fetch_pr.assert_not_called()
     req_review.assert_called_once()
+
+
+def tool_turn(call_id: str, usage: dict | None = None) -> Any:
+    return deepseek.ParsedTurn(
+        content="",
+        tool_calls=[
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path": "app/service.py"}'},
+            }
+        ],
+        reasoning_details=None,
+        finish_reason="tool_calls",
+        usage=usage or {"cost": 0.01},
+    )
+
+
+def reasoning_heavy_usage(completion_tokens: int) -> dict[str, Any]:
+    return {
+        "completion_tokens": completion_tokens,
+        "completion_tokens_details": {"reasoning_tokens": completion_tokens - 10},
+        "cost": 0.01,
+    }
+
+
+def test_output_limit_stops_raise_output_limit_error_with_billed_usage() -> None:
+    for parse in (deepseek.parse_review_response, deepseek.parse_chat_turn):
+        try:
+            parse(completion("", finish_reason="length", usage={"cost": 0.02}))
+        except deepseek.OutputLimitError as error:
+            assert isinstance(error, deepseek.ReviewError)
+            assert error.usage == {"cost": 0.02}
+            assert "output-token limit" in str(error)
+        else:
+            raise AssertionError(f"expected OutputLimitError from {parse.__name__}")
+
+
+def test_reduced_reasoning_effort_steps_down_once() -> None:
+    assert deepseek.reduced_reasoning_effort("max") == "low"
+    assert deepseek.reduced_reasoning_effort("high") == "low"
+    assert deepseek.reduced_reasoning_effort(" HIGH ") == "low"
+    assert deepseek.reduced_reasoning_effort("low") == "none"
+    assert deepseek.reduced_reasoning_effort("none") is None
+
+
+def test_run_agentic_review_keeps_findings_when_reasoning_hits_the_output_limit() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [changed_file("app/service.py", status="modified")]
+        final_json = json.dumps(
+            {
+                "summary": "Reviewed at lower effort.",
+                "findings": [
+                    {
+                        "severity": "medium",
+                        "category": "robustness",
+                        "path": "app/service.py",
+                        "line": 11,
+                        "title": "Unchecked input",
+                        "detail": "x can be None.",
+                        "suggestion": "Guard against None.",
+                    }
+                ],
+            }
+        )
+        responses: list[Any] = [
+            tool_turn("t1"),
+            deepseek.OutputLimitError(usage=reasoning_heavy_usage(16_000)),
+            deepseek.OutputLimitError(usage=reasoning_heavy_usage(40_000)),
+            deepseek.ParsedTurn(
+                content=final_json,
+                tool_calls=[],
+                reasoning_details=None,
+                finish_reason="stop",
+                usage={"completion_tokens": 3_000, "cost": 0.01},
+            ),
+        ]
+        calls: list[tuple[bool, str | None]] = []
+        final_messages: list[list[dict[str, Any]]] = []
+
+        def fake_complete(
+            messages: list[dict[str, Any]],
+            *,
+            with_tools: bool,
+            remaining_seconds: float,
+            reasoning_effort: str | None = None,
+        ) -> Any:
+            calls.append((with_tools, reasoning_effort))
+            if not with_tools:
+                final_messages.append(json.loads(json.dumps(messages)))
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        outcome = deepseek.run_agentic_review(
+            {"number": 472, "title": "Large PR"},
+            files,
+            repo=repo,
+            complete_turn=fake_complete,
+            conventions="",
+            reasoning_effort="high",
+        )
+
+    assert calls == [(True, "low"), (True, "low"), (False, "high"), (False, "low")]
+    assert outcome.mode == "agentic"
+    assert outcome.summary == "Reviewed at lower effort."
+    assert [(f.severity, f.path, f.line) for f in outcome.findings] == [
+        ("medium", "app/service.py", 11)
+    ]
+    assert outcome.reduced_effort == ["final review"]
+    assert outcome.turns == 4
+    assert outcome.tool_calls == 1
+    assert outcome.usage.requests == 4
+    assert outcome.usage.completion_tokens == 59_000
+    # The truncated exploration turn is dropped; earlier tool results are kept.
+    retry_messages = final_messages[-1]
+    assert [msg["role"] for msg in retry_messages][-3:] == ["assistant", "tool", "user"]
+    assert retry_messages[-1]["content"] == deepseek.FINALIZE_PROMPT
+    assert "File: app/service.py" in retry_messages[-2]["content"]
+
+
+def test_run_agentic_review_raises_when_no_lower_reasoning_effort_exists() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [changed_file("app/service.py", status="modified")]
+        complete = mock.Mock(
+            side_effect=[
+                deepseek.OutputLimitError(usage={"cost": 0.01}),
+                deepseek.OutputLimitError(usage={"cost": 0.02}),
+            ]
+        )
+        try:
+            deepseek.run_agentic_review(
+                {"number": 1, "title": "t"},
+                files,
+                repo=repo,
+                complete_turn=complete,
+                conventions="",
+                reasoning_effort="none",
+            )
+        except deepseek.OutputLimitError as error:
+            assert error.accumulated_usage is not None
+            assert error.accumulated_usage.requests == 2
+        else:
+            raise AssertionError("expected OutputLimitError")
+    assert complete.call_count == 2
+
+
+def test_run_review_retries_a_part_at_lower_effort_after_the_output_limit() -> None:
+    files = [changed_file(f"app/m{index}.py", status="added") for index in range(2)]
+    complete = mock.Mock(
+        side_effect=[
+            deepseek.OutputLimitError(usage=reasoning_heavy_usage(40_000)),
+            ({"summary": "first", "findings": [{"severity": "medium", "title": "a"}]}, {}),
+            ({"summary": "second", "findings": [{"severity": "low", "title": "b"}]}, {}),
+        ]
+    )
+
+    small_chunks = functools.partial(deepseek.pack_chunks, limit=400, max_chunks=2)
+    with mock.patch.object(deepseek, "pack_chunks", small_chunks):
+        outcome = deepseek.run_review(
+            {"number": 1, "title": "t"},
+            files,
+            fetch_source=lambda _: None,
+            complete=complete,
+            conventions="",
+            reasoning_effort="high",
+        )
+
+    assert [call.kwargs for call in complete.call_args_list] == [
+        {"reasoning_effort": "high"},
+        {"reasoning_effort": "low"},
+        {"reasoning_effort": "high"},
+    ]
+    assert complete.call_args_list[0].args == complete.call_args_list[1].args
+    assert outcome.failed == []
+    assert outcome.reviewed_paths == ["app/m0.py", "app/m1.py"]
+    assert "Review unavailable" not in outcome.summary
+    assert [item.title for item in outcome.findings] == ["a", "b"]
+    assert outcome.reduced_effort == ["part 1/2"]
+    assert outcome.usage.requests == 3
+    assert outcome.usage.completion_tokens == 40_000
+
+
+def test_run_review_marks_a_part_failed_only_after_the_lower_effort_retry_fails() -> None:
+    files = [changed_file(f"app/m{index}.py", status="added") for index in range(2)]
+    complete = mock.Mock(
+        side_effect=[
+            deepseek.OutputLimitError(usage={"cost": 0.01}),
+            deepseek.OutputLimitError(usage={"cost": 0.02}),
+            ({"summary": "second", "findings": []}, {"cost": 0.03}),
+        ]
+    )
+
+    small_chunks = functools.partial(deepseek.pack_chunks, limit=400, max_chunks=2)
+    with mock.patch.object(deepseek, "pack_chunks", small_chunks):
+        outcome = deepseek.run_review(
+            {"number": 1, "title": "t"},
+            files,
+            fetch_source=lambda _: None,
+            complete=complete,
+            conventions="",
+        )
+
+    assert outcome.failed == ["app/m0.py"]
+    assert "**Part 1/2:** Review unavailable (the model hit its output-token limit" in (
+        outcome.summary
+    )
+    assert outcome.usage.requests == 3
+    assert round(outcome.usage.cost, 4) == 0.06
+
+
+def test_run_review_does_not_retry_failures_other_than_the_output_limit() -> None:
+    complete = mock.Mock(side_effect=deepseek.ReviewError("down"))
+    try:
+        deepseek.run_review(
+            {"number": 1, "title": "t"},
+            [changed_file("a")],
+            fetch_source=lambda _: None,
+            complete=complete,
+            conventions="",
+        )
+    except deepseek.ReviewError:
+        pass
+    else:
+        raise AssertionError("expected ReviewError")
+    complete.assert_called_once()
+
+
+def test_run_review_with_fallback_caps_effort_and_starts_single_pass_low_after_limit() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [changed_file("app/service.py", status="modified")]
+        complete_turn = mock.Mock(side_effect=deepseek.OutputLimitError(usage={"cost": 0.01}))
+        complete_single_pass = mock.Mock(
+            side_effect=[
+                deepseek.OutputLimitError(usage={"cost": 0.01}),
+                ({"summary": "Fallback ok.", "findings": []}, {"cost": 0.01}),
+            ]
+        )
+        outcome = deepseek.run_review_with_fallback(
+            {"number": 1, "title": "t"},
+            files,
+            enable_tools=True,
+            open_repo=lambda: repo,
+            complete_turn=complete_turn,
+            fetch_source=lambda _: None,
+            complete_single_pass=complete_single_pass,
+            conventions="",
+            reasoning_effort="max",
+        )
+
+    # Configured `max` is capped at `high`; exploration runs at `low`.
+    assert [call.kwargs["reasoning_effort"] for call in complete_turn.call_args_list] == [
+        "low",
+        "high",
+        "low",
+    ]
+    # After the agentic output-limit stop, single-pass starts at `low`, then steps to `none`.
+    assert [call.kwargs for call in complete_single_pass.call_args_list] == [
+        {"reasoning_effort": "low"},
+        {"reasoning_effort": "none"},
+    ]
+    assert outcome.summary == "Fallback ok."
+    assert outcome.mode == "single-pass (fallback)"
+    assert outcome.reasoning_effort == "low"
+    assert outcome.reduced_effort == ["review"]
+
+
+def test_format_review_body_notes_parts_retried_at_lower_effort() -> None:
+    outcome = deepseek.ReviewOutcome(
+        summary="ok",
+        findings=[],
+        commentable_lines={},
+        reviewed_paths=["app/a.py"],
+        skipped=[],
+        unreviewed=[],
+        reduced_effort=["part 1/3", "part 2/3"],
+    )
+    body = deepseek.format_review_body(
+        outcome,
+        inline=[],
+        general=[],
+        model="deepseek/deepseek-v4.1-flash-1214",
+        reasoning_effort="high",
+        head_sha="abcdef1234567890",
+    )
+    assert (
+        "- Retried at reasoning effort `low` after hitting the output-token limit: "
+        "part 1/3, part 2/3." in body
+    )
+
+
+def test_main_retries_single_pass_at_lower_effort_and_posts_findings() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        event_path = Path(tmp_dir) / "event.json"
+        event_path.write_text(
+            json.dumps(
+                {
+                    "repository": {"full_name": "o/r"},
+                    "pull_request": {"number": 12, "draft": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        github = mock.Mock()
+        github.request.side_effect = [
+            {
+                "number": 12,
+                "title": "t",
+                "body": "",
+                "base": {"ref": "main"},
+                "head": {"ref": "b", "sha": "abcdef1234567890"},
+            },
+            None,
+        ]
+        github.paginate.return_value = [changed_file("app/a.py", status="added")]
+        environment = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_TOKEN": "gh-token",
+            "OPENROUTER_API_KEY": "or-key",
+        }
+        review = {
+            "summary": "ok",
+            "findings": [
+                {
+                    "severity": "medium",
+                    "category": "correctness",
+                    "path": "app/a.py",
+                    "line": 11,
+                    "title": "Edge case",
+                    "detail": "Fails on empty input.",
+                    "suggestion": "Handle empty input.",
+                }
+            ],
+        }
+        with (
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(deepseek, "GitHubClient", return_value=github),
+            mock.patch.object(
+                deepseek,
+                "request_review",
+                side_effect=[deepseek.OutputLimitError(usage={"cost": 0.01}), (review, {})],
+            ) as request_review,
+        ):
+            assert deepseek.main() == 0
+
+    assert [call.args[2] for call in request_review.call_args_list] == ["high", "low"]
+    review_call = github.request.call_args_list[1].args
+    assert review_call[0:2] == ("POST", "/repos/o/r/pulls/12/reviews")
+    assert review_call[2]["event"] == "COMMENT"
+    assert [comment["line"] for comment in review_call[2]["comments"]] == [11]
+    assert "Review unavailable" not in review_call[2]["body"]
+    assert "Retried at reasoning effort `low`" in review_call[2]["body"]
+
+
+def test_run_agentic_review_sends_finalize_prompt_when_the_first_turn_is_cut_off() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [changed_file("app/service.py", status="modified")]
+        final_messages: list[list[dict[str, Any]]] = []
+        responses: list[Any] = [
+            deepseek.OutputLimitError(usage=reasoning_heavy_usage(16_000)),
+            deepseek.ParsedTurn(
+                content='{"summary": "From initial diffs.", "findings": []}',
+                tool_calls=[],
+                reasoning_details=None,
+                finish_reason="stop",
+                usage={"cost": 0.01},
+            ),
+        ]
+
+        def fake_complete(
+            messages: list[dict[str, Any]],
+            *,
+            with_tools: bool,
+            remaining_seconds: float,
+            reasoning_effort: str,
+        ) -> Any:
+            if not with_tools:
+                final_messages.append(json.loads(json.dumps(messages)))
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        outcome = deepseek.run_agentic_review(
+            {"number": 1, "title": "t"},
+            files,
+            repo=repo,
+            complete_turn=fake_complete,
+            conventions="",
+        )
+
+    assert outcome.summary == "From initial diffs."
+    assert outcome.turns == 2
+    assert [msg["role"] for msg in final_messages[0]] == ["system", "user", "user"]
+    assert final_messages[0][-1]["content"] == deepseek.FINALIZE_PROMPT
+
+
+def test_cap_reasoning_effort_keeps_supported_efforts_at_or_below_the_ceiling() -> None:
+    cap = deepseek.cap_reasoning_effort
+    assert deepseek.REASONING_EFFORTS == ("none", "low", "high", "max")
+    assert [cap(effort, "high") for effort in ("max", "high", "low", "none")] == [
+        "high",
+        "high",
+        "low",
+        "none",
+    ]
+    assert [cap(effort, "low") for effort in ("max", "high", "low", "none")] == [
+        "low",
+        "low",
+        "low",
+        "none",
+    ]
+    assert cap(" MAX ", "high") == "high"
+    assert cap("medium", "high") == "high"
+    assert cap("medium", "low") == "low"
+
+
+def agentic_draft_turn(summary: str) -> Any:
+    return deepseek.ParsedTurn(
+        content=json.dumps({"summary": summary, "findings": []}),
+        tool_calls=[],
+        reasoning_details=None,
+        finish_reason="stop",
+        usage={"cost": 0.01},
+    )
+
+
+def test_run_agentic_review_rewrites_a_low_effort_draft_at_review_effort() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [changed_file("app/service.py", status="modified")]
+        final_json = json.dumps(
+            {
+                "summary": "High-effort review.",
+                "findings": [
+                    {
+                        "severity": "high",
+                        "category": "correctness",
+                        "path": "app/service.py",
+                        "line": 11,
+                        "title": "Wrong result",
+                        "detail": "compute returns x + 2.",
+                        "suggestion": "Return x + 1.",
+                    }
+                ],
+            }
+        )
+        responses = [
+            tool_turn("t1"),
+            agentic_draft_turn("Low-effort draft."),
+            deepseek.ParsedTurn(
+                content=final_json,
+                tool_calls=[],
+                reasoning_details=None,
+                finish_reason="stop",
+                usage={"cost": 0.01},
+            ),
+        ]
+        calls: list[tuple[bool, str]] = []
+        final_messages: list[dict[str, Any]] = []
+
+        def fake_complete(
+            messages: list[dict[str, Any]],
+            *,
+            with_tools: bool,
+            remaining_seconds: float,
+            reasoning_effort: str,
+        ) -> Any:
+            calls.append((with_tools, reasoning_effort))
+            if not with_tools:
+                final_messages.extend(json.loads(json.dumps(messages)))
+            return responses.pop(0)
+
+        outcome = deepseek.run_agentic_review(
+            {"number": 1, "title": "t"},
+            files,
+            repo=repo,
+            complete_turn=fake_complete,
+            conventions="",
+            reasoning_effort="high",
+        )
+
+    assert calls == [(True, "low"), (True, "low"), (False, "high")]
+    assert outcome.summary == "High-effort review."
+    assert [(f.severity, f.line) for f in outcome.findings] == [("high", 11)]
+    assert outcome.reasoning_effort == "high"
+    assert outcome.exploration_effort == "low"
+    assert final_messages[-2]["content"] == json.dumps(
+        {"summary": "Low-effort draft.", "findings": []}
+    )
+    assert final_messages[-1]["content"] == deepseek.FINALIZE_PROMPT
+
+
+def test_run_agentic_review_accepts_the_draft_when_review_effort_is_already_low() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        repo, _base_sha, _head_sha = create_sample_bare_repo(tmp_dir)
+        files = [changed_file("app/service.py", status="modified")]
+        complete = mock.Mock(return_value=agentic_draft_turn("Done."))
+        outcome = deepseek.run_agentic_review(
+            {"number": 1, "title": "t"},
+            files,
+            repo=repo,
+            complete_turn=complete,
+            conventions="",
+            reasoning_effort="low",
+        )
+
+    complete.assert_called_once()
+    assert complete.call_args.kwargs["reasoning_effort"] == "low"
+    assert outcome.summary == "Done."
+    assert outcome.turns == 1
+
+
+def test_run_review_with_fallback_keeps_review_effort_after_other_agentic_failures() -> None:
+    files = [changed_file("app/service.py", status="modified")]
+
+    def failing_open_repo() -> Any:
+        raise deepseek.ReviewError("git fetch failed")
+
+    complete_single_pass = mock.Mock(return_value=({"summary": "ok", "findings": []}, {}))
+    outcome = deepseek.run_review_with_fallback(
+        {"number": 1, "title": "t"},
+        files,
+        enable_tools=True,
+        open_repo=failing_open_repo,
+        complete_turn=mock.Mock(),
+        fetch_source=lambda _: None,
+        complete_single_pass=complete_single_pass,
+        conventions="",
+        reasoning_effort="max",
+    )
+
+    assert complete_single_pass.call_args.kwargs == {"reasoning_effort": "high"}
+    assert outcome.reasoning_effort == "high"
+
+
+def test_format_review_body_reports_the_effort_that_ran() -> None:
+    def body_for(outcome: Any, configured: str) -> str:
+        return deepseek.format_review_body(
+            outcome,
+            inline=[],
+            general=[],
+            model="deepseek/deepseek-v4.1-flash-1214",
+            reasoning_effort=configured,
+            head_sha="abcdef1234567890",
+        )
+
+    capped = deepseek.ReviewOutcome(
+        summary="ok",
+        findings=[],
+        commentable_lines={},
+        reviewed_paths=["app/a.py"],
+        skipped=[],
+        unreviewed=[],
+        mode="agentic",
+        turns=3,
+        tool_calls=2,
+        reasoning_effort="high",
+        exploration_effort="low",
+    )
+    capped_body = body_for(capped, "max")
+    assert "with reasoning effort `high` (configured `max`) reviewed 1 file(s)" in capped_body
+    assert (
+        "Mode: agentic (3 turn(s), 2 read-only tool call(s); "
+        "exploration at reasoning effort `low`)." in capped_body
+    )
+
+    fallback = deepseek.ReviewOutcome(
+        summary="ok",
+        findings=[],
+        commentable_lines={},
+        reviewed_paths=["app/a.py"],
+        skipped=[],
+        unreviewed=[],
+        mode="single-pass (fallback)",
+        fallback_reason="the model hit its output-token limit before finishing",
+        reduced_effort=["part 2/3"],
+        reasoning_effort="low",
+    )
+    fallback_body = body_for(fallback, "high")
+    assert "with reasoning effort `low` (configured `high`) reviewed" in fallback_body
+    assert "Retried at reasoning effort `none` after hitting the output-token limit" in (
+        fallback_body
+    )
+
+    plain_body = body_for(deepseek.ReviewOutcome("ok", [], {}, ["app/a.py"], [], []), "high")
+    assert "with reasoning effort `high` reviewed" in plain_body
+    assert "configured" not in plain_body
+
+
+def test_main_caps_configured_max_effort_at_high() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        event_path = Path(tmp_dir) / "event.json"
+        event_path.write_text(
+            json.dumps(
+                {
+                    "repository": {"full_name": "o/r"},
+                    "pull_request": {"number": 12, "draft": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        github = mock.Mock()
+        github.request.side_effect = [
+            {
+                "number": 12,
+                "title": "t",
+                "body": "",
+                "base": {"ref": "main"},
+                "head": {"ref": "b", "sha": "abcdef1234567890"},
+            },
+            None,
+        ]
+        github.paginate.return_value = [changed_file("app/a.py", status="added")]
+        environment = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(event_path),
+            "GITHUB_TOKEN": "gh-token",
+            "OPENROUTER_API_KEY": "or-key",
+            "DEEPSEEK_REVIEW_REASONING_EFFORT": "max",
+        }
+        with (
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(deepseek, "GitHubClient", return_value=github),
+            mock.patch.object(
+                deepseek,
+                "request_review",
+                return_value=({"summary": "ok", "findings": []}, {}),
+            ) as request_review,
+        ):
+            assert deepseek.main() == 0
+
+    assert request_review.call_args.args[2] == "high"
+    body = github.request.call_args_list[1].args[2]["body"]
+    assert "reasoning effort `high` (configured `max`)" in body

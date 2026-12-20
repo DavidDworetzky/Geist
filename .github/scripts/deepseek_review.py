@@ -46,9 +46,9 @@ MAX_CHUNKS = 3
 MAX_PR_BODY_CHARS = 4_000
 MAX_CONVENTIONS_CHARS = 8_000
 MAX_LISTED_OMISSIONS = 50
-# Reasoning counts toward this cap, and a part that hits it is not reviewed at all. At
-# the roughly 220 tokens/s DeepSeek V4.1 Flash produced in CI, 40k tokens finish
-# inside OPENROUTER_TIMEOUT_SECONDS.
+# Reasoning counts toward this cap, so a response that hits it is retried once at
+# REDUCED_REASONING_EFFORT. At the roughly 220 tokens/s DeepSeek V4.1 Flash produced
+# in CI, 40k tokens finish inside OPENROUTER_TIMEOUT_SECONDS.
 MAX_OUTPUT_TOKENS = 40_000
 MAX_AGENT_TURN_OUTPUT_TOKENS = 16_000
 MAX_FINDINGS = 20
@@ -64,6 +64,15 @@ OPENROUTER_TIMEOUT_SECONDS = 240
 OPENROUTER_ATTEMPTS = 2
 RETRY_BASE_SECONDS = 5
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+# DeepSeek V4.1 Flash on OpenRouter accepts only these efforts and has no hard reasoning
+# budget, so effort is the only lever that keeps reasoning from filling max_tokens.
+REASONING_EFFORTS = ("none", "low", "high", "max")
+# Reasoning at `max` does not fit MAX_OUTPUT_TOKENS with room left for the review.
+MAX_REVIEW_REASONING_EFFORT = "high"
+# Exploration turns only choose tool calls; the final turn does the review at full effort.
+EXPLORATION_REASONING_EFFORT = "low"
+REDUCED_REASONING_EFFORT = {"max": "low", "high": "low", "low": "none"}
+REDUCED_EFFORT_MIN_SECONDS = 90.0
 
 # Agentic loop budgets (kept safely inside the 30-minute workflow timeout).
 MAX_AGENT_TURNS = 12
@@ -453,6 +462,26 @@ class ReviewError(RuntimeError):
         self.accumulated_usage = accumulated_usage
 
 
+class OutputLimitError(ReviewError):
+    """Raised when a completion stops at max_tokens, usually because reasoning used it up."""
+
+    def __init__(self, *, usage: dict[str, Any] | None = None) -> None:
+        super().__init__("the model hit its output-token limit before finishing", usage=usage)
+
+
+def reduced_reasoning_effort(effort: str) -> str | None:
+    """Return the effort to retry with after an output-token-limit stop, or None."""
+    return REDUCED_REASONING_EFFORT.get(effort.strip().lower())
+
+
+def cap_reasoning_effort(effort: str, ceiling: str) -> str:
+    """Return effort lowered to ceiling; an effort the model does not support becomes ceiling."""
+    normalized = effort.strip().lower()
+    if normalized not in REASONING_EFFORTS:
+        return ceiling
+    return min(normalized, ceiling, key=REASONING_EFFORTS.index)
+
+
 @dataclass(frozen=True)
 class ParsedPatch:
     rendered: str
@@ -538,6 +567,9 @@ class ReviewOutcome:
     turns: int = 0
     tool_calls: int = 0
     fallback_reason: str = ""
+    reduced_effort: list[str] = field(default_factory=list)
+    reasoning_effort: str = ""
+    exploration_effort: str = ""
 
 
 def redact_secrets(text: str, secrets: tuple[str, ...]) -> str:
@@ -1856,7 +1888,7 @@ def parse_review_response(response: Any) -> tuple[dict[str, Any], dict[str, Any]
     if not isinstance(choice, dict):
         raise ReviewError("OpenRouter returned a malformed choice", usage=usage)
     if choice.get("finish_reason") == "length":
-        raise ReviewError("the model hit its output-token limit before finishing", usage=usage)
+        raise OutputLimitError(usage=usage)
     raw_message = choice.get("message")
     message = raw_message if isinstance(raw_message, dict) else {}
     content = message.get("content")
@@ -1897,7 +1929,7 @@ def parse_chat_turn(response: Any) -> ParsedTurn:
     content = message.get("content")
     text = content if isinstance(content, str) else ""
     if finish_reason == "length":
-        raise ReviewError("the model hit its output-token limit before finishing", usage=usage)
+        raise OutputLimitError(usage=usage)
     if not tool_calls and not text.strip():
         raise ReviewError("the model returned neither tool calls nor review content", usage=usage)
     return ParsedTurn(
@@ -2201,6 +2233,7 @@ def run_agentic_review(
     repo: BareGitRepo,
     complete_turn: Callable[..., ParsedTurn],
     conventions: str,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     max_turns: int = MAX_AGENT_TURNS,
     max_tool_calls: int = MAX_TOOL_CALLS,
     max_cumulative_tool_chars: int = MAX_CUMULATIVE_TOOL_CHARS,
@@ -2240,23 +2273,43 @@ def run_agentic_review(
     turns_used = 0
     consecutive_stalled_turns = 0
     final_review: dict[str, Any] | None = None
+    reduced_effort: list[str] = []
+    exploration_cut_off = False
+    reasoning_effort = cap_reasoning_effort(reasoning_effort, MAX_REVIEW_REASONING_EFFORT)
+    exploration_effort = cap_reasoning_effort(reasoning_effort, EXPLORATION_REASONING_EFFORT)
 
     try:
         while turns_used < exploration_limit:
             remaining_for_exploration = state.exploration_deadline - clock()
             if remaining_for_exploration <= 0:
                 break
-            turn = complete_turn(
-                messages,
-                with_tools=True,
-                remaining_seconds=min(float(OPENROUTER_TIMEOUT_SECONDS), remaining_for_exploration),
-            )
+            try:
+                turn = complete_turn(
+                    messages,
+                    with_tools=True,
+                    remaining_seconds=min(
+                        float(OPENROUTER_TIMEOUT_SECONDS), remaining_for_exploration
+                    ),
+                    reasoning_effort=exploration_effort,
+                )
+            except OutputLimitError as error:
+                # The cut-off turn's tool calls may be incomplete, so drop it and review
+                # with the evidence gathered so far.
+                turns_used += 1
+                usage.add(error.usage)
+                exploration_cut_off = True
+                print(
+                    f"::warning::DeepSeek exploration turn {turns_used} hit the output-token "
+                    "limit; finalizing with the tool results gathered so far."
+                )
+                break
             turns_used += 1
             usage.add(turn.usage)
 
             if not turn.tool_calls:
                 parsed = try_parse_valid_review(turn.content)
-                if parsed is not None:
+                # A draft written at a lower exploration effort still goes to the final turn.
+                if parsed is not None and exploration_effort == reasoning_effort:
                     final_review = parsed
                     break
                 messages.append({"role": "assistant", "content": turn.content})
@@ -2308,14 +2361,34 @@ def run_agentic_review(
                 break
 
         if final_review is None:
-            if messages[-1]["role"] != "user":
+            if messages[-1]["role"] != "user" or exploration_cut_off:
                 messages.append({"role": "user", "content": FINALIZE_PROMPT})
             remaining_final = max(30.0, deadline - clock())
-            final_turn = complete_turn(
-                messages,
-                with_tools=False,
-                remaining_seconds=min(float(OPENROUTER_TIMEOUT_SECONDS), remaining_final),
-            )
+            try:
+                final_turn = complete_turn(
+                    messages,
+                    with_tools=False,
+                    remaining_seconds=min(float(OPENROUTER_TIMEOUT_SECONDS), remaining_final),
+                    reasoning_effort=reasoning_effort,
+                )
+            except OutputLimitError as error:
+                lower_effort = reduced_reasoning_effort(reasoning_effort)
+                if lower_effort is None:
+                    raise
+                turns_used += 1
+                usage.add(error.usage)
+                print(
+                    "::warning::DeepSeek finalization hit the output-token limit; "
+                    f"retrying at reasoning effort {lower_effort}."
+                )
+                reduced_effort.append("final review")
+                retry_seconds = max(REDUCED_EFFORT_MIN_SECONDS, deadline - clock())
+                final_turn = complete_turn(
+                    messages,
+                    with_tools=False,
+                    remaining_seconds=min(float(OPENROUTER_TIMEOUT_SECONDS), retry_seconds),
+                    reasoning_effort=lower_effort,
+                )
             turns_used += 1
             usage.add(final_turn.usage)
             try:
@@ -2352,6 +2425,9 @@ def run_agentic_review(
         mode="agentic",
         turns=turns_used,
         tool_calls=state.tool_calls_used,
+        reduced_effort=reduced_effort,
+        reasoning_effort=reasoning_effort,
+        exploration_effort=exploration_effort,
     )
 
 
@@ -2360,8 +2436,9 @@ def run_review(
     files: list[dict[str, Any]],
     *,
     fetch_source: Callable[[str], str | None],
-    complete: Callable[[list[dict[str, str]]], tuple[dict[str, Any], dict[str, Any]]],
+    complete: Callable[..., tuple[dict[str, Any], dict[str, Any]]],
     conventions: str,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
 ) -> ReviewOutcome:
     prepared, skipped = prepare_files(files, fetch_source)
     chunks, unreviewed = pack_chunks(prepared)
@@ -2371,8 +2448,12 @@ def run_review(
     raw_findings: list[Any] = []
     completed_chunks: list[list[PreparedFile]] = []
     failed_paths: list[str] = []
+    reduced_effort: list[str] = []
     first_error: ReviewError | None = None
+    reasoning_effort = cap_reasoning_effort(reasoning_effort, MAX_REVIEW_REASONING_EFFORT)
+    lower_effort = reduced_reasoning_effort(reasoning_effort)
     for index, chunk in enumerate(chunks, start=1):
+        part_label = f"part {index}/{len(chunks)}"
         messages = build_messages(
             pull_request,
             chunk,
@@ -2382,7 +2463,18 @@ def run_review(
             omitted_paths=omitted,
         )
         try:
-            review, chunk_usage = complete(messages)
+            try:
+                review, chunk_usage = complete(messages, reasoning_effort=reasoning_effort)
+            except OutputLimitError as error:
+                if lower_effort is None:
+                    raise
+                usage.add(error.usage)
+                print(
+                    f"::warning::DeepSeek review {part_label} hit the output-token limit; "
+                    f"retrying at reasoning effort {lower_effort}."
+                )
+                reduced_effort.append(part_label if len(chunks) > 1 else "review")
+                review, chunk_usage = complete(messages, reasoning_effort=lower_effort)
         except ReviewError as error:
             first_error = first_error or error
             if error.usage:
@@ -2418,6 +2510,8 @@ def run_review(
         failed=failed_paths,
         truncated=[item.path for chunk in completed_chunks for item in chunk if item.truncated],
         usage=usage,
+        reduced_effort=reduced_effort,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -2429,13 +2523,15 @@ def run_review_with_fallback(
     open_repo: Callable[[], BareGitRepo] | None,
     complete_turn: Callable[..., ParsedTurn] | None,
     fetch_source: Callable[[str], str | None],
-    complete_single_pass: Callable[[list[dict[str, str]]], tuple[dict[str, Any], dict[str, Any]]],
+    complete_single_pass: Callable[..., tuple[dict[str, Any], dict[str, Any]]],
     conventions: str,
     secrets: tuple[str, ...] = (),
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
 ) -> ReviewOutcome:
     """Run the agentic tool loop when enabled and available, falling back to single-pass."""
     prior_usage = Usage()
     fallback_reason = ""
+    single_pass_effort = reasoning_effort
     if enable_tools and open_repo is not None and complete_turn is not None:
         try:
             with open_repo() as repo:
@@ -2445,6 +2541,7 @@ def run_review_with_fallback(
                     repo=repo,
                     complete_turn=complete_turn,
                     conventions=conventions,
+                    reasoning_effort=reasoning_effort,
                 )
         except Exception as error:
             if isinstance(error, ReviewError):
@@ -2452,6 +2549,12 @@ def run_review_with_fallback(
                     prior_usage.merge(error.accumulated_usage)
                 elif error.usage:
                     prior_usage.add(error.usage)
+            if isinstance(error, OutputLimitError):
+                # Reasoning already outran the budget on this PR, so do not spend a
+                # full-effort attempt on each part before stepping down.
+                single_pass_effort = cap_reasoning_effort(
+                    reasoning_effort, EXPLORATION_REASONING_EFFORT
+                )
             fallback_reason = redact_secrets(str(error), secrets)[:200]
             print(
                 f"::warning::Agentic DeepSeek review unavailable ({fallback_reason}); "
@@ -2464,6 +2567,7 @@ def run_review_with_fallback(
         fetch_source=fetch_source,
         complete=complete_single_pass,
         conventions=conventions,
+        reasoning_effort=single_pass_effort,
     )
     if prior_usage.requests:
         outcome.usage.merge(prior_usage)
@@ -2656,17 +2760,31 @@ def format_review_body(
                 f"{dropped}._",
             ]
         )
+    review_effort = outcome.reasoning_effort or reasoning_effort
+    configured = (
+        f" (configured `{reasoning_effort}`)" if review_effort != reasoning_effort else ""
+    )
     scope = [
-        f"- Model `{model}` with reasoning effort `{reasoning_effort}` reviewed "
+        f"- Model `{model}` with reasoning effort `{review_effort}`{configured} reviewed "
         f"{len(outcome.reviewed_paths)} file(s) at `{head_sha[:12]}`.",
     ]
     if outcome.mode == "agentic":
+        exploration = (
+            f"; exploration at reasoning effort `{outcome.exploration_effort}`"
+            if outcome.exploration_effort and outcome.exploration_effort != review_effort
+            else ""
+        )
         scope.append(
             f"- Mode: agentic ({outcome.turns} turn(s), "
-            f"{outcome.tool_calls} read-only tool call(s))."
+            f"{outcome.tool_calls} read-only tool call(s){exploration})."
         )
     elif outcome.fallback_reason:
         scope.append(f"- Mode: {outcome.mode} ({outcome.fallback_reason}).")
+    if outcome.reduced_effort:
+        scope.append(
+            f"- Retried at reasoning effort `{reduced_reasoning_effort(review_effort)}` "
+            "after hitting the output-token limit: " + ", ".join(outcome.reduced_effort) + "."
+        )
     scope.append(f"- Usage: {outcome.usage.describe()}.")
     if outcome.skipped:
         scope.append(
@@ -2795,6 +2913,12 @@ def main() -> int:
     reasoning_effort = (
         os.environ.get("DEEPSEEK_REVIEW_REASONING_EFFORT", "").strip() or DEFAULT_REASONING_EFFORT
     )
+    review_effort = cap_reasoning_effort(reasoning_effort, MAX_REVIEW_REASONING_EFFORT)
+    if review_effort != reasoning_effort:
+        print(
+            f"::notice::DeepSeek reasoning effort {reasoning_effort!r} runs as {review_effort!r} "
+            "so reasoning leaves room for the review in the output-token budget."
+        )
     enable_tools = parse_bool_env(os.environ.get("DEEPSEEK_REVIEW_ENABLE_TOOLS"), default=True)
     provider_ignore = parse_csv_env(os.environ.get("DEEPSEEK_REVIEW_PROVIDER_IGNORE"))
     provider_order = parse_csv_env(os.environ.get("DEEPSEEK_REVIEW_PROVIDER_ORDER"))
@@ -2831,6 +2955,8 @@ def main() -> int:
 
     def complete_single_pass(
         messages: list[dict[str, str]],
+        *,
+        reasoning_effort: str,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         remaining = workflow_deadline - time.monotonic()
         if remaining < 30.0:
@@ -2875,6 +3001,7 @@ def main() -> int:
         messages: list[dict[str, Any]],
         *,
         with_tools: bool,
+        reasoning_effort: str,
         remaining_seconds: float | None = None,
     ) -> ParsedTurn:
         return request_chat_turn(
@@ -2899,6 +3026,7 @@ def main() -> int:
             complete_single_pass=complete_single_pass,
             conventions=read_conventions(),
             secrets=secrets,
+            reasoning_effort=reasoning_effort,
         )
     except ReviewError as error:
         safe_error = redact_secrets(str(error), secrets)
