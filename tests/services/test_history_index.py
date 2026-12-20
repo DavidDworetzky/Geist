@@ -1107,3 +1107,13 @@ def test_hybrid_reuses_verified_encoder_until_shutdown(monkeypatch):
         assert hybrid._query_vector("cold colors", None) == _UNIT
     hybrid.close_encoder()
     assert calls == ["load", (["cold colors"], "query"), (["cold colors"], "query"), "closed"]
+
+
+def test_verified_semantic_near_miss_is_complete_nonmatch(database, recall, semantic_build):
+    message = "The meeting is on the second floor."
+    _add(database, 1, message)
+    semantic_build(message)
+    page = recall("parking on the second floor")
+    assert not page.matches and not page.truncated and page.before_chat_id is None
+    assert page.scanned_chats == 1
+    assert recall("meeting on the second floor").matches

@@ -122,11 +122,11 @@ def _add(chat, message, **scope):
         )
 
 
-def _wait(client, phase, total=None):
+def _wait(client, phase, *, until=lambda: True):
     deadline = monotonic() + 5
     while monotonic() < deadline:
         status = client.get(URL).json()
-        if status["phase"] == phase and (total is None or status["total"] == total):
+        if status["phase"] == phase and until():
             return status
         sleep(0.02)
     pytest.fail(f"Unexpected state {status}")
@@ -155,20 +155,20 @@ def test_automatic_recall_is_incremental_resumable_and_stops(controls, monkeypat
         )
 
     assert client.post(URL, json={"action": "enable"}).json()["enabled"]
-    assert _wait(client, "ready", 2)["completed"] == 2
+    _wait(client, "ready", until=lambda: "Use the train" in calls)
     assert [hit.chat_id for hit in search().matches] == [2]
     _add(6, "New conversation")
-    _wait(client, "ready", 3)
+    _wait(client, "ready", until=lambda: "New conversation" in calls)
     assert calls == ["Destination", "Use the train", "rail transport", "New conversation"]
     assert client.post(URL, json={"action": "remove"}).status_code == 409
     assert client.post(URL, json={"action": "clear"}).status_code == 409
     runtime = client.app.state.recall
     runtime.shutdown()
     runtime.start()
-    _wait(client, "ready", 3)
+    _wait(client, "ready")
     assert calls.count("Use the train") == 1
     client.post(URL, json={"action": "rebuild"}).raise_for_status()
-    _wait(client, "ready", 3)
+    _wait(client, "ready", until=lambda: calls.count("Use the train") == 2)
     assert calls.count("Use the train") == 2
     assert not client.post(URL, json={"action": "disable"}).json()["enabled"]
     monkeypatch.setenv("GEIST_SEMANTIC_RECALL", "1")
@@ -269,7 +269,7 @@ def test_real_manager_with_synthetic_local_download(workspace_client, tmp_path, 
     assert requests[0]["revision"] == history_encoder.REVISION
     assert not inspect(database.Engine).has_table("history_semantic")
     client.post(URL, json={"action": "enable"}).raise_for_status()
-    _wait(client, "ready", 1)
+    _wait(client, "ready")
     client.post(URL, json={"action": "disable"}).raise_for_status()
     assert client.post(URL, json={"action": "remove"}).json()["status"] == "not_installed"
     assert len(requests) == 1
@@ -287,3 +287,59 @@ def test_unavailable_model_store_does_not_prevent_disabling_or_clearing(controls
     assert status["enabled"] and status["status"] == "unavailable"
     assert not client.post(URL, json={"action": "disable"}).json()["enabled"]
     client.post(URL, json={"action": "clear"}).raise_for_status()
+
+
+def test_stalled_inference_keeps_status_responsive_and_blocks_overlapping_work(
+    controls, monkeypatch
+):
+    client, _, _ = controls
+    monkeypatch.setattr(recall_runtime, "_STOP_TIMEOUT", 0.05)
+    _add(1, "Text")
+    active, release, closed = Event(), Event(), Event()
+
+    def stall(texts, kind, cancel):
+        active.set()
+        release.wait(5)
+        return [[1.0] + [0.0] * 383]
+
+    monkeypatch.setattr(
+        semantic_history_index,
+        "managed_encoder",
+        lambda: SimpleNamespace(encode=stall, close=closed.set),
+    )
+    client.post(URL, json={"action": "enable"}).raise_for_status()
+    assert active.wait(2)
+    try:
+        assert client.post(URL, json={"action": "rebuild"}).json()["phase"] == "stopping"
+        assert client.get(URL).json()["phase"] == "stopping"
+        # A later disable supersedes a queued restart.
+        assert not client.post(URL, json={"action": "disable"}).json()["enabled"]
+        for action in ("enable", "clear", "remove"):
+            assert client.post(URL, json={"action": action}).status_code == 409
+        assert not closed.is_set()
+    finally:
+        release.set()
+    assert closed.wait(2)
+    _wait(client, "idle")
+    assert client.app.state.recall._worker is None
+
+
+def test_incremental_sweep_skips_eligibility_count(controls, monkeypatch):
+    client, _, _ = controls
+    runtime = client.app.state.recall
+    monkeypatch.setattr(semantic_recall, "shared_encoder", lambda _: None)
+    monkeypatch.setattr(
+        recall_runtime.history_index, "eligible_count", lambda *_: pytest.fail("unnecessary count")
+    )
+    runtime._sweep(1, Event(), incremental=True)
+    monkeypatch.setattr(semantic_recall, "shared_encoder", lambda _: pytest.fail("cancelled"))
+    stopped = Event()
+    stopped.set()
+    runtime._sweep(1, stopped, incremental=False)
+
+
+def test_environment_opt_in_remains_visible_when_index_not_supported(monkeypatch):
+    other = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    monkeypatch.setenv("GEIST_SEMANTIC_RECALL", "1")
+    assert semantic_recall.preference(other, 1) is None
+    assert semantic_recall.enabled(other, 1)

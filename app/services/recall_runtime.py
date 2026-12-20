@@ -1,7 +1,7 @@
 """Device-local recall preference and one cancellable maintenance worker."""
 
 from concurrent.futures import CancelledError
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Thread
 from typing import NamedTuple
 
 from sqlalchemy import Engine
@@ -14,6 +14,7 @@ from app.services import history_index, local_models, semantic_history_index, se
 
 _MODEL = local_models.HISTORY_ENCODER
 _INTERVAL = 30
+_STOP_TIMEOUT = 1.0
 
 
 class Progress(NamedTuple):
@@ -30,7 +31,9 @@ class RecallConflictError(RuntimeError):
 class RecallRuntime:
     def __init__(self, engine: Engine):
         self.engine = engine
-        self._lock = Lock()
+        self._lock = Condition()
+        self._stopping = False
+        self._restart: int | None = None
         self._store: local_models.LocalModelManager | None = None
         self._worker: Thread | None = None
         self._cancel = Event()
@@ -57,21 +60,43 @@ class RecallRuntime:
             # An optional cache must not block application startup.
             self._progress = Progress("error")
 
-    def _start(self, workspace: int) -> None:
+    def _start(self, workspace: int, *, rebuild: bool = False) -> None:
         self._cancel = Event()
         self._progress = Progress("starting")
         self._worker = Thread(
-            target=self._maintain, args=(workspace, self._cancel), name="history-index", daemon=True
+            target=self._maintain,
+            args=(workspace, self._cancel, rebuild),
+            name="history-index",
+            daemon=True,
         )
         self._worker.start()
 
-    def _stop(self) -> None:
+    def _stop(self, *, restart: int | None = None) -> None:
+        # A native encoder call cannot be interrupted. Keep controls responsive
+        # while waiting for both the writer and any active query to release it.
+        self._restart = restart
+        if self._stopping:
+            return
+        self._stopping = True
         self._cancel.set()
-        if self._worker is not None:
-            self._worker.join()
-            self._worker = None
-        semantic_recall.close_encoder()
-        self._progress = Progress("idle")
+        worker = self._worker
+
+        def finish() -> None:
+            if worker is not None:
+                worker.join()
+            try:
+                semantic_recall.close_encoder()
+            finally:
+                with self._lock:
+                    self._worker = None
+                    self._progress = Progress("idle")
+                    self._stopping = False
+                    if self._restart is not None:
+                        self._start(self._restart, rebuild=True)
+                    self._lock.notify_all()
+
+        Thread(target=finish, name="history-release", daemon=True).start()
+        self._lock.wait_for(lambda: not self._stopping, timeout=_STOP_TIMEOUT)
 
     def shutdown(self) -> None:
         with self._lock:
@@ -80,7 +105,7 @@ class RecallRuntime:
                 self._store.shutdown()
                 self._store = None
 
-    def _maintain(self, workspace: int, cancel: Event) -> None:
+    def _maintain(self, workspace: int, cancel: Event, rebuild: bool) -> None:
         previous = None
         while not cancel.is_set():
             try:
@@ -88,6 +113,9 @@ class RecallRuntime:
                 if key is None:
                     self._progress = Progress("locked")
                 else:
+                    if rebuild and not cancel.is_set():
+                        history_index.clear_index(self.engine, history_index.Cache.SEMANTIC)
+                        rebuild = False
                     self._sweep(workspace, cancel, incremental=key == previous)
                 previous = key
             except CancelledError:
@@ -100,8 +128,14 @@ class RecallRuntime:
                 return
 
     def _sweep(self, workspace: int, cancel: Event, *, incremental: bool) -> None:
+        if cancel.is_set():
+            return
         encoder = semantic_recall.shared_encoder(cancel)
-        total = history_index.eligible_count(self.engine, workspace)
+        if cancel.is_set():
+            return
+        # Only a full pass needs a denominator. Do not count eligible rows
+        # every 30 seconds, or present stale counts after a deletion.
+        total = 0 if incremental else history_index.eligible_count(self.engine, workspace)
         if not incremental:
             self._progress = Progress("filtering", total=total)
         for _ in history_index.build_index(
@@ -117,9 +151,7 @@ class RecallRuntime:
             self._progress = Progress(
                 "updating" if incremental else "indexing", completed, total, deferred
             )
-        self._progress = Progress(
-            "partial" if deferred else "ready", max(0, total - deferred), total, deferred
-        )
+        self._progress = Progress("partial" if deferred else "ready", completed, total, deferred)
 
     def _save(self, workspace: int, enabled: bool) -> None:
         with self.engine.begin() as conn:
@@ -160,6 +192,8 @@ class RecallRuntime:
             with self.engine.connect() as conn:
                 enabled = semantic_recall.enabled(conn, workspace)
                 automatic = semantic_recall.preference(conn, workspace) is True
+            if self._stopping and action not in {"status", "disable"}:
+                raise RecallConflictError("Wait for the active encoder to stop.")
             if action == "disable":
                 self._save(workspace, False)
                 self._stop()
@@ -178,16 +212,11 @@ class RecallRuntime:
                     )
                 if action == "rebuild" and not enabled:
                     raise RecallConflictError("Enable semantic recall before rebuilding.")
-                self._stop()
-                try:
-                    if action == "rebuild":
-                        history_index.clear_index(self.engine, history_index.Cache.SEMANTIC)
-                    self._save(workspace, True)
-                except Exception:
-                    if automatic:
-                        self._start(workspace)
-                    raise
-                self._start(workspace)
+                self._save(workspace, True)
+                if action == "rebuild":
+                    self._stop(restart=workspace)
+                elif self._worker is None:
+                    self._start(workspace)
                 enabled = automatic = True
             return {
                 "enabled": enabled,
@@ -198,5 +227,5 @@ class RecallRuntime:
                 "runtime_ready": bool(state["runtime_ready"]),
                 "status": state["status"],
                 "downloaded": state.get("bytes_downloaded") or 0,
-                **self._progress._asdict(),
+                **(Progress("stopping") if self._stopping else self._progress)._asdict(),
             }

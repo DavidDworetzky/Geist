@@ -20,10 +20,11 @@ interface Status {
 }
 
 function indexMessage(state: Status) {
+  if (state.phase === 'stopping') return 'Waiting for the current model operation to finish...';
   if (!state.enabled) return 'Off. Existing indexes stay on this device.';
   if (!state.automatic) return 'Manual indexing is active. Rebuild to start automatic updates.';
   switch (state.phase) {
-    case 'ready': return `Up to date. ${state.completed} eligible chats indexed.`;
+    case 'ready': return 'Up to date. Changes are indexed automatically.';
     case 'partial': return `${state.deferred} chats deferred. Geist will retry automatically.`;
     case 'locked': return 'Indexing paused until storage is unlocked.';
     case 'error': return 'Indexing paused. Check storage and the model. Geist will retry.';
@@ -39,10 +40,11 @@ export default function RecallSettingsSection() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [pollFailures, setPollFailures] = useState(0);
   const [confirmation, setConfirmation] = useState<Confirmation>();
   const request = useRef<AbortController>();
 
-  const refresh = useCallback(async (action?: Action) => {
+  const refresh = useCallback(async (action?: Action, polling = false) => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -61,6 +63,7 @@ export default function RecallSettingsSection() {
         } : {}),
       });
       if (!response.ok) {
+        if (polling) throw new Error();
         if (!controller.signal.aborted) setError(response.status === 507
           ? 'Free disk space before downloading the model.'
           : 'Could not access local recall settings. Check this device and retry.');
@@ -68,13 +71,16 @@ export default function RecallSettingsSection() {
       }
       const next: Status = await response.json();
       if (!controller.signal.aborted) {
+        setPollFailures(0);
         setState(next);
         if (action === 'clear') setNotice('Semantic index cleared.');
         if (action === 'remove') setNotice('Model files removed.');
         setError('');
       }
     } catch {
-      if (!controller.signal.aborted) setError('Could not reach Geist. Retry when connected.');
+      if (controller.signal.aborted) return;
+      if (polling) setPollFailures(count => count + 1);
+      else setError('Could not reach Geist. Retry when connected.');
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
@@ -85,13 +91,14 @@ export default function RecallSettingsSection() {
     return () => request.current?.abort();
   }, [refresh]);
 
+  const stopping = state?.phase === 'stopping';
   const downloading = !!state && ['queued', 'downloading', 'cancelling'].includes(state.status);
   useEffect(() => {
-    if (!state || busy || error || (!state.enabled && !downloading)) return;
-    const active = downloading || ['starting', 'filtering', 'updating', 'indexing'].includes(state.phase);
-    const timer = window.setTimeout(() => void refresh(), active ? 1500 : 10000);
+    if (!state || busy || error || (!state.enabled && !downloading && !stopping)) return;
+    const active = downloading || stopping || ['starting', 'filtering', 'updating', 'indexing'].includes(state.phase);
+    const timer = window.setTimeout(() => void refresh(undefined, true), active && !pollFailures ? 1500 : 10000);
     return () => window.clearTimeout(timer);
-  }, [state, busy, error, downloading, refresh]);
+  }, [state, busy, error, downloading, refresh, pollFailures, stopping]);
 
   const installed = state?.status === 'installed';
   const size = Math.ceil((state?.size || 0) / 1000000);
@@ -116,10 +123,11 @@ export default function RecallSettingsSection() {
         onClick={() => void refresh()}>Retry</button>
     </div>}
     {!state && !error && <p role="status">Checking this device...</p>}
+    {pollFailures > 0 && <p role="status">Status unavailable. Retrying automatically...</p>}
     {notice && <p role="status" className="settings-description">{notice}</p>}
     {state && <>
       <SettingsToggle label="Semantic recall" checked={state.enabled}
-        disabled={busy || !!error || !!confirmation || (!state.enabled && (!installed || !state.unlocked || !state.runtime_ready))}
+        disabled={busy || stopping || !!error || !!confirmation || (!state.enabled && (!installed || !state.unlocked || !state.runtime_ready))}
         description="Automatically build encrypted keyword and semantic indexes on this device. Excludes local-only and memory-disabled chats. Changes apply immediately."
         onChange={on => void refresh(on ? 'enable' : 'disable')} />
       <div className="settings-field">
@@ -137,7 +145,7 @@ export default function RecallSettingsSection() {
         {state.phase === 'indexing' && state.total > 0 &&
           <progress className="recall-progress" aria-label="Chats indexed" max={state.total} value={state.completed} />}
       </div>
-      {confirmation ? <div className="settings-field">
+      {stopping ? null : confirmation ? <div className="settings-field">
         <p className="settings-description">{prompts[confirmation]}</p>
         <div className="recall-controls">
           <button className="button button-small" type="button" disabled={busy || !!error}

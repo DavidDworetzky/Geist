@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import RecallSettingsSection from '../RecallSettingsSection';
 import CitedAnswer from '../CitedAnswer';
 import type { ChatPair } from '../../chatTypes';
@@ -69,4 +69,25 @@ it('labels semantic citations and resolves only the saved source number', async 
   expect(screen.getByText(/Semantic match/)).toBeInTheDocument();
   await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/agent/chat_sessions/citations/resolve',
     expect.objectContaining({ body: JSON.stringify({ destination_chat_id: 5, run_id: 'run', number: 1 }) })));
+});
+
+it('recovers from repeated polling errors without retrying a command', async () => {
+  jest.useFakeTimers();
+  try {
+    const active = { ...initial, enabled: true, automatic: true, status: 'installed' };
+    const fetchMock = jest.fn().mockResolvedValueOnce(await reply({ ...active, phase: 'starting' }))
+      .mockRejectedValueOnce(new Error()).mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce(await reply({ ...active, phase: 'ready' }));
+    global.fetch = fetchMock;
+    render(<RecallSettingsSection />);
+    await screen.findByText('Preparing semantic search...');
+    await act(async () => { jest.advanceTimersByTime(1500); });
+    expect(screen.getByText(/Retrying automatically/)).toBeInTheDocument();
+    await act(async () => { jest.advanceTimersByTime(10000); });
+    await act(async () => { jest.advanceTimersByTime(10000); });
+    expect(screen.getByText(/Up to date/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.every(([, options]) => !options.method)).toBe(true);
+  } finally {
+    jest.useRealTimers();
+  }
 });

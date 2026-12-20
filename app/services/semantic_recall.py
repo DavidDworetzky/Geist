@@ -41,7 +41,7 @@ _encoder: history_encoder.HistoryEncoder | None = None
 def preference(conn: Connection, workspace: int) -> bool | None:
     """Keep opt-in local to the SQLite workspace, outside synchronized UI preferences."""
     if conn.dialect.name != "sqlite":
-        return False
+        return None
     if not conn.exec_driver_sql(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_recall_setting'"
     ).first():
