@@ -470,9 +470,9 @@ def _recover() -> None:
             ):
                 continue
             job_id = pending_delete.stem
-            row = db.query(MediaJob.id).filter_by(id=job_id).first()
+            existing_job = db.query(MediaJob.id).filter_by(id=job_id).first()
             restored_dir = output(job_id)
-            if row and not restored_dir.exists():
+            if existing_job and not restored_dir.exists():
                 with contextlib.suppress(OSError):
                     pending_delete.rename(restored_dir)
             else:
