@@ -33,6 +33,28 @@ class CompleteTextParams(BaseModel):
     workspace_root: str | None = None
 
 
+class SideConversationTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user: str = Field(max_length=2048)
+    ai: str = Field(max_length=2048)
+
+
+class SideConversationParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(min_length=1, max_length=20_000)
+    context: list[SideConversationTurn] = Field(default_factory=list, max_length=8)
+    local_only: bool = False
+
+    @field_validator("prompt")
+    @classmethod
+    def nonempty_prompt(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Side question must not be blank")
+        return value.strip()
+
+
 class InitializeAgentParams(BaseModel):
     prompt: str
     agent_type: str | None = None

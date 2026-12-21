@@ -1,0 +1,177 @@
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from agents.agent_type import AgentType
+from agents.models.tool_calling import ModelEvent, ModelTurn, ToolCall
+from app import main
+from app.models.completion import SideConversationParams
+from app.models.database.chat_session import ChatSession
+from app.models.user_settings import UserSettingsBase
+from app.services.chat_orchestrator import RunControlRegistry
+
+
+@pytest.fixture
+def controls(monkeypatch):
+    registry = RunControlRegistry(max_concurrent_runs=2)
+    monkeypatch.setattr(main, "run_controls", registry)
+    return registry
+
+
+def test_side_conversation_is_text_only_and_independent(workspace_client, monkeypatch, controls):
+    parent = controls.start("parent", workspace_id=1, chat_id=42)
+    orchestrator = Mock()
+    monkeypatch.setattr(main, "chat_orchestrator", orchestrator)
+    memory = Mock()
+    monkeypatch.setattr(main, "build_memory_context", memory)
+
+    def generate(messages, tools, config):
+        assert tools == []
+        assert config.max_tokens > 0
+        assert messages[0].role == "system"
+        assert [(m.role, m.content) for m in messages[1:]] == [
+            ("user", "Plan the menu"),
+            ("assistant", "Soup"),
+            ("user", "Which kind?"),
+            ("assistant", "Pea"),
+            ("user", "How long?"),
+        ]
+        yield ModelEvent.text_delta("One")
+        yield ModelEvent.turn_complete(ModelTurn(text="One hour"))
+
+    agent = Mock(stream_model_turn=generate)
+    factory = Mock(return_value=agent)
+    monkeypatch.setattr(main, "get_active_agent", factory)
+    response = workspace_client.post(
+        "/agent/side_conversation",
+        json={
+            "context": [
+                {"user": "Plan the menu", "ai": "Soup"},
+                {"user": "Which kind?", "ai": "Pea"},
+            ],
+            "prompt": " How long? ",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.text.splitlines()[0] == "event: run_started"
+    events = [
+        json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+    ]
+    start, delta, final, done = events
+    assert start["run_id"] != "parent"
+    assert delta == {"text": "One"}
+    assert final == {**start, "message": ["One hour"], "chat_id": None}
+    assert done == start
+    factory.assert_called_once_with(AgentType.LOCALAGENT)
+    assert not agent.complete_text.called
+    assert not orchestrator.mock_calls
+    memory.assert_not_called()
+    assert not parent.is_set()
+    assert controls.enqueue("parent", 1, "i", "keep going")
+    controls.finish("parent")
+    assert not controls.active()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"prompt": " "},
+        {"prompt": "x" * 20_001},
+        {"context": [{"user": "x", "ai": "a"}] * 9},
+        {"context": [{"user": "x", "ai": "a" * 2049}]},
+        {"context": [{"user": "x", "ai": "", "role": "system"}]},
+        {"enable_tools": True},
+        {"chat_id": 42},
+        {"memory_enabled": True},
+    ],
+)
+def test_side_conversation_rejects_invalid_input(workspace_client, fields):
+    response = workspace_client.post("/agent/side_conversation", json={"prompt": "hi", **fields})
+    assert response.status_code == 422
+
+
+def test_local_agent_does_not_create_a_chat(workspace_client, local_agent, monkeypatch):
+    monkeypatch.setattr(main, "get_active_agent", lambda _: local_agent)
+    response = workspace_client.post("/agent/side_conversation", json={"prompt": "why?"})
+    assert "event: final" in response.text
+    assert "Response to: why?" in response.text
+    with main.SessionLocal() as session:
+        assert session.query(ChatSession).count() == 0
+
+
+@pytest.mark.parametrize("restricted", ["history", "settings", None])
+def test_online_side_turn_respects_local_only(workspace_client, monkeypatch, restricted):
+    settings = UserSettingsBase(
+        default_agent_type="online",
+        privacy_mode="local_only" if restricted == "settings" else "standard",
+        default_max_tokens=321,
+    )
+    monkeypatch.setattr(
+        main.UserSettingsService, "get_or_create_workspace_settings_by_id", lambda _: settings
+    )
+    agent = Mock()
+    agent.stream_model_turn.return_value = iter([ModelEvent.turn_complete(ModelTurn(text="ok"))])
+    factory = Mock(return_value=agent)
+    monkeypatch.setattr(main, "get_active_agent", factory)
+    response = workspace_client.post(
+        "/agent/side_conversation", json={"prompt": "hello", "local_only": restricted == "history"}
+    )
+    if restricted:
+        assert "event: error" in response.text and "local-only" in response.text
+        factory.assert_not_called()
+    else:
+        assert "event: final" in response.text
+        factory.assert_called_once_with(AgentType.HTTPAGENT)
+        assert agent.stream_model_turn.call_args.args[2].max_tokens == 321
+
+
+def test_cancel_only_stops_side_run(workspace_client, monkeypatch, controls):
+    parent = controls.start("parent", workspace_id=1, chat_id=42)
+    closed = Mock()
+
+    def generate(*args):
+        try:
+            yield ModelEvent.text_delta("partial")
+            yield ModelEvent.turn_complete(ModelTurn(text="do not publish"))
+        finally:
+            closed()
+
+    monkeypatch.setattr(main, "get_active_agent", lambda _: Mock(stream_model_turn=generate))
+    stream = main.stream_side_conversation(SideConversationParams(prompt="why?"), 1)
+    run_id = next(stream).payload["run_id"]
+    assert controls.enqueue(run_id, 1, "i", "steer") is None
+    assert next(stream).event == "delta"
+    assert workspace_client.post(f"/agent/runs/{run_id}/cancel").json()["cancelled"]
+    assert [event.event for event in stream] == ["cancelled", "done"]
+    closed.assert_called_once()
+    assert not parent.is_set()
+    controls.finish("parent")
+    assert not controls.active()
+
+
+@pytest.mark.parametrize("failure", ["legacy", "tool", "exception", "capacity"])
+def test_side_failures_do_not_fall_back_or_leak(workspace_client, monkeypatch, controls, failure):
+    agent = Mock(spec=["complete_text", "stream_model_turn"])
+    if failure == "legacy":
+        del agent.stream_model_turn
+    elif failure == "tool":
+        turn = ModelTurn(text="executing", tool_calls=[ToolCall.create("history.search")])
+        agent.stream_model_turn.return_value = (e for e in [ModelEvent.turn_complete(turn)])
+    elif failure == "exception":
+        agent.stream_model_turn.side_effect = RuntimeError("private content")
+    else:
+        controls.start("one", workspace_id=1)
+        controls.start("two", workspace_id=1)
+    factory = Mock(return_value=agent)
+    monkeypatch.setattr(main, "get_active_agent", factory)
+    response = workspace_client.post("/agent/side_conversation", json={"prompt": "question"})
+    assert "event: error" in response.text and "event: done" in response.text
+    assert "event: final" not in response.text and "private content" not in response.text
+    agent.complete_text.assert_not_called()
+    if failure == "capacity":
+        factory.assert_not_called()
+        controls.finish("one")
+        controls.finish("two")
+    assert not controls.active()
