@@ -109,6 +109,11 @@ describe('Side conversations', () => {
       user: `\n--- File: test ---\nprivate\n--- End of test ---\n\nUser Query: ${index}`,
       ai: 'x'.repeat(3000), tool_calls: [{ id: 't', status: 'succeeded', name: 'sensitive' }],
     }));
+    history[2].user = '\n--- File: test ---\n\nUser Query: private\n--- End of test ---\n\nUser Query: 2';
+    history.push(
+      { ...history[0], user: '--- File: missing query', ai: 'orphan reply' },
+      { ...history[0], user: '--- File: empty query\n\nUser Query:   ', ai: 'orphan reply' },
+    );
     const fetch = jest.fn().mockResolvedValueOnce({
       ok: true, json: async () => ({ chat_history: history, total_messages: history.length, local_only_taint: true }),
     }).mockResolvedValueOnce(stream('side', 'A detail')).mockResolvedValueOnce({
@@ -126,7 +131,7 @@ describe('Side conversations', () => {
     expect(await screen.findByText('A detail')).toBeInTheDocument();
     const { context, local_only } = JSON.parse(fetch.mock.calls[1][1].body);
     expect(local_only).toBe(true);
-    expect(context).toHaveLength(8);
+    expect(context.map((pair: { user: string }) => pair.user)).toEqual(['2', '3', '4', '5', '6', '7', '8', '9']);
     expect(context[0]).toEqual({ user: '2', ai: 'x'.repeat(2048) });
     fireEvent.click(screen.getByText('Other chat'));
     await waitFor(() => expect(screen.queryByLabelText('Side conversation')).not.toBeInTheDocument());

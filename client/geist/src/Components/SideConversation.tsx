@@ -13,12 +13,21 @@ export function sideCommand(value: string) {
 function recentText(turns: Pair[]): Pair[] {
   // Match SideConversationParams. Never forward tool calls, files or run metadata.
   const tail = (text: string) => (text || '').slice(-2048).replace(/^[\uDC00-\uDFFF]/, '');
-  return turns.slice(-8).map(({ user, ai }) => {
-    // File references in a main prompt can contain a prepended file excerpt.
-    const query = user?.trimStart().startsWith('--- File: ')
-      ? user.split('\n\nUser Query: ').slice(1).join('\n\nUser Query: ') : user;
-    return { user: tail(query ?? ''), ai: tail(ai) };
-  });
+  const pairs: Pair[] = [];
+  const marker = '\n\nUser Query: ';
+  for (let index = turns.length - 1; index >= 0 && pairs.length < 8; index--) {
+    const { user, ai } = turns[index];
+    let query = user;
+    if (user?.trimStart().startsWith('--- File: ')) {
+      // An excerpt can itself contain a query marker. Keep only the final query.
+      const boundary = user.lastIndexOf(marker);
+      if (boundary < 0) continue;
+      query = user.slice(boundary + marker.length);
+    }
+    const prompt = tail(query);
+    if (prompt.trim()) pairs.push({ user: prompt, ai: tail(ai) });
+  }
+  return pairs.reverse();
 }
 
 interface SideOptions {

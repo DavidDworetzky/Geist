@@ -48,6 +48,7 @@ def test_side_conversation_is_text_only_and_independent(workspace_client, monkey
         "/agent/side_conversation",
         json={
             "context": [
+                {"user": "  ", "ai": "orphan reply"},
                 {"user": "Plan the menu", "ai": "Soup"},
                 {"user": "Which kind?", "ai": "Pea"},
             ],

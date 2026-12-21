@@ -791,9 +791,10 @@ def stream_side_conversation(
             )
         ]
         for pair in params.context:
-            if pair.user:
-                messages.append(ChatMessage(role="user", content=pair.user))
-            if pair.ai:
+            if not pair.user.strip():
+                continue
+            messages.append(ChatMessage(role="user", content=pair.user))
+            if pair.ai.strip():
                 messages.append(ChatMessage(role="assistant", content=pair.ai))
         messages.append(ChatMessage(role="user", content=params.prompt))
 
