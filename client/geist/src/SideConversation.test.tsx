@@ -10,7 +10,11 @@ const mockRefreshChatSessions = jest.fn();
 jest.mock('./Hooks/useGetChatSessions', () => () => ({
   chatSessions: [], refreshChatSessions: mockRefreshChatSessions,
 }));
-jest.mock('./Hooks/useUserSettings', () => () => ({ settings: { default_agent_type: 'online' } }));
+let mockSettingsLoading = false;
+jest.mock('./Hooks/useUserSettings', () => () => ({
+  settings: mockSettingsLoading ? null : { default_agent_type: 'online' },
+  loading: mockSettingsLoading,
+}));
 jest.mock('./Hooks/useVoiceModels', () => () => ({ loading: false }));
 jest.mock('./Hooks/useChatWorkspace', () => () => ({ workspaceFiles: [] }));
 jest.mock('./Hooks/useChatMemory', () => ({
@@ -25,6 +29,7 @@ jest.mock('./Hooks/useChatMemory', () => ({
 describe('Side conversations', () => {
   const originalFetch = global.fetch;
   afterEach(() => {
+    mockSettingsLoading = false;
     global.fetch = originalFetch;
     jest.clearAllMocks();
   });
@@ -162,6 +167,20 @@ describe('Side conversations', () => {
     expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({
       prompt: 'second', context: [{ user: 'prior', ai: 'reply' }], local_only: true,
     });
+  });
+
+  it('explains a settings wait and only sends the draft on explicit resubmission', async () => {
+    mockSettingsLoading = true;
+    global.fetch = jest.fn().mockResolvedValue(stream('side', 'Ready now'));
+    const view = render(<MemoryRouter><Chat /></MemoryRouter>);
+    enter('Message', '/btw why?');
+    expect(screen.getByText(/Loading settings\. Send your side question/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Message')).toHaveValue('/btw why?');
+    mockSettingsLoading = false;
+    view.rerender(<MemoryRouter><Chat /></MemoryRouter>);
+    expect(global.fetch).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
+    expect(await screen.findByText('Ready now')).toBeInTheDocument();
   });
 
   it('shows the safe model failure detail inside the side panel', async () => {

@@ -1483,6 +1483,9 @@ const Chat = () => {
               {command && waitingForHistory && !historyLoadFailed && (
                 <p role="status">Loading chat history. Send your side question when it’s ready.</p>
               )}
+              {command && userSettingsLoading && !waitingForHistory && (
+                <p role="status">Loading settings. Send your side question when they’re ready.</p>
+              )}
               {command && command.question.length > 20000 && (
                 <p role="alert">Shorten the side question to 20,000 characters.</p>
               )}
