@@ -133,6 +133,47 @@ describe('Side conversations', () => {
     expect(screen.queryByText('A detail')).not.toBeInTheDocument();
   });
 
+  it('keeps the command editable until history and local-only status load, including after retry', async () => {
+    const fetch = jest.fn().mockResolvedValueOnce({ ok: false }).mockResolvedValueOnce({
+      ok: true, json: async () => ({
+        chat_history: [{ user: 'prior', ai: 'reply' }], total_messages: 1, local_only_taint: true,
+      }),
+    }).mockResolvedValueOnce(stream('side', 'OK'));
+    global.fetch = fetch;
+    render(<MemoryRouter initialEntries={['/chat/42']}>
+      <Routes><Route path="/chat/:chatId" element={<Chat />} /></Routes>
+    </MemoryRouter>);
+    expect(screen.getByRole('button', { name: 'Side chat' })).toBeDisabled();
+    enter('Message', '/btw first');
+    const retry = await screen.findByRole('button', { name: 'Retry history' });
+    enter('Message', '/btw second');
+    expect(screen.getByLabelText('Message')).toHaveValue('/btw second');
+    expect(screen.queryByLabelText('Side question')).not.toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Side chat' })).toBeEnabled());
+    fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
+    expect(await screen.findByText('OK')).toBeInTheDocument();
+    expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({
+      prompt: 'second', context: [{ user: 'prior', ai: 'reply' }], local_only: true,
+    });
+  });
+
+  it('shows the safe model failure detail inside the side panel', async () => {
+    const data = JSON.stringify({ message: 'Failed', model_load: {
+      state: 'failed', model_id: 'local/model', error_code: 'gpu_memory',
+      detail: 'Choose a smaller model.', updated_at: new Date().toISOString(),
+    } });
+    const read = jest.fn().mockResolvedValueOnce({
+      value: Buffer.from(`event: error\ndata: ${data}\n\nevent: done\ndata: {}\n\n`),
+    }).mockResolvedValueOnce({ done: true });
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, body: { getReader: () => ({ read }) } });
+    render(<MemoryRouter><Chat /></MemoryRouter>);
+    enter('Message', '/btw why?');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Choose a smaller model.');
+    expect(screen.getByLabelText('Side question')).toBeEnabled();
+  });
+
   it('cancels an open side run when starting over and never reuses its context', async () => {
     const fetch = jest.fn()
       .mockResolvedValueOnce(stream('old'))

@@ -82,7 +82,7 @@ const Chat = () => {
   const [missingSearchMessage, setMissingSearchMessage] = useState(false);
   const firstLoadedTurn = useRef(0);
   const loadedHistoryChat = useRef<string>();
-  const localOnlyHistory = useRef(false);
+  const [historyPrivacy, setHistoryPrivacy] = useState<{ chatId: string; localOnly: boolean }>();
   const [chatTitles, setChatTitles] = useState<ChatTitles>(getInitialChatTitles);
   const [editingChatId, setEditingChatId] = useState<number | null>(null);
   const [chatTitleDraft, setChatTitleDraft] = useState('');
@@ -310,7 +310,7 @@ const Chat = () => {
   useLayoutEffect(() => {
     historyGeneration.current += 1;
     loadedHistoryChat.current = undefined;
-    localOnlyHistory.current = false;
+    setHistoryPrivacy(undefined);
     setMissingSearchMessage(false);
     historyRequestPending.current = false;
     setIsLoadingHistory(false);
@@ -334,7 +334,6 @@ const Chat = () => {
 
       const data = await res.json();
       if (generation !== historyGeneration.current) return;
-      localOnlyHistory.current ||= data.local_only_taint === true;
       const newMessages = data.chat_history.map((h: any) => ({
         turn_id: h.turn_id,
         run_id: h.run_id,
@@ -369,6 +368,11 @@ const Chat = () => {
       });
 
       const total = data.total_messages || 0;
+      setHistoryPrivacy(previous => ({
+        chatId: currentChatId,
+        localOnly: data.local_only_taint === true
+          || (previous?.chatId === currentChatId && previous.localOnly),
+      }));
       loadedHistoryChat.current = currentChatId;
       firstLoadedTurn.current = Math.max(0, total - pageNum * PAGE_SIZE);
       setPage(pageNum);
@@ -529,15 +533,16 @@ const Chat = () => {
     ]);
   }, [completedTurn, refreshChatSessions, refreshFolders, routeChatId, state_chat_id]);
 
-  const sideDisabled = Boolean(userSettingsLoading || localRuntimeBlocking);
+  const waitingForHistory = Boolean(chatId && historyPrivacy?.chatId !== chatId);
+  const sideDisabled = Boolean(userSettingsLoading || localRuntimeBlocking || waitingForHistory);
   const side = useSideConversation({
-    chatId, assignedId: state_chat_id, disabled: sideDisabled,
-    localOnly: localOnlyHistory.current || activePrivacyMode === 'local_only'
+    chatId, assignedId: state_chat_id, disabled: sideDisabled, userSettings,
+    localOnly: historyPrivacy?.localOnly || activePrivacyMode === 'local_only'
       || userSettings?.default_agent_type !== 'online',
   });
   const command = sideCommand(userInput);
   const submitDisabled = command
-    ? sideDisabled
+    ? localRuntimeBlocking
     : isSteering || (isLoading && (!activeTurn?.run_id || activeTurn.status === 'cancelling'))
       || isProcessingFiles || isMemoryLoading || localRuntimeBlocking;
 
@@ -545,7 +550,7 @@ const Chat = () => {
     if (message.trim() && !submitDisabled) {
       const requestedSide = sideCommand(message);
       if (requestedSide) {
-        if (requestedSide.question.length > 20000) return;
+        if (sideDisabled || requestedSide.question.length > 20000) return;
         side.open(displayedHistory, requestedSide.question);
         if (!side.busy || !requestedSide.question) setUserInput('');
         return;
@@ -1466,6 +1471,18 @@ const Chat = () => {
                   </button>
                 )}
               />
+              {waitingForHistory && chatId && historyLoadFailed && (
+                <p role="alert">
+                  Side chat needs this chat’s history.
+                  <button type="button" className="button button-small button-secondary"
+                    disabled={isLoadingHistory} onClick={() => void fetchHistory(1, chatId)}>
+                    Retry history
+                  </button>
+                </p>
+              )}
+              {command && waitingForHistory && !historyLoadFailed && (
+                <p role="status">Loading chat history. Send your side question when it’s ready.</p>
+              )}
               {command && command.question.length > 20000 && (
                 <p role="alert">Shorten the side question to 20,000 characters.</p>
               )}

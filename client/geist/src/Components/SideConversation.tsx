@@ -1,5 +1,6 @@
 import React, { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import useCompleteText from '../Hooks/useCompleteText';
+import type { UserSettings } from '../Hooks/useUserSettings';
 import type { ChatPair } from '../chatTypes';
 
 type Pair = Pick<ChatPair, 'user' | 'ai'>;
@@ -24,6 +25,7 @@ interface SideOptions {
   chatId?: string;
   assignedId: number | null;
   disabled: boolean;
+  userSettings: UserSettings | null;
   localOnly: boolean;
 }
 
@@ -32,8 +34,8 @@ interface Snapshot {
   localOnly: boolean;
 }
 
-export function useSideConversation({ chatId, assignedId, disabled, localOnly }: SideOptions) {
-  const { completeText, activeTurn, loading, error, cancelGeneration, resetChatSession } = useCompleteText();
+export function useSideConversation({ chatId, assignedId, disabled, localOnly, userSettings }: SideOptions) {
+  const { completeText, activeTurn, loading, error, cancelGeneration, resetChatSession } = useCompleteText(userSettings);
   const [context, setContext] = useState<Snapshot | null>(null);
   const [turns, setTurns] = useState<Pair[]>([]);
   const [draft, setDraft] = useState('');
@@ -83,6 +85,7 @@ export function useSideConversation({ chatId, assignedId, disabled, localOnly }:
   };
 
   const open = (history: ChatPair[], question = '') => {
+    if (disabled) return;
     const snapshot = context ?? { history: recentText(history), localOnly };
     setContext(snapshot);
     input.current?.focus();
@@ -125,7 +128,12 @@ export function useSideConversation({ chatId, assignedId, disabled, localOnly }:
         {activeTurn && <>
           <div className="side-question">{activeTurn.prompt}</div>
           {activeTurn.message && <div>{activeTurn.message}</div>}
-          {loading && !activeTurn.message && <p role="status">Thinking…</p>}
+          {loading && !activeTurn.message && (
+            <p role="status">{activeTurn.model_load?.state === 'loading' ? activeTurn.model_load.detail : 'Thinking…'}</p>
+          )}
+          {activeTurn.status === 'failed' && activeTurn.model_load?.error_code && (
+            <div role="alert">{activeTurn.model_load.detail}</div>
+          )}
           {activeTurn.status === 'cancelled' && <p role="status">Stopped</p>}
         </>}
         {error && <div role="alert">{error}</div>}

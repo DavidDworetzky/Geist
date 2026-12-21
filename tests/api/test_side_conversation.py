@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from agents.agent_type import AgentType
+from agents.model_load_errors import ModelMemoryError
 from agents.models.tool_calling import ModelEvent, ModelTurn, ToolCall
 from app import main
 from app.models.completion import SideConversationParams
@@ -90,6 +91,18 @@ def test_side_conversation_is_text_only_and_independent(workspace_client, monkey
 def test_side_conversation_rejects_invalid_input(workspace_client, fields):
     response = workspace_client.post("/agent/side_conversation", json={"prompt": "hi", **fields})
     assert response.status_code == 422
+
+
+def test_side_turn_reports_actionable_model_memory_failure(workspace_client, monkeypatch):
+    failure = ModelMemoryError("gpu_memory", runtime="llama_server", model_id="local/model")
+    monkeypatch.setattr(main, "get_active_agent", Mock(side_effect=failure))
+    response = workspace_client.post("/agent/side_conversation", json={"prompt": "hello"})
+    error = json.loads(response.text.split("event: error\ndata: ")[1].splitlines()[0])
+    assert error["message"] == str(failure)
+    assert error["model_load"]["error_code"] == "gpu_memory"
+    assert error["model_load"]["model_id"] == "local/model"
+    assert error["model_load"]["can_offload_to_system_ram"] is True
+    assert "event: done" in response.text
 
 
 def test_local_agent_does_not_create_a_chat(workspace_client, local_agent, monkeypatch):

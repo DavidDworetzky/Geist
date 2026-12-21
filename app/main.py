@@ -832,6 +832,8 @@ def stream_side_conversation(
             yield ChatStreamEvent("final", {**ids, "message": [answer]})
         else:
             yield ChatStreamEvent("error", {"message": "Side reply incomplete. Try again."})
+    except ModelMemoryError as error:
+        yield ChatStreamEvent("error", {"message": str(error), "model_load": error.to_status()})
     except (media.MediaBusyError, LocalModelBusyError) as error:
         yield ChatStreamEvent("error", {"message": str(error)})
     except Exception as error:
