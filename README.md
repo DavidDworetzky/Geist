@@ -14,6 +14,11 @@ when you use an online model. Geist keeps the side thread out of saved chat
 history, recall and memory. Side questions cannot invoke tools or steer the
 main task.
 
+Side replies share the configured interactive chat limit. If all slots are
+busy, wait for a reply to finish or stop one before starting another.
+Stopping a reply is cooperative. A model load or provider call already in
+progress can hold its slot until it returns or yields another event.
+
 ## Local model memory
 
 On Windows and Linux, Settings > Models and Providers includes **Allow system

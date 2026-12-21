@@ -8,7 +8,7 @@ from agents.models.tool_calling import ModelEvent, ModelTurn, ToolCall
 from app import main
 from app.models.completion import SideConversationParams
 from app.models.database.chat_session import ChatSession
-from app.models.user_settings import UserSettingsBase
+from app.models.user_settings import UserSettingsBase, UserSettingsUpdate
 from app.services.chat_orchestrator import RunControlRegistry
 
 
@@ -127,6 +127,45 @@ def test_online_side_turn_respects_local_only(workspace_client, monkeypatch, res
         assert agent.stream_model_turn.call_args.args[2].max_tokens == 321
 
 
+def test_side_turn_enforces_strict_zdr_before_dispatch(workspace_client, online_agent, monkeypatch):
+    main.UserSettingsService.get_or_create_workspace_settings_by_id(1)
+    main.UserSettingsService.update_workspace_settings_by_id(
+        1, UserSettingsUpdate(default_agent_type="online", privacy_mode="strict_zdr")
+    )
+    monkeypatch.setattr(main, "get_active_agent", lambda _: online_agent)
+    transport = Mock(side_effect=RuntimeError("no live requests"))
+    monkeypatch.setattr(online_agent.client, "stream", transport)
+
+    response = workspace_client.post("/agent/side_conversation", json={"prompt": "hello"})
+    assert "event: error" in response.text
+    transport.assert_not_called()
+
+    monkeypatch.setattr(online_agent, "base_url", "https://openrouter.ai/api/v1")
+    workspace_client.post("/agent/side_conversation", json={"prompt": "hello"})
+    preferences = transport.call_args.kwargs["json"]["provider"]
+    assert preferences["zdr"] is True and preferences["data_collection"] == "deny"
+
+
+@pytest.mark.parametrize("phase", ["before_load", "during_load"])
+def test_cancel_before_generation(workspace_client, monkeypatch, controls, phase):
+    stream = main.stream_side_conversation(SideConversationParams(prompt="why?"), 1)
+    run_id = next(stream).payload["run_id"]
+    agent = Mock()
+
+    def load(_):
+        assert controls.cancel(run_id, workspace_id=1)
+        return agent
+
+    factory = Mock(side_effect=load)
+    monkeypatch.setattr(main, "get_active_agent", factory)
+    if phase == "before_load":
+        assert controls.cancel(run_id, workspace_id=1)
+    assert [event.event for event in stream] == ["cancelled", "done"]
+    assert factory.call_count == int(phase == "during_load")
+    agent.stream_model_turn.assert_not_called()
+    assert not controls.active()
+
+
 def test_cancel_only_stops_side_run(workspace_client, monkeypatch, controls):
     parent = controls.start("parent", workspace_id=1, chat_id=42)
     closed = Mock()
@@ -134,7 +173,7 @@ def test_cancel_only_stops_side_run(workspace_client, monkeypatch, controls):
     def generate(*args):
         try:
             yield ModelEvent.text_delta("partial")
-            yield ModelEvent.turn_complete(ModelTurn(text="do not publish"))
+            pytest.fail("Cancellation should stop before requesting the next event")
         finally:
             closed()
 
@@ -151,14 +190,20 @@ def test_cancel_only_stops_side_run(workspace_client, monkeypatch, controls):
     assert not controls.active()
 
 
-@pytest.mark.parametrize("failure", ["legacy", "tool", "exception", "capacity"])
-def test_side_failures_do_not_fall_back_or_leak(workspace_client, monkeypatch, controls, failure):
+@pytest.mark.parametrize("failure", ["legacy", "tool", "truncated", "exception", "capacity"])
+def test_side_failures_do_not_fall_back_or_leak(
+    workspace_client, monkeypatch, controls, failure, caplog
+):
     agent = Mock(spec=["complete_text", "stream_model_turn"])
     if failure == "legacy":
         del agent.stream_model_turn
     elif failure == "tool":
         turn = ModelTurn(text="executing", tool_calls=[ToolCall.create("history.search")])
-        agent.stream_model_turn.return_value = (e for e in [ModelEvent.turn_complete(turn)])
+        agent.stream_model_turn.return_value = iter(
+            [ModelEvent.text_delta("partial"), ModelEvent.turn_complete(turn)]
+        )
+    elif failure == "truncated":
+        agent.stream_model_turn.return_value = iter([ModelEvent.text_delta("partial")])
     elif failure == "exception":
         agent.stream_model_turn.side_effect = RuntimeError("private content")
     else:
@@ -170,6 +215,10 @@ def test_side_failures_do_not_fall_back_or_leak(workspace_client, monkeypatch, c
     assert "event: error" in response.text and "event: done" in response.text
     assert "event: final" not in response.text and "private content" not in response.text
     agent.complete_text.assert_not_called()
+    if failure == "exception":
+        assert "RuntimeError" in caplog.text and "private content" not in caplog.text
+    if failure in {"tool", "truncated"}:
+        assert "Side reply incomplete" in response.text
     if failure == "capacity":
         factory.assert_not_called()
         controls.finish("one")

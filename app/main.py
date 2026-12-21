@@ -797,22 +797,31 @@ def stream_side_conversation(
                 messages.append(ChatMessage(role="assistant", content=pair.ai))
         messages.append(ChatMessage(role="user", content=params.prompt))
 
+        if cancellation.is_set():
+            yield ChatStreamEvent("cancelled", ids)
+            yield ChatStreamEvent("done", ids)
+            return
+
         answer = ""
         with media.text_turn(not online):
+            agent = get_active_agent(AgentType.HTTPAGENT if online else AgentType.LOCALAGENT)
+            # Loading may block. Do not start inference after a stop during the load.
             if cancellation.is_set():
                 yield ChatStreamEvent("cancelled", ids)
                 yield ChatStreamEvent("done", ids)
                 return
-            agent = get_active_agent(AgentType.HTTPAGENT if online else AgentType.LOCALAGENT)
             events = agent.stream_model_turn(messages, [], config)
             try:
-                for event in events:
-                    if cancellation.is_set():
+                while not cancellation.is_set():
+                    event = next(events, None)
+                    if event is None or cancellation.is_set():
                         break
                     if event.kind == "text_delta":
                         yield ChatStreamEvent("delta", {"text": event.text})
-                    elif event.kind == "turn_complete" and event.turn and not event.turn.tool_calls:
-                        answer = event.turn.text
+                    elif event.kind == "turn_complete":
+                        if event.turn and not event.turn.tool_calls:
+                            answer = event.turn.text
+                        break
             finally:
                 close = getattr(events, "close", None)
                 if callable(close):
@@ -822,10 +831,12 @@ def stream_side_conversation(
         elif answer.strip():
             yield ChatStreamEvent("final", {**ids, "message": [answer]})
         else:
-            yield ChatStreamEvent("error", {"message": "No text answer received. Try again."})
+            yield ChatStreamEvent("error", {"message": "Side reply incomplete. Try again."})
     except (media.MediaBusyError, LocalModelBusyError) as error:
         yield ChatStreamEvent("error", {"message": str(error)})
-    except Exception:
+    except Exception as error:
+        # Provider exceptions may contain private prompts or response bodies.
+        logger.error("Side conversation %s failed (%s)", run_id, type(error).__name__)
         yield ChatStreamEvent("error", {"message": "Side conversation failed. Check your model."})
     finally:
         run_controls.finish(run_id)
