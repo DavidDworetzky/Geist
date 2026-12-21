@@ -85,6 +85,7 @@ export function useSideConversation({ chatId, assignedId, disabled, localOnly, u
       sideContext: {
         context: recentText([...snapshot.history, ...turns]),
         local_only: snapshot.localOnly || localOnly,
+        source_chat_id: chatId ? Number(chatId) : assignedId ?? undefined,
       },
       onFinal: response => {
         const answer = Array.isArray(response.message) ? response.message[0] : response.message;

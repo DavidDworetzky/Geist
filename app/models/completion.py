@@ -46,6 +46,7 @@ class SideConversationParams(BaseModel):
     prompt: str = Field(min_length=1, max_length=20_000)
     context: list[SideConversationTurn] = Field(default_factory=list, max_length=8)
     local_only: bool = False
+    source_chat_id: int | None = Field(default=None, gt=0, le=2**63 - 1, strict=True)
 
     @field_validator("prompt")
     @classmethod

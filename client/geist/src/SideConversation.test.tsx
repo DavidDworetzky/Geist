@@ -165,7 +165,7 @@ describe('Side conversations', () => {
     fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' });
     expect(await screen.findByText('OK')).toBeInTheDocument();
     expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({
-      prompt: 'second', context: [{ user: 'prior', ai: 'reply' }], local_only: true,
+      prompt: 'second', source_chat_id: 42, context: [{ user: 'prior', ai: 'reply' }], local_only: true,
     });
   });
 

@@ -597,7 +597,11 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
     execution?: {
       signal?: AbortSignal;
       agenticMode?: boolean;
-      sideContext?: { context: Array<{ user: string; ai: string }>; local_only: boolean };
+      sideContext?: {
+        context: Array<{ user: string; ai: string }>;
+        local_only: boolean;
+        source_chat_id?: number;
+      };
       onFinal?: (response: CompleteTextResponse) => void;
     },
   ) => {

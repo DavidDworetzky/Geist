@@ -7,7 +7,9 @@ and subsequent side turns with each question. Switching chats or closing the
 panel discards the transcript. The main composer and its run stay independent.
 
 Use an authenticated POST /agent/side_conversation with the existing chat SSE
-events. Limit the request to text pairs and a question. Use the configured
+events. Accept text pairs, a question and privacy metadata. For saved chats,
+check the source chat's current local-only flag before online dispatch.
+Use the configured
 model, privacy policy, media reservation, capacity and cancellation controls.
 Run one model turn without tools. Keep the endpoint outside chat persistence,
 memory, recall, steering and goal execution. Never call a legacy completion

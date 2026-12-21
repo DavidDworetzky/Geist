@@ -1,6 +1,7 @@
 import json
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from agents.agent_type import AgentType
@@ -36,7 +37,7 @@ def test_side_conversation_is_text_only_and_independent(workspace_client, monkey
             ("assistant", "Soup"),
             ("user", "Which kind?"),
             ("assistant", "Pea"),
-            ("user", "How long?"),
+            ("user", "Earlier unanswered question: Simmer?\n\nHow long?"),
         ]
         yield ModelEvent.text_delta("One")
         yield ModelEvent.turn_complete(ModelTurn(text="One hour"))
@@ -51,6 +52,7 @@ def test_side_conversation_is_text_only_and_independent(workspace_client, monkey
                 {"user": "  ", "ai": "orphan reply"},
                 {"user": "Plan the menu", "ai": "Soup"},
                 {"user": "Which kind?", "ai": "Pea"},
+                {"user": "Simmer?", "ai": " "},
             ],
             "prompt": " How long? ",
         },
@@ -86,6 +88,7 @@ def test_side_conversation_is_text_only_and_independent(workspace_client, monkey
         {"context": [{"user": "x", "ai": "", "role": "system"}]},
         {"enable_tools": True},
         {"chat_id": 42},
+        {"source_chat_id": -1},
         {"memory_enabled": True},
     ],
 )
@@ -139,6 +142,58 @@ def test_online_side_turn_respects_local_only(workspace_client, monkeypatch, res
         assert "event: final" in response.text
         factory.assert_called_once_with(AgentType.HTTPAGENT)
         assert agent.stream_model_turn.call_args.args[2].max_tokens == 321
+
+
+@pytest.mark.parametrize("taint", [True, False, None])
+def test_side_turn_rechecks_saved_source_privacy(workspace_client, monkeypatch, taint):
+    if taint is not None:
+        with main.SessionLocal() as session:
+            session.add(ChatSession(chat_session_id=42, user_id=1, local_only_taint=taint))
+            session.commit()
+    settings = UserSettingsBase(default_agent_type="online", privacy_mode="standard")
+    monkeypatch.setattr(
+        main.UserSettingsService, "get_or_create_workspace_settings_by_id", lambda _: settings
+    )
+    agent = Mock()
+    agent.stream_model_turn.return_value = iter([ModelEvent.turn_complete(ModelTurn(text="ok"))])
+    monkeypatch.setattr(main, "get_active_agent", lambda _: agent)
+    response = workspace_client.post(
+        "/agent/side_conversation",
+        json={"prompt": "hello", "source_chat_id": 42, "local_only": False},
+    )
+    if taint is False:
+        assert "event: final" in response.text
+    else:
+        assert "local-only" in response.text
+        agent.stream_model_turn.assert_not_called()
+
+
+def test_cancelled_side_turn_skips_retries_and_backup(
+    workspace_client, controls, online_agent, monkeypatch
+):
+    settings = UserSettingsBase(default_agent_type="online", privacy_mode="standard")
+    monkeypatch.setattr(
+        main.UserSettingsService, "get_or_create_workspace_settings_by_id", lambda _: settings
+    )
+    monkeypatch.setattr(main, "get_active_agent", lambda _: online_agent)
+    stream = main.stream_side_conversation(SideConversationParams(prompt="why?"), 1)
+    run_id = next(stream).payload["run_id"]
+
+    def stop(*args):
+        controls.cancel(run_id, workspace_id=1)
+        raise httpx.ReadTimeout("cancelled during first attempt")
+
+    attempt = Mock(side_effect=stop)
+    monkeypatch.setattr(online_agent, "_is_anthropic", lambda: False)
+    monkeypatch.setattr(online_agent, "_stream_openai_model_turn", attempt)
+    monkeypatch.setattr(online_agent, "max_retries", 3)
+    monkeypatch.setattr(online_agent, "backup_providers", [{"base_url": "https://backup.invalid"}])
+    backup = Mock(side_effect=AssertionError("unexpected backup"))
+    monkeypatch.setattr("agents.online_agent.OnlineAgent", backup)
+    assert [event.event for event in stream] == ["cancelled", "done"]
+    attempt.assert_called_once()
+    backup.assert_not_called()
+    assert not controls.active()
 
 
 def test_side_turn_enforces_strict_zdr_before_dispatch(workspace_client, online_agent, monkeypatch):

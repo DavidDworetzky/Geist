@@ -64,6 +64,7 @@ from app.models.completion import (
 )
 from app.models.database.agent_preset import AgentPreset
 from app.models.database.chat_session import (
+    ChatSession,
     get_all_chat_history,
     get_chat_history,
     get_paginated_chat_history,
@@ -750,6 +751,20 @@ def stream_chat_completion(params: CompleteTextParams, chat_id: int | None = Non
         yield sse_event(event.event, event.payload)
 
 
+def _side_source_is_restricted(workspace_id: int, source_chat_id: int | None) -> bool:
+    if source_chat_id is None:
+        return False
+    # A chat can become local-only after the client snapshots it. Read only
+    # its privacy flag and fail closed if the source is no longer accessible.
+    with SessionLocal() as session:
+        taint = (
+            session.query(ChatSession.local_only_taint)
+            .filter_by(user_id=workspace_id, chat_session_id=source_chat_id)
+            .scalar()
+        )
+        return taint is not False
+
+
 def stream_side_conversation(
     params: SideConversationParams, workspace_id: int
 ) -> Generator[ChatStreamEvent]:
@@ -768,7 +783,11 @@ def stream_side_conversation(
         yield ChatStreamEvent("run_started", ids)
         settings = UserSettingsService.get_or_create_workspace_settings_by_id(workspace_id)
         online = settings.default_agent_type == "online"
-        if online and (params.local_only or settings.privacy_mode == "local_only"):
+        if online and (
+            params.local_only
+            or settings.privacy_mode == "local_only"
+            or _side_source_is_restricted(workspace_id, params.source_chat_id)
+        ):
             yield ChatStreamEvent(
                 "error", {"message": "Choose a local model for this local-only conversation."}
             )
@@ -790,13 +809,18 @@ def stream_side_conversation(
                 "task or claiming to perform actions. No tools are available.",
             )
         ]
+        # Preserve unanswered questions without sending adjacent user roles.
+        pending: list[str] = []
         for pair in params.context:
             if not pair.user.strip():
                 continue
-            messages.append(ChatMessage(role="user", content=pair.user))
-            if pair.ai.strip():
-                messages.append(ChatMessage(role="assistant", content=pair.ai))
-        messages.append(ChatMessage(role="user", content=params.prompt))
+            if not pair.ai.strip():
+                pending.append(f"Earlier unanswered question: {pair.user}")
+                continue
+            messages.append(ChatMessage(role="user", content="\n\n".join([*pending, pair.user])))
+            pending.clear()
+            messages.append(ChatMessage(role="assistant", content=pair.ai))
+        messages.append(ChatMessage(role="user", content="\n\n".join([*pending, params.prompt])))
 
         if cancellation.is_set():
             yield ChatStreamEvent("cancelled", ids)
@@ -811,7 +835,11 @@ def stream_side_conversation(
                 yield ChatStreamEvent("cancelled", ids)
                 yield ChatStreamEvent("done", ids)
                 return
-            events = agent.stream_model_turn(messages, [], config)
+            events = (
+                agent.stream_model_turn(messages, [], config, cancellation=cancellation)
+                if isinstance(agent, OnlineAgent)
+                else agent.stream_model_turn(messages, [], config)
+            )
             try:
                 while not cancellation.is_set():
                     event = next(events, None)
