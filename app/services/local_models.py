@@ -21,7 +21,7 @@ import shutil
 import threading
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -33,6 +33,7 @@ from huggingface_hub import hf_hub_url
 
 from agents.architectures.llama_server_process import llama_server_runtime_available
 from app.runtime_config import default_data_dir
+from app.services import history_encoder
 
 
 logger = logging.getLogger(__name__)
@@ -513,6 +514,26 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
 )
 
 
+# Separate from chat and voice inventories. The local recall controls and operator CLI manage this snapshot.
+HISTORY_ENCODER = LocalModelArtifact(
+    id="multilingual-e5-small",
+    model_id=history_encoder.MODEL_ID,
+    display_name="Multilingual E5 Small",
+    format="snapshot",
+    filename="snapshot",
+    modality="embedding",
+    backend="transformers_cpu",
+    runtime="transformers_cpu",
+    validation_profile="history_e5",
+    repo_id=history_encoder.MODEL_ID,
+    revision=history_encoder.REVISION,
+    allow_patterns=tuple(history_encoder.FILES),
+    size_bytes=sum(size for size, _ in history_encoder.FILES.values()),
+    license="MIT",
+    license_url=f"https://huggingface.co/{history_encoder.MODEL_ID}/tree/{history_encoder.REVISION}",
+)
+
+
 DownloadFunction = Callable[[LocalModelArtifact, Path, Callable[[int, int | None], None]], None]
 ArtifactSupportFunction = Callable[[LocalModelArtifact], bool]
 
@@ -718,6 +739,9 @@ def local_artifact_runtime_status(artifact: LocalModelArtifact) -> tuple[bool, s
                 "GEIST_NEMO_SPEECH_HOME or GEIST_NEMO_SPEECH_LIBRARY."
             ),
         )
+    if artifact.runtime == "transformers_cpu":
+        ready = history_encoder.runtime_available()
+        return ready, None if ready else "History encoding requires local-transformers"
     if artifact.runtime == "transformers_whisper":
         required_modules = ["transformers", "torch"]
         missing_modules = [
@@ -755,6 +779,7 @@ class LocalModelManager:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="geist-model")
         self._futures: dict[str, Future[Path]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._verifying: set[str] = set()
         self._verified_files: dict[str, tuple[int, int, str]] = {}
         self._downloader = downloader
         self._artifact_support = artifact_support or local_artifact_supported
@@ -859,7 +884,10 @@ class LocalModelManager:
         if artifact.format in DIRECTORY_FORMATS:
             if filename != artifact.format:
                 raise ValueError(f"Unsafe {artifact.format} directory for artifact {artifact.id}")
-            return self.artifacts_dir / _safe_component(artifact.id) / filename
+            target = self.artifacts_dir / _safe_component(artifact.id) / filename
+            if artifact.validation_profile == "history_e5":
+                self._check_encoder_path(target)
+            return target
         if (
             filename != artifact.filename
             or "/" in filename
@@ -877,7 +905,19 @@ class LocalModelManager:
         suffix = (
             f"partial.{artifact.format}" if artifact.format in DIRECTORY_FORMATS else "partial.gguf"
         )
-        return self.downloads_dir / f"{_safe_component(artifact.id)}.{suffix}"
+        partial = self.downloads_dir / f"{_safe_component(artifact.id)}.{suffix}"
+        if artifact.validation_profile == "history_e5":
+            self._check_encoder_path(partial)
+        return partial
+
+    def _check_encoder_path(self, target: Path) -> None:
+        path = self.model_home
+        if history_encoder.is_link(path):
+            raise ValueError("Linked encoder storage is unavailable")
+        for part in target.relative_to(self.model_home).parts:
+            path = path / part
+            if history_encoder.is_link(path):
+                raise ValueError("Linked encoder storage is unavailable")
 
     @staticmethod
     def _existing_parent(path: Path) -> Path:
@@ -1007,6 +1047,9 @@ class LocalModelManager:
             else:
                 state.update(path=str(target), error=None)
             return state
+        if artifact.id in self._verifying:
+            # An explicit download is already checking this untracked snapshot.
+            return state
         if self._artifact_exists(artifact, target) and state.get("status") != "installed":
             try:
                 checksum = self._verify_artifact_file(artifact, target)
@@ -1093,20 +1136,31 @@ class LocalModelManager:
 
     @staticmethod
     def _verify_snapshot(
-        artifact: LocalModelArtifact, path: Path, *, verify_weights: bool = True
+        artifact: LocalModelArtifact,
+        path: Path,
+        *,
+        verify_weights: bool = True,
+        cancel: threading.Event | None = None,
     ) -> str:
         if not path.is_dir():
             raise ValueError("Managed MLX snapshot is not a directory")
+        if artifact.validation_profile == "history_e5":
+            history_encoder.verify_layout(path)
         manifest_path = path / ".geist-artifact.json"
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError) as error:
             raise ValueError("Managed MLX snapshot is missing its completion manifest") from error
-        if manifest.get("artifact_id") != artifact.id:
+        if not isinstance(manifest, dict) or manifest.get("artifact_id") != artifact.id:
             raise ValueError("Managed MLX snapshot belongs to a different artifact")
         if artifact.revision and manifest.get("revision") != artifact.revision:
             raise ValueError("Managed MLX snapshot revision does not match the curated artifact")
-        if artifact.validation_profile == "kokoro_tts_mlx":
+        if artifact.validation_profile == "history_e5":
+            try:
+                history_encoder.verify_files(path, cancel, digests=verify_weights)
+            except CancelledError:
+                raise ModelDownloadCancelledError("Model download was cancelled") from None
+        elif artifact.validation_profile == "kokoro_tts_mlx":
             kokoro_required = (
                 "config.json",
                 "kokoro-v1_0.safetensors",
@@ -1363,6 +1417,8 @@ class LocalModelManager:
 
     def request_download(self, artifact_id: str) -> dict[str, Any]:
         with self._lock:
+            if artifact_id in self._verifying:
+                raise RuntimeError("Wait for model verification to finish")
             artifact = self.get_artifact(artifact_id)
             self._require_supported(artifact)
             state = self._state_for_locked(artifact)
@@ -1718,11 +1774,54 @@ class LocalModelManager:
                 shutil.rmtree(temporary, ignore_errors=True)
             raise
 
+    def _verify_existing_encoder(self, artifact: LocalModelArtifact, target: Path) -> Path:
+        with self._lock:
+            if artifact.id in self._verifying:
+                raise RuntimeError("Wait for model verification to finish")
+            self._verifying.add(artifact.id)
+        try:
+            self._verify_snapshot(artifact, target)
+            size = self._payload_size(target)
+            with self._lock:
+                state = self._states.setdefault(artifact.id, {})
+                state.update(
+                    status="installed",
+                    path=str(target),
+                    error=None,
+                    sha256=None,
+                    bytes_downloaded=size,
+                    total_bytes=size,
+                    progress_unit="bytes",
+                    progress_completed=size,
+                    progress_total=size,
+                )
+                self._save_index_locked()
+            return target
+        except (OSError, ValueError):
+            with self._lock:
+                self._mark_not_installed(self._states.setdefault(artifact.id, {}), artifact)
+                self._save_index_locked()
+            raise
+        finally:
+            with self._lock:
+                self._verifying.discard(artifact.id)
+
     def _download_snapshot_artifact(self, artifact: LocalModelArtifact) -> Path:
         target = self._artifact_path(artifact)
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
         temporary = self._partial_path(artifact)
         temporary.mkdir(parents=True, exist_ok=True)
+        if artifact.validation_profile == "history_e5":
+            if target.is_dir():
+                return self._verify_existing_encoder(artifact, target)
+            try:
+                history_encoder.prepare_download(temporary)
+            except history_encoder.EncoderUnavailableError as error:
+                with self._lock:
+                    state = self._state_for_locked(artifact)
+                    state.update(status="failed", error=str(error))
+                    self._save_index_locked()
+                raise
         partial_size = self._payload_size(temporary)
         with self._lock:
             state = self._state_for_locked(artifact)
@@ -1769,17 +1868,23 @@ class LocalModelManager:
             self._require_download_capacity(artifact)
             progress(0, None)
             self._run_downloader(artifact, temporary, progress)
-            if self._cancel_events.setdefault(artifact.id, threading.Event()).is_set():
+            cancel = self._cancel_events.setdefault(artifact.id, threading.Event())
+            if cancel.is_set():
                 raise ModelDownloadCancelledError("Model download was cancelled")
             completed = True
+            if artifact.validation_profile == "history_e5":
+                history_encoder.verify_layout(temporary)
             self._write_directory_manifest(artifact, temporary)
-            self._verify_snapshot(artifact, temporary)
+            self._verify_snapshot(artifact, temporary, cancel=cancel)
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists():
-                shutil.rmtree(target)
-            os.replace(temporary, target)
-            installed_size = self._payload_size(target)
+            installed_size = self._payload_size(temporary)
             with self._lock:
+                # Cancellation and publication are mutually exclusive, even after the last digest.
+                if cancel.is_set():
+                    raise ModelDownloadCancelledError("Model download was cancelled")
+                if target.exists():
+                    shutil.rmtree(target)
+                os.replace(temporary, target)
                 state = self._states[artifact.id]
                 final_total = state.get("progress_total") or state.get("progress_completed") or 1
                 progress_uses_bytes = artifact.size_bytes is not None
@@ -1807,7 +1912,7 @@ class LocalModelManager:
                     path=None,
                 )
                 self._save_index_locked()
-            if completed:
+            if completed and not cancelled:
                 shutil.rmtree(temporary, ignore_errors=True)
             raise
 
@@ -2006,6 +2111,8 @@ class LocalModelManager:
         """Remove managed weights without following paths outside the model store."""
 
         with self._lock:
+            if artifact_id in self._verifying:
+                raise RuntimeError("Wait for model verification to finish")
             artifact = self.get_artifact(artifact_id)
             state = self._state_for_locked(artifact)
             if state.get("status") in {"queued", "downloading"}:
@@ -2014,9 +2121,9 @@ class LocalModelManager:
             if future is not None and not future.done():
                 raise RuntimeError("Wait for the model download to finish cancelling")
 
+            partial = self._partial_path(artifact)
             self._remove_artifact_target(artifact)
 
-            partial = self._partial_path(artifact)
             if partial.is_dir():
                 shutil.rmtree(partial)
             else:
@@ -2224,15 +2331,30 @@ class LocalModelManager:
         destination: Path,
         progress: Callable[[int, int | None], None],
     ) -> None:
-        if not artifact.repo_id:
-            raise ValueError(f"Artifact {artifact.id} does not have a snapshot repository")
-
-        from huggingface_hub import snapshot_download
-        from tqdm.auto import tqdm
+        if artifact.validation_profile == "history_e5":
+            self._fetch_snapshot(artifact, destination, progress, token=False)
+            return
 
         token = _resolve_hugging_face_token()
 
-        class SnapshotProgress(tqdm):
+        self._fetch_snapshot(artifact, destination, progress, token=token)
+
+    @staticmethod
+    def _fetch_snapshot(
+        artifact: LocalModelArtifact,
+        destination: Path,
+        progress: Callable[[int, int | None], None],
+        *,
+        token: str | bool | None,
+    ) -> None:
+        repo_id = artifact.repo_id
+        if not repo_id:
+            raise ValueError(f"Artifact {artifact.id} does not have a snapshot repository")
+
+        import huggingface_hub
+        import tqdm.auto
+
+        class SnapshotProgress(tqdm.auto.tqdm):
             def __init__(self, *args, **kwargs):
                 kwargs.pop("name", None)
                 kwargs.setdefault("disable", True)
@@ -2248,8 +2370,8 @@ class LocalModelManager:
                 progress(int(self.n), int(self.total) if self.total is not None else None)
                 return result
 
-        snapshot_download(
-            repo_id=artifact.repo_id,
+        huggingface_hub.snapshot_download(
+            repo_id=repo_id,
             revision=artifact.revision or "main",
             token=token,
             local_dir=str(destination),
@@ -2307,6 +2429,17 @@ class LocalModelManager:
             for cancel_event in self._cancel_events.values():
                 cancel_event.set()
         self._executor.shutdown(wait=False, cancel_futures=True)
+
+
+def history_encoder_store() -> LocalModelManager:
+    home = default_model_home() / "history-encoder"
+    if history_encoder.is_link(home):
+        raise ValueError("Linked encoder storage is unavailable")
+    manager = LocalModelManager(home, artifacts=(HISTORY_ENCODER,))
+    if manager.get_artifact(HISTORY_ENCODER.id) != HISTORY_ENCODER:
+        manager.shutdown()
+        raise RuntimeError("Invalid history encoder installation metadata")
+    return manager
 
 
 _default_manager: LocalModelManager | None = None

@@ -1,9 +1,12 @@
 name: DeepSeek Review
 
-# Lower-cost reviewer that runs alongside Claude. Requires the
-# OPENROUTER_API_KEY Actions secret. Optional repository variables:
-# DEEPSEEK_REVIEW_MODEL (default deepseek/deepseek-v4.1-flash-1214) and
-# DEEPSEEK_REVIEW_REASONING_EFFORT (default high; supported: max, high, low, none).
+# Lower-cost agentic reviewer. Requires the OPENROUTER_API_KEY Actions secret.
+# Optional repository variables:
+# - DEEPSEEK_REVIEW_MODEL (default deepseek/deepseek-v4.1-flash-1214)
+# - DEEPSEEK_REVIEW_REASONING_EFFORT (default high; supported: max, high, low, none)
+# - DEEPSEEK_REVIEW_ENABLE_TOOLS (default true; set false for single-pass review)
+# - DEEPSEEK_REVIEW_PROVIDER_IGNORE (comma-separated OpenRouter provider slugs, or 'none')
+# - DEEPSEEK_REVIEW_PROVIDER_ORDER (comma-separated OpenRouter provider slugs)
 on:
   pull_request:
     types: [opened, ready_for_review]
@@ -34,7 +37,7 @@ jobs:
     concurrency:
       group: deepseek-review-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: false
-    # PR content is fetched through the API as untrusted data and never executed.
+    # PR content is fetched as read-only untrusted data (API + bare git objects) and never executed.
     permissions:
       contents: read
       pull-requests: write
@@ -63,4 +66,7 @@ jobs:
         OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         DEEPSEEK_REVIEW_MODEL: ${{ vars.DEEPSEEK_REVIEW_MODEL || 'deepseek/deepseek-v4.1-flash-1214' }}
         DEEPSEEK_REVIEW_REASONING_EFFORT: ${{ vars.DEEPSEEK_REVIEW_REASONING_EFFORT || 'high' }}
+        DEEPSEEK_REVIEW_ENABLE_TOOLS: ${{ vars.DEEPSEEK_REVIEW_ENABLE_TOOLS || 'true' }}
+        DEEPSEEK_REVIEW_PROVIDER_IGNORE: ${{ vars.DEEPSEEK_REVIEW_PROVIDER_IGNORE || '' }}
+        DEEPSEEK_REVIEW_PROVIDER_ORDER: ${{ vars.DEEPSEEK_REVIEW_PROVIDER_ORDER || '' }}
       run: python3 .github/scripts/deepseek_review.py
