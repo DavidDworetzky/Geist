@@ -1051,6 +1051,23 @@ class LocalModelManager:
             # An explicit download is already checking this untracked snapshot.
             return state
         if self._artifact_exists(artifact, target) and state.get("status") != "installed":
+            if self._is_sharded_gguf(artifact):
+                mismatch = self._installed_artifact_error(artifact, target)
+                if mismatch:
+                    self._mark_not_installed(state, artifact)
+                else:
+                    installed_size = self._artifact_payload_size(artifact, target)
+                    state.update(
+                        status="installed",
+                        bytes_downloaded=installed_size,
+                        total_bytes=installed_size,
+                        progress_completed=installed_size,
+                        progress_total=installed_size,
+                        sha256=None,
+                        path=str(target),
+                        error=None,
+                    )
+                return state
             try:
                 checksum = self._verify_artifact_file(artifact, target)
             except (OSError, ValueError):
@@ -1643,28 +1660,32 @@ class LocalModelManager:
                     f"Downloaded GGUF shard {shard.filename} size {actual_size} "
                     f"does not match expected {shard.size_bytes}"
                 )
-            actual_sha256 = _sha256_file(shard_path)
+            cache_key = self._shard_cache_key(artifact, shard)
+            actual_sha256 = self._file_sha256(cache_key, shard_path)
             if actual_sha256.casefold() != shard.sha256.casefold():
+                self._verified_files.pop(cache_key, None)
                 raise ValueError(
                     f"Downloaded GGUF shard {shard.filename} SHA-256 does not match "
                     "the curated artifact"
                 )
             return actual_sha256
 
-        download_complete = False
-        all_shards_verified = False
         try:
             self._require_download_capacity(artifact)
-            progress(partial_size, total_bytes)
+            progress(min(partial_size, total_bytes), total_bytes)
             verified_shards: list[tuple[LocalModelShard, Path, str]] = []
+            cancel = self._cancel_events.setdefault(artifact.id, threading.Event())
             if self._downloader is not None:
                 self._downloader(artifact, temporary, progress)
-                if self._cancel_events.setdefault(artifact.id, threading.Event()).is_set():
+                if cancel.is_set():
                     raise ModelDownloadCancelledError("Model download was cancelled")
-                download_complete = True
                 for shard in shards:
                     shard_partial = temporary / shard.filename
-                    actual_sha256 = verify_shard_file(shard, shard_partial)
+                    try:
+                        actual_sha256 = verify_shard_file(shard, shard_partial)
+                    except (OSError, ValueError):
+                        shard_partial.unlink(missing_ok=True)
+                        raise
                     verified_shards.append((shard, shard_partial, actual_sha256))
             else:
                 completed_bytes = 0
@@ -1682,7 +1703,11 @@ class LocalModelManager:
                             else:
                                 verified_shards.append((shard, shard_partial, existing_sha))
                                 completed_bytes += shard.size_bytes
-                                progress(completed_bytes, total_bytes)
+                                staged_bytes = min(
+                                    max(completed_bytes, self._payload_size(temporary)),
+                                    total_bytes,
+                                )
+                                progress(staged_bytes, total_bytes)
                                 continue
                     shard_artifact = LocalModelArtifact(
                         id=self._shard_cache_key(artifact, shard),
@@ -1702,14 +1727,14 @@ class LocalModelManager:
                         _shard_total: int | None,
                         offset: int = completed_bytes,
                     ) -> None:
-                        progress(offset + shard_downloaded, total_bytes)
+                        progress(min(offset + shard_downloaded, total_bytes), total_bytes)
 
                     self._download_hugging_face_artifact(
                         shard_artifact,
                         shard_partial,
                         shard_progress,
                     )
-                    if self._cancel_events.setdefault(artifact.id, threading.Event()).is_set():
+                    if cancel.is_set():
                         raise ModelDownloadCancelledError("Model download was cancelled")
                     try:
                         actual_sha256 = verify_shard_file(shard, shard_partial)
@@ -1718,10 +1743,12 @@ class LocalModelManager:
                         raise
                     verified_shards.append((shard, shard_partial, actual_sha256))
                     completed_bytes += shard.size_bytes
-                    progress(completed_bytes, total_bytes)
-                download_complete = True
+                    staged_bytes = min(
+                        max(completed_bytes, self._payload_size(temporary)),
+                        total_bytes,
+                    )
+                    progress(staged_bytes, total_bytes)
 
-            all_shards_verified = True
             expected_filenames = {shard.filename for shard in shards}
             for entry in list(temporary.iterdir()):
                 if entry.name not in expected_filenames:
@@ -1731,6 +1758,8 @@ class LocalModelManager:
                         entry.unlink(missing_ok=True)
 
             with self._lock:
+                if cancel.is_set():
+                    raise ModelDownloadCancelledError("Model download was cancelled")
                 target.parent.parent.mkdir(parents=True, exist_ok=True)
                 if target.parent.exists():
                     shutil.rmtree(target.parent)
@@ -1770,8 +1799,6 @@ class LocalModelManager:
                     path=None,
                 )
                 self._save_index_locked()
-            if download_complete and not all_shards_verified:
-                shutil.rmtree(temporary, ignore_errors=True)
             raise
 
     def _verify_existing_encoder(self, artifact: LocalModelArtifact, target: Path) -> Path:

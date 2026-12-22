@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.services import local_models
 from app.services.local_models import (
     CURATED_LOCAL_ARTIFACTS,
     DOWNLOAD_DISK_RESERVE_BYTES,
@@ -1427,3 +1428,139 @@ def test_sharded_gguf_failed_promotion_preserves_verified_shards_for_retry(
     assert installed_path.read_bytes() == shard1
     assert (installed_path.parent / artifact.shards[1].filename).read_bytes() == shard2
     assert manager.status(artifact.id)["status"] == "installed"
+
+
+def test_sharded_gguf_reconciliation_avoids_hashing_under_lock_while_require_verifies(
+    tmp_path: Path, managers, monkeypatch
+):
+    shard1 = b"GGUF" + b"good-shard-one!!"
+    shard2 = b"GGUF" + b"good-shard-two!!"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    target = manager._artifact_path(artifact)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(shard1)
+    # Same length and valid GGUF header, but corrupted payload bytes.
+    (target.parent / artifact.shards[1].filename).write_bytes(b"GGUF" + b"bad!-shard-two!!")
+
+    hash_calls: list[Path] = []
+    real_sha256 = local_models._sha256_file
+
+    def counting_sha256(path: Path) -> str:
+        hash_calls.append(path)
+        return real_sha256(path)
+
+    monkeypatch.setattr("app.services.local_models._sha256_file", counting_sha256)
+
+    assert manager.status(artifact.id)["status"] == "installed"
+    assert hash_calls == []
+
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        manager.require_installed(artifact.id)
+    assert len(hash_calls) == 2
+
+
+def test_sharded_gguf_resume_caches_shard_hashes_and_keeps_progress_monotonic(
+    tmp_path: Path, managers, monkeypatch
+):
+    shard1 = b"GGUF" + b"cached-shard-one"
+    shard2 = b"GGUF" + b"partial-shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    staging = manager._partial_path(artifact)
+    staging.mkdir(parents=True, exist_ok=True)
+    shard1_partial = staging / artifact.shards[0].filename
+    shard2_partial = staging / artifact.shards[1].filename
+    shard1_partial.write_bytes(shard1)
+    shard2_partial.write_bytes(shard2[:8])
+
+    hash_counts: dict[str, int] = {}
+    real_sha256 = local_models._sha256_file
+
+    def counting_sha256(path: Path) -> str:
+        hash_counts[path.name] = hash_counts.get(path.name, 0) + 1
+        return real_sha256(path)
+
+    monkeypatch.setattr("app.services.local_models._sha256_file", counting_sha256)
+
+    progress_history: list[int] = []
+    orig_save = manager._save_index_locked
+
+    def capture_save() -> None:
+        state = manager._states.get(artifact.id)
+        if state and state.get("status") == "downloading":
+            progress_history.append(int(state["bytes_downloaded"]))
+        orig_save()
+
+    monkeypatch.setattr(manager, "_save_index_locked", capture_save)
+
+    attempts = {"count": 0}
+
+    def fake_hf_download(
+        shard_artifact: LocalModelArtifact,
+        destination: Path,
+        progress,
+    ) -> None:
+        assert shard_artifact.filename == artifact.shards[1].filename
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            progress(8, len(shard2))
+            raise RuntimeError("transient network drop")
+        destination.write_bytes(shard2)
+        progress(len(shard2), len(shard2))
+
+    monkeypatch.setattr(manager, "_download_hugging_face_artifact", fake_hf_download)
+
+    with pytest.raises(RuntimeError, match="transient network drop"):
+        manager.download_artifact(artifact.id)
+    assert hash_counts == {artifact.shards[0].filename: 1}
+    assert progress_history == sorted(progress_history)
+    assert min(progress_history) >= len(shard1) + 8
+
+    progress_history.clear()
+    installed_path = manager.download_artifact(artifact.id)
+    assert installed_path.read_bytes() == shard1
+    assert hash_counts[artifact.shards[0].filename] == 1
+    assert hash_counts[artifact.shards[1].filename] == 1
+    assert progress_history == sorted(progress_history)
+
+
+def test_sharded_gguf_custom_downloader_retains_verified_shards_on_corrupt_sibling(
+    tmp_path: Path, managers
+):
+    shard1 = b"GGUF" + b"good-custom-shard1"
+    shard2 = b"GGUF" + b"good-custom-shard2"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    def bad_second_shard(_artifact: LocalModelArtifact, dest: Path, _progress) -> None:
+        (dest / artifact.shards[0].filename).write_bytes(shard1)
+        (dest / artifact.shards[1].filename).write_bytes(b"GGUF" + b"bad!-custom-shard2")
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        downloader=bad_second_shard,
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        manager.download_artifact(artifact.id)
+
+    staging = manager._partial_path(artifact)
+    assert (staging / artifact.shards[0].filename).read_bytes() == shard1
+    assert not (staging / artifact.shards[1].filename).exists()
