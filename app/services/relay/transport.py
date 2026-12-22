@@ -239,7 +239,12 @@ class LoopbackPeerTransport(PeerTransport):
 
     @property
     def is_open(self) -> bool:
-        return self._open_event.is_set() and not self._closed and self._remote is not None
+        return (
+            self._open_event.is_set()
+            and not self._closed
+            and self._remote is not None
+            and not self._remote._closed
+        )
 
     @property
     def received_ice_candidates(self) -> list[dict[str, Any]]:
