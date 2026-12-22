@@ -1,6 +1,7 @@
 """Native, one-shot diffusion and video encoding. No model code or network server."""
 
 import hashlib
+import json
 import logging
 import os
 import platform
@@ -24,6 +25,8 @@ from app.services import video_loras
 from app.services.media_pins import PINS
 
 
+logger = logging.getLogger(__name__)
+
 MODELS = {
     "flux-klein-4b": ("image", "FLUX.2 Klein 4B", ("flux", "flux_vae", "qwen")),
     "wan-1.3b": ("video", "Wan 2.1 T2V 1.3B", ("wan", "wan_vae", "umt5")),
@@ -38,6 +41,9 @@ VIDEO_NEGATIVE = (
     "text, subtitles, watermark, painting, illustration, animation, worst quality, low quality, "
     "JPEG artifacts, distorted, blurry, disfigured, deformed, motionless, messy background, checkerboard, flicker"
 )
+_verified_lock = threading.Lock()
+_verified_cache: dict[tuple[str, str, str], tuple[int, int, int]] = {}
+_runtime_lock = threading.Lock()
 
 
 class Prompt(BaseModel):
@@ -169,12 +175,106 @@ def check(cancel: threading.Event) -> None:
 
 def verify(path: Path, key: str, cancel: threading.Event) -> None:
     digest = hashlib.sha256()
-    with path.open("rb") as f:
-        while block := f.read(CHUNK):
+    with path.open("rb") as handle:
+        while block := handle.read(CHUNK):
             check(cancel)
             digest.update(block)
     if digest.hexdigest() != PINS[key][2]:
         raise ValueError("Component verification failed. Repair the model in Settings.")
+
+
+def _file_signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        if path.is_symlink():
+            return None
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+
+
+def _verified_manifest_path() -> Path:
+    return root() / "downloads" / ".verified.json"
+
+
+def _load_verified_manifest() -> dict[str, list[int]]:
+    manifest_path = _verified_manifest_path()
+    try:
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return {}
+        raw = json.loads(manifest_path.read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries: dict[str, list[int]] = {}
+    for entry_key, entry_val in raw.items():
+        if (
+            isinstance(entry_key, str)
+            and isinstance(entry_val, list)
+            and len(entry_val) == 3
+            and all(isinstance(part, int) for part in entry_val)
+        ):
+            entries[entry_key] = entry_val
+    return entries
+
+
+def _save_verified_manifest(entries: dict[str, list[int]]) -> None:
+    manifest_path = _verified_manifest_path()
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = manifest_path.with_suffix(".json.tmp")
+    try:
+        tmp_path.write_text(json.dumps(entries, sort_keys=True), encoding="utf8")
+        tmp_path.replace(manifest_path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _record_verified(path: Path, key: str) -> None:
+    signature = _file_signature(path)
+    expected_size, expected_digest = PINS[key][1], PINS[key][2]
+    if signature is None or signature[0] != expected_size:
+        return
+    cache_key = (str(path), key, expected_digest)
+    with _verified_lock:
+        _verified_cache[cache_key] = signature
+        if path.parent == root() / "downloads":
+            manifest = _load_verified_manifest()
+            manifest[f"{key}:{expected_digest}"] = list(signature)
+            _save_verified_manifest(manifest)
+
+
+def invalidate_verified(key: str) -> None:
+    expected_digest = PINS[key][2]
+    target = component(key)
+    with _verified_lock:
+        _verified_cache.pop((str(target), key, expected_digest), None)
+        manifest = _load_verified_manifest()
+        manifest_key = f"{key}:{expected_digest}"
+        if manifest_key in manifest:
+            manifest.pop(manifest_key, None)
+            _save_verified_manifest(manifest)
+
+
+def ensure_verified(path: Path, key: str, cancel: threading.Event) -> None:
+    """Verify a pinned component, skipping full SHA-256 hashing when its file signature is unchanged."""
+    check(cancel)
+    signature = _file_signature(path)
+    expected_size, expected_digest = PINS[key][1], PINS[key][2]
+    if signature is not None and signature[0] == expected_size:
+        cache_key = (str(path), key, expected_digest)
+        with _verified_lock:
+            cached = _verified_cache.get(cache_key)
+            if cached == signature:
+                return
+            if path.parent == root() / "downloads":
+                manifest = _load_verified_manifest()
+                persisted = manifest.get(f"{key}:{expected_digest}")
+                if persisted is not None and tuple(persisted) == signature:
+                    _verified_cache[cache_key] = signature
+                    return
+    verify(path, key, cancel)
+    _record_verified(path, key)
 
 
 def download(key: str, cancel: threading.Event, progress: Callable[[int], None]) -> None:
@@ -184,39 +284,109 @@ def download(key: str, cancel: threading.Event, progress: Callable[[int], None])
     if dest.exists():
         try:
             verify(dest, key, cancel)
+            _record_verified(dest, key)
             progress(size)
             return
         except ValueError:
+            invalidate_verified(key)
             dest.unlink()
     part = dest.with_suffix(".part")
     offset = part.stat().st_size if part.exists() else 0
+    if offset > size:
+        part.unlink(missing_ok=True)
+        offset = 0
+    elif offset == size:
+        try:
+            verify(part, key, cancel)
+            part.replace(dest)
+            _record_verified(dest, key)
+            progress(size)
+            return
+        except ValueError:
+            part.unlink(missing_ok=True)
+            offset = 0
     if offset < size:
+        headers = {"Accept-Encoding": "identity"}
+        if offset > 0:
+            headers["Range"] = f"bytes={offset}-"
         with httpx.stream(
             "GET",
             url,
-            headers={"Range": f"bytes={offset}-", "Accept-Encoding": "identity"},
+            headers=headers,
             follow_redirects=True,
             timeout=60,
         ) as response:
             response.raise_for_status()
             if response.status_code == 200:
                 offset = 0
-            elif response.headers.get("content-range") != f"bytes {offset}-{size-1}/{size}":
+            elif (
+                offset == 0
+                or response.headers.get("content-range") != f"bytes {offset}-{size-1}/{size}"
+            ):
                 raise ValueError("Invalid download range")
-            with part.open("ab" if offset else "wb") as f:
+            if offset > 0:
+                progress(offset)
+            with part.open("ab" if offset else "wb") as handle:
                 for block in response.iter_bytes(CHUNK):
                     check(cancel)
                     offset += len(block)
                     if offset > size:
                         raise ValueError("Unexpected download size")
-                    f.write(block)
+                    handle.write(block)
                     progress(offset)
+    if offset < size:
+        raise ValueError("Incomplete download")
     try:
         verify(part, key, cancel)
     except ValueError:
-        part.unlink()
+        part.unlink(missing_ok=True)
         raise
     part.replace(dest)
+    _record_verified(dest, key)
+
+
+def _file_sha256(path: Path, cancel: threading.Event) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while block := handle.read(CHUNK):
+            check(cancel)
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _extract_member(
+    archive: zipfile.ZipFile,
+    item: zipfile.ZipInfo,
+    dest: Path,
+    cancel: threading.Event,
+) -> None:
+    """Extract an archive member safely without failing on duplicate filenames across archives."""
+    fd, raw_tmp = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.")
+    tmp_path = Path(raw_tmp)
+    digest = hashlib.sha256()
+    written = 0
+    try:
+        with os.fdopen(fd, "wb") as target, archive.open(item) as src:
+            while block := src.read(CHUNK):
+                check(cancel)
+                target.write(block)
+                digest.update(block)
+                written += len(block)
+        if dest.exists() or dest.is_symlink():
+            if dest.is_symlink() or dest.is_dir():
+                raise ValueError("Invalid archive extraction target")
+            if (
+                dest.stat().st_size == written
+                and _file_sha256(dest, cancel) == digest.hexdigest()
+            ):
+                tmp_path.unlink(missing_ok=True)
+                return
+            logger.warning("Overwriting duplicate runtime archive entry %s", dest.name)
+        tmp_path.chmod(0o700)
+        tmp_path.replace(dest)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def unpack(folder: Path, cancel: threading.Event) -> None:
@@ -224,9 +394,12 @@ def unpack(folder: Path, cancel: threading.Event) -> None:
     for key in RUNTIME:
         source = component(key)
         verify(source, key, cancel)
+        _record_verified(source, key)
         with zipfile.ZipFile(source) as archive:
             for item in archive.infolist():
                 check(cancel)
+                if item.is_dir():
+                    continue
                 name = Path(item.filename).name
                 if key.endswith("_ffmpeg"):
                     if not item.filename.startswith("imageio_ffmpeg/binaries/ffmpeg-"):
@@ -238,12 +411,112 @@ def unpack(folder: Path, cancel: threading.Event) -> None:
                     or ".so" in name
                 ):
                     continue
-                if item.is_dir() or not name or name in (".", "..") or ":" in name:
+                if not name or name in (".", "..") or ":" in name:
                     raise ValueError("Invalid archive entry")
-                dest = folder / name
-                with archive.open(item) as src, dest.open("xb") as target:
-                    shutil.copyfileobj(src, target, CHUNK)
-                dest.chmod(0o700)
+                _extract_member(archive, item, folder / name, cancel)
+
+
+def _runtime_pins() -> dict[str, str]:
+    return {key: PINS[key][2] for key in RUNTIME}
+
+
+def _runtime_cache_key() -> str:
+    joined = ":".join(f"{key}={PINS[key][2]}" for key in RUNTIME)
+    digest = hashlib.sha256(f"{VERSION}:{SYSTEM}:{joined}".encode()).hexdigest()[:16]
+    return f"{VERSION}-{digest}"
+
+
+def _is_runtime_cache_valid(runtime_dir: Path, cancel: threading.Event) -> bool:
+    if runtime_dir.is_symlink() or not runtime_dir.is_dir():
+        return False
+    marker_path = runtime_dir / ".ready.json"
+    if marker_path.is_symlink() or not marker_path.is_file():
+        return False
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(marker, dict) or marker.get("pins") != _runtime_pins():
+        return False
+    files = marker.get("files")
+    source_signatures = marker.get("source_signatures")
+    if not isinstance(files, dict) or not files or not isinstance(source_signatures, dict):
+        return False
+    for filename, expected_size in files.items():
+        if not isinstance(filename, str) or not isinstance(expected_size, int):
+            return False
+        target = runtime_dir / filename
+        if target.is_symlink() or not target.is_file():
+            return False
+        try:
+            if target.stat().st_size != expected_size:
+                return False
+        except OSError:
+            return False
+    for key in RUNTIME:
+        expected_sig = source_signatures.get(key)
+        current_sig = _file_signature(component(key))
+        if (
+            current_sig is None
+            or not isinstance(expected_sig, list)
+            or len(expected_sig) != 3
+            or tuple(expected_sig) != current_sig
+        ):
+            return False
+        ensure_verified(component(key), key, cancel)
+    return True
+
+
+def ensure_runtime(cancel: threading.Event) -> Path:
+    """Return a cached private runtime directory, unpacking pinned archives only on cache miss."""
+    with _runtime_lock:
+        runtime_root = root() / "runtime"
+        runtime_dir = runtime_root / _runtime_cache_key()
+        if _is_runtime_cache_valid(runtime_dir, cancel):
+            return runtime_dir
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(dir=runtime_root, prefix=".staging-"))
+        staging.chmod(0o700)
+        try:
+            unpack(staging, cancel)
+            extracted_files = {
+                entry.name: entry.stat().st_size
+                for entry in staging.iterdir()
+                if entry.is_file() and not entry.is_symlink()
+            }
+            source_signatures: dict[str, list[int]] = {}
+            for key in RUNTIME:
+                sig = _file_signature(component(key))
+                if sig is not None:
+                    source_signatures[key] = list(sig)
+            if extracted_files and len(source_signatures) == len(RUNTIME):
+                (staging / ".ready.json").write_text(
+                    json.dumps(
+                        {
+                            "pins": _runtime_pins(),
+                            "files": extracted_files,
+                            "source_signatures": source_signatures,
+                        },
+                        sort_keys=True,
+                    ),
+                    encoding="utf8",
+                )
+            if runtime_dir.is_symlink():
+                runtime_dir.unlink()
+            elif runtime_dir.exists():
+                shutil.rmtree(runtime_dir)
+            staging.replace(runtime_dir)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        for sibling in runtime_root.iterdir():
+            if sibling.name == runtime_dir.name or sibling.name.startswith(".staging-"):
+                continue
+            if sibling.is_symlink() or sibling.is_file():
+                sibling.unlink(missing_ok=True)
+            elif sibling.is_dir():
+                shutil.rmtree(sibling, ignore_errors=True)
+        return runtime_dir
 
 
 def worker_environment(folder: Path) -> dict[str, str]:
@@ -256,6 +529,8 @@ def worker_environment(folder: Path) -> dict[str, str]:
     }
     if SYSTEM == "linux":
         env["LD_LIBRARY_PATH"] = str(folder)
+    elif SYSTEM == "darwin":
+        env["GGML_METAL_PATH_RESOURCES"] = str(folder)
     return env
 
 
@@ -282,7 +557,7 @@ def has_text_headroom() -> bool:
             timeout=4,
             check=True,
         )
-        devices = result.stdout.splitlines()
+        devices = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         return len(devices) == 1 and int(devices[0]) >= 16 * 1024
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
@@ -319,11 +594,9 @@ def device(folder: Path) -> str:
 
 
 def check_runtime(cancel: threading.Event) -> None:
-    with tempfile.TemporaryDirectory(dir=root()) as tmp:
-        folder = Path(tmp)
-        unpack(folder, cancel)
-        check(cancel)
-        device(folder)
+    runtime_dir = ensure_runtime(cancel)
+    check(cancel)
+    device(runtime_dir)
 
 
 # A report consists of one short diagnostic and a staged file path.
@@ -386,15 +659,23 @@ def _pipe_available(fd: int) -> int:
     return pending[0]
 
 
-def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int) -> None:
+def execute(
+    folder: Path,
+    args: list[str],
+    cancel: threading.Event,
+    timeout: int,
+    *,
+    runtime_dir: Path | None = None,
+) -> None:
     check(cancel)
+    binary_dir = runtime_dir or folder
     report = None
     if args[0] == "sd-cli" and "--lora-model-dir" in args:
         report = _AdapterReport({p.name for p in folder.glob("adapter*.safetensors")})
     with subprocess.Popen(
-        [str(folder / (args[0] + EXE)), *args[1:]],
+        [str(binary_dir / (args[0] + EXE)), *args[1:]],
         cwd=folder,
-        env=worker_environment(folder),
+        env=worker_environment(binary_dir),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if report else subprocess.DEVNULL,
         stderr=subprocess.STDOUT if report else subprocess.DEVNULL,
@@ -428,9 +709,7 @@ def execute(folder: Path, args: list[str], cancel: threading.Event, timeout: int
                 process.kill()
                 process.wait()
         if process.returncode:
-            logging.getLogger(__name__).error(
-                "Native media command %s exited with code %d", args[0], process.returncode
-            )
+            logger.error("Native media command %s exited with code %d", args[0], process.returncode)
             raise RuntimeError(
                 f"{args[0]} failed ({process.returncode}). Check GPU memory and drivers."
             )
@@ -458,20 +737,20 @@ def render(
         raise ValueError("Free at least 5 GB for native generation.")
     video = spec["kind"] == "video"
     width, height = spec["size"].split("x")
+    runtime_dir = ensure_runtime(cancel)
+    backend = device(runtime_dir)
+    weights, vae, encoder = MODELS[model][2]
+    for component_key in (weights, vae, encoder):
+        ensure_verified(component(component_key), component_key, cancel)
     with tempfile.TemporaryDirectory(dir=root()) as tmp:
-        folder = Path(tmp)
-        unpack(folder, cancel)
-        backend = device(folder)
-        weights, vae, encoder = MODELS[model][2]
-        for k in (weights, vae, encoder):
-            verify(component(k), k, cancel)
+        work_dir = Path(tmp)
         prompt = spec["prompt"]
         if spec.get("loras"):
             if workspace is None:
                 raise ValueError("Missing local workspace")
             stack = video_loras.Stack(loras=spec["loras"])
-            prompt += " " + video_loras.stage(workspace, model, stack, folder, cancel)
-        (folder / "prompt.txt").write_text(prompt, encoding="utf8")
+            prompt += " " + video_loras.stage(workspace, model, stack, work_dir, cancel)
+        (work_dir / "prompt.txt").write_text(prompt, encoding="utf8")
         args = [
             "sd-cli",
             "--backend",
@@ -528,19 +807,19 @@ def render(
                     ]
                 )
             if spec["negative_prompt"]:
-                (folder / "negative.txt").write_text(spec["negative_prompt"], encoding="utf8")
+                (work_dir / "negative.txt").write_text(spec["negative_prompt"], encoding="utf8")
                 args.extend(["--negative-prompt-file", "negative.txt"])
         else:
             args.extend(["--offload-to-cpu", "--vae-tiling", "--attn-type", "flash"])
         stage("generating")
-        execute(folder, args, cancel, 3600)
+        execute(work_dir, args, cancel, 3600, runtime_dir=runtime_dir)
         stage("encoding")
         output.mkdir(mode=0o700)
         if video:
-            if len(list(folder.glob("frame_*.png"))) != spec["seconds"] * 16 + 1:
+            if len(list(work_dir.glob("frame_*.png"))) != spec["seconds"] * 16 + 1:
                 raise ValueError("Incomplete video frames")
             execute(
-                folder,
+                work_dir,
                 [
                     "ffmpeg",
                     "-v",
@@ -573,13 +852,14 @@ def render(
                 ],
                 cancel,
                 600,
+                runtime_dir=runtime_dir,
             )
-            source = sorted(folder.glob("frame_*.png"))[0]
+            source = sorted(work_dir.glob("frame_*.png"))[0]
         else:
             source = output / "image.png"
-            (folder / "image.png").replace(source)
+            (work_dir / "image.png").replace(source)
         execute(
-            folder,
+            work_dir,
             [
                 "ffmpeg",
                 "-v",
@@ -595,4 +875,5 @@ def render(
             ],
             cancel,
             60,
+            runtime_dir=runtime_dir,
         )

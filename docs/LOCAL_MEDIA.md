@@ -31,7 +31,7 @@ A local chat model can see compatible names and IDs through `video.generate_loca
 
 ## Native runtime
 
-Geist verifies SHA-256 digests from `app/services/media_pins.py` before using the downloaded components. It extracts a private stable-diffusion.cpp CLI and FFmpeg for each job. The media worker uses argument arrays, temporary prompt files and a restricted environment. It does not start a generation server.
+Geist verifies SHA-256 digests from `app/services/media_pins.py` before using the downloaded components and caches the verified file signatures and private stable-diffusion.cpp CLI / FFmpeg runtime under the media directory. Each render runs in a fresh temporary working directory using argument arrays, temporary prompt files and a restricted environment. It does not start a generation server.
 
 The three targets are Windows x64 with NVIDIA CUDA 12, Linux x64 with NVIDIA Vulkan (Ubuntu 24.04 build), and Apple Silicon with Metal. The runtime checks for a matching device before downloading weights and again before rendering. A working CUDA installation alone is insufficient for the Linux build. A CPU-only WSL Vulkan environment cannot run the supported generation path.
 
