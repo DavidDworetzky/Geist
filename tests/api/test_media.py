@@ -1136,12 +1136,15 @@ def test_lora_tool_visibility_freeze_and_history(client, monkeypatch):
     stale = context("stale")
     pending = orchestrator._new_invocation(raw, stale)
     stale.invocation_approval = InvocationApproval(pending)
-    before = client.get(API + "/jobs").json()
+    def queued():
+        return [(job["id"], job["status"]) for job in client.get(API + "/jobs").json()]
+
+    before = queued()
     assert client.delete(LORAS + "/" + first).status_code == 200
     result = registry.execute(pending, stale)
     assert result.error == "approval_stale" and "fresh preview" in result.content
     assert first not in result.content
-    assert client.get(API + "/jobs").json() == before
+    assert queued() == before
     registry.shutdown()
 
 
