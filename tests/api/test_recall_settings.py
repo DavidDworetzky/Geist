@@ -229,6 +229,59 @@ def test_rejects_shared_phrases_with_different_subjects(query, message):
     assert not semantic_recall.near_miss(query, "A completely different paraphrase")
 
 
+@pytest.mark.parametrize(
+    "query,message",
+    [
+        ("how do we back up the database", "We back up our database every night to the NAS."),
+        (
+            "when is the team offsite in spring",
+            "The team offsite is scheduled for the spring retreat at the lake.",
+        ),
+        (
+            "what did we decide about the backups for our servers",
+            "We decided the server backup runs hourly.",
+        ),
+        ("move standup to the afternoon", "The standup moved to the afternoon."),
+    ],
+)
+def test_keeps_paraphrases_that_share_only_function_words(query, message):
+    assert not semantic_recall.near_miss(query, message)
+
+
+@pytest.mark.parametrize(
+    "singular,plural",
+    [
+        ("process", "processes"),
+        ("business", "businesses"),
+        ("class", "classes"),
+        ("address", "addresses"),
+        ("box", "boxes"),
+        ("watch", "watches"),
+        ("crash", "crashes"),
+        ("quiz", "quizes"),
+        ("invoice", "invoices"),
+        ("release", "releases"),
+    ],
+)
+def test_stem_aligns_sibilant_plurals(singular, plural):
+    assert semantic_recall._stem(singular) == semantic_recall._stem(plural)
+
+
+def test_near_miss_handles_sibilant_plurals():
+    assert semantic_recall.near_miss(
+        "update billing processes for enterprise",
+        "Update onboarding process for enterprise.",
+    )
+    assert semantic_recall.near_miss(
+        "audit business class fares",
+        "Audit economy classes fares.",
+    )
+    assert not semantic_recall.near_miss(
+        "review process for small business",
+        "Review processes for small businesses.",
+    )
+
+
 def test_real_manager_with_synthetic_local_download(workspace_client, tmp_path, monkeypatch):
     import hashlib
     from pathlib import Path

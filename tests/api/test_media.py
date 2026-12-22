@@ -367,12 +367,16 @@ def test_device_selection(tmp_path, monkeypatch, system, devices, expected):
 @pytest.mark.parametrize("model", ["flux-klein-4b", "wan-1.3b"])
 def test_curated_native_command(tmp_path, monkeypatch, model):
     commands = []
+    runtime_dirs = []
     spec = native.recipe(model, native.Options(prompt="A private prompt", seed=0), 11)
 
-    def record(folder, args, cancel, timeout):
+    def record(folder, args, cancel, timeout, *, runtime_dir=None):
         commands.append(args)
+        runtime_dirs.append(runtime_dir)
+        assert runtime_dir is not None and runtime_dir != folder
         if args[0] == "sd-cli":
             assert (folder / "prompt.txt").read_text() == spec["prompt"]
+            assert not (runtime_dir / "prompt.txt").exists()
             if model == "wan-1.3b":
                 assert (folder / "negative.txt").read_text() == spec["negative_prompt"]
                 for frame in range(81):
@@ -820,6 +824,75 @@ def test_remote_operator_cannot_inherit_private_stack(client, monkeypatch):
     assert client.post(API + "/jobs", json=body).status_code == 422
 
 
+def test_gallery_list_scrubs_private_stacks_for_remote_operators(client, monkeypatch):
+    from app.security.operator import OperatorCapability, OperatorPrincipal, get_operator_principal
+
+    identifier = add_adapter(client)
+    stack = [{"id": identifier, "weight": 0.5}]
+    monkeypatch.setattr(native, "render", fake_render)
+    body = {"model": video_loras.MODEL, "request_id": "gallery-video-1", "prompt": "Lake"}
+    job = client.post(API + "/jobs", json={**body, "loras": stack}).json()
+    wait_for(client, job["id"], "succeeded")
+    [local] = client.get(API + "/jobs").json()
+    assert local["recipe"]["loras"] == stack
+    assert local["lora_names"] == {identifier: "Private style 0"}
+    principal = OperatorPrincipal(
+        "remote", "remote", 1, False, frozenset({OperatorCapability.WORKSPACE_READ})
+    )
+    with monkeypatch.context() as patch:
+        patch.setitem(client.app.dependency_overrides, get_operator_principal, lambda: principal)
+        [remote] = client.get(API + "/jobs").json()
+        detail = client.get(API + "/jobs/" + job["id"]).json()
+    for row in (remote, detail):
+        assert row["private_loras"] is True
+        assert "loras" not in row["recipe"] and "lora_names" not in row
+        assert identifier not in json.dumps(row)
+
+
+def test_lora_render_stages_adapters_beside_cached_runtime(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    adapter = {"id": "a" * 64, "weight": 0.5}
+    spec = native.recipe(
+        video_loras.MODEL,
+        native.WanOptions(prompt="A private prompt", seed=0, loras=[adapter]),
+        11,
+    )
+    staged: list[tuple[int, Path]] = []
+    launched = []
+
+    def stage(workspace, model, stack, folder, cancel):
+        staged.append((workspace, folder))
+        (folder / "adapter0.safetensors").write_bytes(b"adapter")
+        return "<lora:adapter0.safetensors:0.50000000>"
+
+    def record(folder, args, cancel, timeout, *, runtime_dir=None):
+        launched.append(args[0])
+        assert runtime_dir == runtime
+        if args[0] == "sd-cli":
+            assert args[args.index("--lora-model-dir") + 1] == "."
+            assert (folder / "adapter0.safetensors").is_file()
+            assert not list(runtime.glob("adapter*"))
+            prompt = (folder / "prompt.txt").read_text()
+            assert prompt == spec["prompt"] + " <lora:adapter0.safetensors:0.50000000>"
+            for frame in range(81):
+                (folder / f"frame_{frame:03}.png").touch()
+
+    monkeypatch.setattr(native, "root", lambda: tmp_path)
+    monkeypatch.setattr(native.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+    monkeypatch.setattr(native, "ensure_runtime", lambda cancel: runtime)
+    monkeypatch.setattr(native, "ensure_verified", lambda *_: None)
+    monkeypatch.setattr(native, "device", lambda folder: "cuda0")
+    monkeypatch.setattr(native, "execute", record)
+    monkeypatch.setattr(video_loras, "stage", stage)
+    with pytest.raises(ValueError, match="workspace"):
+        native.render(spec, tmp_path / "missing", threading.Event(), lambda _: None)
+    native.render(spec, tmp_path / "out", threading.Event(), lambda _: None, workspace=7)
+    assert [workspace for workspace, _ in staged] == [7]
+    assert staged[0][1] != runtime and not staged[0][1].exists()
+    assert launched == ["sd-cli", "ffmpeg", "ffmpeg"]
+
+
 def test_default_stack_and_direct_overrides(client, monkeypatch):
     first, second = add_adapter(client), add_adapter(client, 1)
     stack = [{"id": first, "weight": 0.6}, {"id": second, "weight": -0.3}]
@@ -1063,12 +1136,15 @@ def test_lora_tool_visibility_freeze_and_history(client, monkeypatch):
     stale = context("stale")
     pending = orchestrator._new_invocation(raw, stale)
     stale.invocation_approval = InvocationApproval(pending)
-    before = client.get(API + "/jobs").json()
+    def queued():
+        return [(job["id"], job["status"]) for job in client.get(API + "/jobs").json()]
+
+    before = queued()
     assert client.delete(LORAS + "/" + first).status_code == 200
     result = registry.execute(pending, stale)
     assert result.error == "approval_stale" and "fresh preview" in result.content
     assert first not in result.content
-    assert client.get(API + "/jobs").json() == before
+    assert queued() == before
     registry.shutdown()
 
 
@@ -1081,3 +1157,373 @@ def test_component_verification_and_cancel(tmp_path):
     stop.set()
     with pytest.raises(InterruptedError):
         native.verify(path, "flux", stop)
+
+
+def test_gallery_list_includes_recipe(client, monkeypatch):
+    monkeypatch.setattr(native, "render", fake_render)
+    payload = {"request_id": "gallery-123", "model": "flux-klein-4b", "prompt": "Harbor", "seed": 7}
+    job_id = client.post(API + "/jobs", json=payload).json()["id"]
+    wait_for(client, job_id, "succeeded")
+    rows = client.get(API + "/jobs").json()
+    assert len(rows) == 1
+    assert rows[0]["id"] == job_id
+    assert rows[0]["recipe"]["prompt"] == "Harbor"
+    assert rows[0]["recipe"]["seed"] == 7
+
+
+def test_delete_job_blocks_cancelling_worker_and_restores_on_commit_failure(client, monkeypatch):
+    from sqlalchemy.orm import Session as SqlAlchemySession
+
+    monkeypatch.setattr(native, "render", fake_render)
+    job = client.post(
+        API + "/jobs",
+        json={"request_id": "delete-safe-1", "model": "flux-klein-4b", "prompt": "Cove"},
+    ).json()
+    job_id = job["id"]
+    wait_for(client, job_id, "succeeded")
+
+    monkeypatch.setitem(media._cancel, job_id, threading.Event())
+    assert client.delete(f"{API}/jobs/{job_id}").status_code == 409
+    assert (media.output(job_id) / "image.png").is_file()
+    monkeypatch.delitem(media._cancel, job_id)
+
+    original_commit = SqlAlchemySession.commit
+    failed_once = False
+
+    def fail_commit(session):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("Simulated commit failure")
+        return original_commit(session)
+
+    monkeypatch.setattr(SqlAlchemySession, "commit", fail_commit)
+    with pytest.raises(RuntimeError, match="Simulated commit failure"):
+        media.delete_job(1, job_id)
+    assert failed_once
+    assert (media.output(job_id) / "image.png").is_file()
+    assert client.get(f"{API}/jobs/{job_id}").status_code == 200
+
+    assert client.delete(f"{API}/jobs/{job_id}").status_code == 204
+    assert not media.output(job_id).exists()
+    assert not media.output(job_id).with_suffix(".deleting").exists()
+
+
+def test_recover_reconciles_pending_deleting_directories(client, monkeypatch):
+    monkeypatch.setattr(native, "render", fake_render)
+    job = client.post(
+        API + "/jobs",
+        json={"request_id": "recover-del-1", "model": "flux-klein-4b", "prompt": "Pine"},
+    ).json()
+    job_id = job["id"]
+    wait_for(client, job_id, "succeeded")
+    media.stop()
+
+    asset_dir = media.output(job_id)
+    pending_existing = asset_dir.with_suffix(".deleting")
+    asset_dir.rename(pending_existing)
+
+    orphan_deleting = media.output("b" * 32).with_suffix(".deleting")
+    orphan_deleting.mkdir(parents=True)
+    (orphan_deleting / "image.png").write_bytes(b"orphan")
+
+    media._recover()
+    assert (asset_dir / "image.png").is_file()
+    assert not pending_existing.exists()
+    assert not orphan_deleting.exists()
+
+
+def test_unpack_handles_duplicate_filenames_across_runtime_archives(tmp_path, monkeypatch):
+    import hashlib
+    import zipfile
+
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+
+    def build_zip(members: dict[str, bytes]) -> tuple[bytes, str]:
+        archive_path = tmp_path / f"tmp-{len(members)}-{next(iter(members)).replace('/', '_')}.zip"
+        with zipfile.ZipFile(archive_path, "w") as zf:
+            for member_name, data in members.items():
+                zf.writestr(member_name, data)
+        raw = archive_path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        (downloads / digest).write_bytes(raw)
+        return raw, digest
+
+    raw_main, digest_main = build_zip(
+        {
+            "bin/sd-cli": b"sd-binary",
+            "bin/shared.so.1": b"same-lib",
+            "bin/override.so.1": b"v1",
+        }
+    )
+    raw_extra, digest_extra = build_zip(
+        {
+            "lib/shared.so.1": b"same-lib",
+            "lib/override.so.1": b"v2",
+        }
+    )
+    raw_ffmpeg, digest_ffmpeg = build_zip({"imageio_ffmpeg/binaries/ffmpeg-linux64": b"ffmpeg-bin"})
+
+    monkeypatch.setattr(native, "root", lambda: tmp_path)
+    monkeypatch.setattr(native, "EXE", "")
+    monkeypatch.setattr(native, "RUNTIME", ("rt_main", "rt_extra", "rt_ffmpeg"))
+    monkeypatch.setattr(
+        native,
+        "PINS",
+        {
+            "rt_main": ("https://example/main.zip", len(raw_main), digest_main),
+            "rt_extra": ("https://example/extra.zip", len(raw_extra), digest_extra),
+            "rt_ffmpeg": ("https://example/ffmpeg.whl", len(raw_ffmpeg), digest_ffmpeg),
+        },
+    )
+
+    out_dir = tmp_path / "unpacked"
+    out_dir.mkdir()
+    native.unpack(out_dir, threading.Event())
+    assert (out_dir / "sd-cli").read_bytes() == b"sd-binary"
+    assert (out_dir / "ffmpeg").read_bytes() == b"ffmpeg-bin"
+    assert (out_dir / "shared.so.1").read_bytes() == b"same-lib"
+    assert (out_dir / "override.so.1").read_bytes() == b"v2"
+
+
+def test_render_reuses_cached_runtime_and_verified_weights(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import zipfile
+
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+
+    def write_pin(payload: bytes) -> tuple[str, int, str]:
+        digest = hashlib.sha256(payload).hexdigest()
+        (downloads / digest).write_bytes(payload)
+        return ("https://example/file", len(payload), digest)
+
+    def make_zip(members: dict[str, bytes]) -> bytes:
+        zip_path = tmp_path / f"zip-{hash(tuple(members))}.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for member_name, data in members.items():
+                zf.writestr(member_name, data)
+        return zip_path.read_bytes()
+
+    pins = {
+        "rt_sd": write_pin(make_zip({"sd-cli": b"sd-binary"})),
+        "rt_ffmpeg": write_pin(make_zip({"imageio_ffmpeg/binaries/ffmpeg-linux": b"ffmpeg-bin"})),
+        "flux": write_pin(b"flux-weights"),
+        "flux_vae": write_pin(b"vae-weights"),
+        "qwen": write_pin(b"qwen-weights"),
+    }
+    monkeypatch.setattr(native, "root", lambda: tmp_path)
+    monkeypatch.setattr(native, "EXE", "")
+    monkeypatch.setattr(native, "RUNTIME", ("rt_sd", "rt_ffmpeg"))
+    monkeypatch.setattr(native, "PINS", pins)
+    monkeypatch.setattr(native, "device", lambda _: "vulkan0")
+    monkeypatch.setattr(native.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+
+    unpack_calls = 0
+    verify_calls: list[str] = []
+    real_unpack = native.unpack
+    real_verify = native.verify
+
+    def counted_unpack(folder, cancel):
+        nonlocal unpack_calls
+        unpack_calls += 1
+        return real_unpack(folder, cancel)
+
+    def counted_verify(path, key, cancel):
+        verify_calls.append(key)
+        return real_verify(path, key, cancel)
+
+    def fake_exec(work_dir, args, cancel, timeout, *, runtime_dir=None):
+        assert runtime_dir is not None and (runtime_dir / "sd-cli").is_file()
+        if args[0] == "sd-cli":
+            (work_dir / "image.png").write_bytes(b"png")
+
+    monkeypatch.setattr(native, "unpack", counted_unpack)
+    monkeypatch.setattr(native, "verify", counted_verify)
+    monkeypatch.setattr(native, "execute", fake_exec)
+
+    spec = native.recipe("flux-klein-4b", native.Options(prompt="Fjord", seed=1), 1)
+    native.render(spec, tmp_path / "out-1", threading.Event(), lambda _: None)
+    assert unpack_calls == 1
+    assert sorted(verify_calls) == ["flux", "flux_vae", "qwen", "rt_ffmpeg", "rt_sd"]
+
+    verify_calls.clear()
+    native.render(spec, tmp_path / "out-2", threading.Event(), lambda _: None)
+    assert unpack_calls == 1
+    assert verify_calls == []
+
+    # Mutating a weight file must invalidate the signature cache and fail verification.
+    weight_path = native.component("flux")
+    prev_stat = weight_path.stat()
+    weight_path.write_bytes(b"corrupt-flux")
+    os.utime(weight_path, ns=(prev_stat.st_atime_ns, prev_stat.st_mtime_ns + 1_000_000))
+    with pytest.raises(ValueError, match="verification failed"):
+        native.render(spec, tmp_path / "out-3", threading.Event(), lambda _: None)
+    assert "flux" in verify_calls
+
+
+def test_ensure_runtime_preserves_in_use_sibling_until_released(tmp_path, monkeypatch):
+    import hashlib
+    import zipfile
+
+    downloads = tmp_path / "downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
+
+    def write_pin(content: bytes) -> tuple[str, int, str]:
+        digest = hashlib.sha256(content).hexdigest()
+        (downloads / digest).write_bytes(content)
+        return ("https://example/" + digest, len(content), digest)
+
+    def make_zip(members: dict[str, bytes]) -> bytes:
+        zip_path = tmp_path / f"zip-{hash(tuple(members))}.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for member_name, data in members.items():
+                zf.writestr(member_name, data)
+        return zip_path.read_bytes()
+
+    pins = {
+        "rt_sd": write_pin(make_zip({"sd-cli": b"sd-binary-v1"})),
+        "rt_ffmpeg": write_pin(make_zip({"imageio_ffmpeg/binaries/ffmpeg-linux": b"ffmpeg-v1"})),
+        "flux": write_pin(b"flux-weights"),
+        "flux_vae": write_pin(b"vae-weights"),
+        "qwen": write_pin(b"qwen-weights"),
+    }
+    monkeypatch.setattr(native, "root", lambda: tmp_path)
+    monkeypatch.setattr(native, "EXE", "")
+    monkeypatch.setattr(native, "RUNTIME", ("rt_sd", "rt_ffmpeg"))
+    monkeypatch.setattr(native, "PINS", pins)
+    monkeypatch.setattr(native, "device", lambda _: "vulkan0")
+    monkeypatch.setattr(native.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+
+    seen: dict[str, Path] = {}
+
+    def fake_exec(work_dir, args, cancel, timeout, *, runtime_dir=None):
+        assert runtime_dir is not None
+        if args[0] == "sd-cli":
+            seen["v1"] = runtime_dir
+            # Simulate a concurrent runtime version update while this render is in flight.
+            monkeypatch.setattr(native, "VERSION", native.VERSION + "-next")
+            seen["v2"] = native.ensure_runtime(cancel)
+            assert seen["v2"] != seen["v1"]
+            assert seen["v1"].is_dir() and (seen["v1"] / "sd-cli").is_file()
+            assert seen["v2"].is_dir() and (seen["v2"] / "sd-cli").is_file()
+            (work_dir / "image.png").write_bytes(b"png")
+
+    monkeypatch.setattr(native, "execute", fake_exec)
+
+    spec = native.recipe("flux-klein-4b", native.Options(prompt="Fjord", seed=1), 1)
+    native.render(spec, tmp_path / "out", threading.Event(), lambda _: None)
+    assert "v1" in seen and "v2" in seen
+    # Once the in-flight render releases v1, deferred cleanup removes the superseded directory.
+    assert not seen["v1"].exists()
+    assert seen["v2"].is_dir()
+
+
+def test_download_resets_oversized_and_corrupt_part_in_same_attempt(tmp_path, monkeypatch):
+    import contextlib
+    import hashlib
+
+    payload = b"0123456789abcdef"
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(native, "root", lambda: tmp_path)
+    monkeypatch.setattr(native, "PINS", {"sample": ("https://example/sample", len(payload), digest)})
+
+    seen_headers: list[dict[str, str]] = []
+
+    class FakeResponse:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_bytes(self, _chunk: int):
+            yield payload
+
+    @contextlib.contextmanager
+    def fake_stream(method, url, *, headers, follow_redirects, timeout):
+        seen_headers.append(dict(headers))
+        yield FakeResponse()
+
+    monkeypatch.setattr(native.httpx, "stream", fake_stream)
+
+    dest = native.component("sample")
+    part = dest.with_suffix(".part")
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(b"x" * (len(payload) + 10))
+
+    reported: list[int] = []
+    native.download("sample", threading.Event(), reported.append)
+    assert dest.read_bytes() == payload
+    assert not part.exists()
+    assert reported[-1] == len(payload)
+    assert "Range" not in seen_headers[0]
+
+    # Corrupt exact-size .part should also reset and download cleanly in the same attempt.
+    dest.unlink()
+    part.write_bytes(b"z" * len(payload))
+    native.download("sample", threading.Event(), reported.append)
+    assert dest.read_bytes() == payload
+    assert not part.exists()
+    assert len(seen_headers) == 2
+
+
+def test_media_migration_downgrade_and_reupgrade_sqlite(tmp_path):
+    import importlib
+
+    from alembic import command
+    from sqlalchemy import inspect, text
+
+    from app.database_upgrade import _alembic_config, upgrade_database
+    from app.models.database import database
+    from app.models.database.database import Base, Session, configure_database
+    from app.models.database.database_config import DatabaseConfig
+    from app.models.database.geist_user import GeistUser
+    from app.models.database.user_settings import UserSettings
+
+    original = database.DATABASE_CONFIG
+    engine = configure_database(
+        DatabaseConfig(provider="sqlite", database_url=f"sqlite:///{tmp_path / 'media-mig.sqlite3'}")
+    )
+    importlib.import_module("app.models.database")
+    Base.metadata.create_all(engine)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                GeistUser.__table__.insert().values(user_id=1, workspace_key="default")
+            )
+            connection.execute(
+                UserSettings.__table__.insert().values(
+                    user_id=1,
+                    default_local_model="preserved-model",
+                    image_model="flux-klein-4b",
+                    video_model="wan-1.3b",
+                )
+            )
+        config = _alembic_config()
+        command.stamp(config, "e4816b7a3c20")
+        command.downgrade(config, "b5d7f9a1c3e6")
+        with engine.connect() as connection:
+            inspector = inspect(connection)
+            assert not inspector.has_table("media_job")
+            columns = {col["name"] for col in inspector.get_columns("user_settings")}
+            assert "image_model" not in columns
+            assert "video_model" not in columns
+            assert (
+                connection.execute(
+                    text("SELECT default_local_model FROM user_settings WHERE user_id = 1")
+                ).scalar_one()
+                == "preserved-model"
+            )
+        upgrade_database()
+        with engine.connect() as connection:
+            inspector = inspect(connection)
+            assert inspector.has_table("media_job")
+            columns = {col["name"] for col in inspector.get_columns("user_settings")}
+            assert {"image_model", "video_model"}.issubset(columns)
+    finally:
+        Session.remove()
+        engine.dispose()
+        configure_database(original)

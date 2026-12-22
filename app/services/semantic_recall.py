@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import re
+from collections.abc import Callable
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from threading import Event, Lock
@@ -26,6 +27,20 @@ _PASSAGE_LIMIT = 4096
 _MIN_SCORE = 0.835
 _STRONG_SCORE = 0.85
 _NEGATIONS = {"not", "no", "never", "without", "except", "neither", "nor"}
+_SIBILANTS = ("s", "x", "z", "ch", "sh")
+# Function words carry no subject, action or qualifier for near_miss.
+_STOPWORDS = frozenset(
+    """
+    a about above after again against all am an and any are as at be been before being
+    below between both but by can could did do does doing down during each few for from
+    further had has have having he her here hers herself him himself his how i if in into
+    is it its itself just me might more most must my myself of off on once only or other
+    our ours ourselves out over own same shall she should so some such than that the their
+    theirs them themselves then there these they this those through to too under until up
+    very was we were what when where which while who whom why will with would you your
+    yours yourself yourselves
+    """.split()
+)
 _TABLE = table(
     "history_semantic",
     column("chat_id"),
@@ -68,12 +83,29 @@ def eligible(params: RecallParams) -> bool:
     )
 
 
+def _stem(word: str) -> str:
+    """Fold common English inflections so "decided" and "decide" share a term."""
+    if len(word) > 5 and word.endswith("ing"):
+        word = word[:-3]
+    elif len(word) > 4 and (
+        word.endswith("ed") or (word.endswith("es") and word[:-2].endswith(_SIBILANTS))
+    ):
+        word = word[:-2]
+    elif len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        word = word[:-1]
+    return word[:-1] if len(word) > 3 and word.endswith("e") else word
+
+
+def _content_words(text: str) -> set[str]:
+    return {_stem(word) for word in re.findall(r"\w+", text.casefold()) if word not in _STOPWORDS}
+
+
 def near_miss(query: str, excerpt: str) -> bool:
-    """High word overlap can hide a changed subject, action or qualifier."""
-    words = set(query.casefold().split())
-    shared = words.intersection(re.findall(r"\w+", excerpt.casefold()))
+    """High content-word overlap can hide a changed subject, action or qualifier."""
+    words = _content_words(query)
+    shared = words & _content_words(excerpt)
     # If most of the query was copied, require the remaining terms too.
-    return len(shared) >= 3 and len(words) / 2 < len(shared) < len(words)
+    return len(shared) >= 2 and len(words) / 2 < len(shared) < len(words)
 
 
 def close_encoder() -> None:
@@ -124,8 +156,14 @@ def select(
     params: RecallParams,
     covered: int,
     cancel: Event | None,
+    admissible: Callable[[Passage], bool] | None = None,
 ) -> tuple[Passage | None, bool]:
-    """Score independent of lexical negatives, within the same scoped page."""
+    """Score independent of lexical negatives, within the same scoped page.
+
+    ``admissible`` applies request filters, such as a date range, before the
+    winner and runner-up are chosen, so an out-of-range passage never hides an
+    in-range one.
+    """
     if not covered:
         return None, False
     if not enabled(rows.session.connection(), workspace):
@@ -151,6 +189,7 @@ def select(
     )
     partial = covered > _CHAT_LIMIT
     best: dict[str, Passage] = {}
+    rejected = False
     remaining = _PASSAGE_LIMIT
     for chat, generation, version, payload in query.yield_per(4):
         _check(cancel)
@@ -170,11 +209,22 @@ def select(
                 break
             remaining -= 1
             score = cosine_similarity(vector, values)
-            if source not in best or score > best[source].score:
-                best[source] = Passage(chat, source, turn, ROLES[role], start, end, score)
-                if len(best) > 2:
-                    del best[min(best, key=lambda k: best[k].score)]
+            if (source in best and score <= best[source].score) or (
+                source not in best
+                and len(best) == 2
+                and score <= min(p.score for p in best.values())
+            ):
+                continue
+            candidate = Passage(chat, source, turn, ROLES[role], start, end, score)
+            if admissible is not None and not admissible(candidate):
+                rejected = True
+                continue
+            best[source] = candidate
+            if len(best) > 2:
+                del best[min(best, key=lambda k: best[k].score)]
     top = sorted(best.values(), key=lambda p: p.score, reverse=True)
+    if rejected and len(top) < 2:
+        partial = True
     _check(cancel)
     if not top or top[0].score < _MIN_SCORE:
         return None, partial
@@ -230,6 +280,11 @@ def reference(
 def authentic(
     workspace: int, destination: int, run_id: str, params: RecallParams, ref: SemanticReference
 ) -> bool:
-    return params.match == "keywords" and hmac.compare_digest(
-        ref.signature, _signature(workspace, destination, run_id, params, ref)
-    )
+    """A locked storage key cannot vouch for a reference, so treat it as unverified."""
+    if params.match != "keywords":
+        return False
+    try:
+        expected = _signature(workspace, destination, run_id, params, ref)
+    except DecryptionError:
+        return False
+    return hmac.compare_digest(ref.signature, expected)

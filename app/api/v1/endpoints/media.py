@@ -1,7 +1,6 @@
 """Media files stay on the authenticated Geist origin, including range requests."""
 
 import errno
-import shutil
 from collections.abc import Callable, Coroutine
 from typing import Any, Literal
 
@@ -22,24 +21,33 @@ from app.services import media, video_loras
 from app.services import media_runtime as native
 
 
-_read = require_operator_capability(OperatorCapability.WORKSPACE_READ)
-_write = require_operator_capability(OperatorCapability.WORKSPACE_WRITE)
-_manage = require_operator_capability(OperatorCapability.SETTINGS_WRITE)
-router = APIRouter(dependencies=[Depends(_read)])
+_require_workspace_read = require_operator_capability(OperatorCapability.WORKSPACE_READ)
+_require_workspace_write = require_operator_capability(OperatorCapability.WORKSPACE_WRITE)
+_require_settings_write = require_operator_capability(OperatorCapability.SETTINGS_WRITE)
+router = APIRouter(dependencies=[Depends(_require_workspace_read)])
+
+_FORMAT_FILENAMES: dict[str, str] = {
+    "jpg": "poster.jpg",
+    "png": "image.png",
+    "mp4": "video.mp4",
+    "webm": "video.webm",
+}
 
 
-class Request(native.Options):
+class MediaGenerationRequest(native.Options):
     model: Literal["flux-klein-4b", "wan-1.3b"]
     request_id: str = Field(min_length=8, max_length=100)
     chat_id: int | None = Field(default=None, ge=1)
 
 
 @router.get("/models")
-def models():
+def list_media_models():
     return media.catalog()
 
 
-def local_manager(model: str, operator: OperatorPrincipal = Depends(_manage)) -> OperatorPrincipal:
+def local_manager(
+    model: str, operator: OperatorPrincipal = Depends(_require_settings_write)
+) -> OperatorPrincipal:
     if not operator.is_local_operator:
         raise HTTPException(403, "Only the local operator can manage LoRAs")
     if model != video_loras.MODEL:
@@ -180,10 +188,10 @@ def delete_adapter(
 
 
 @router.post("/models/{model}/{action}", status_code=202)
-def manage(
+def manage_media_model(
     model: str,
     action: Literal["install", "cancel", "remove"],
-    operator: OperatorPrincipal = Depends(_manage),
+    operator: OperatorPrincipal = Depends(_require_settings_write),
 ):
     if not operator.is_local_operator:
         raise HTTPException(403, "Only the local operator can manage media models")
@@ -199,7 +207,10 @@ def manage(
 
 
 @router.post("/jobs", status_code=202)
-def generate(body: Request, operator: OperatorPrincipal = Depends(_write)):
+def create_media_job(
+    body: MediaGenerationRequest,
+    operator: OperatorPrincipal = Depends(_require_workspace_write),
+):
     if body.loras and not operator.is_local_operator:
         raise HTTPException(403, "Only the local operator can select LoRAs")
     try:
@@ -218,73 +229,72 @@ def generate(body: Request, operator: OperatorPrincipal = Depends(_write)):
 
 
 @router.get("/jobs")
-def gallery(
+def list_media_jobs(
     kind: Literal["image", "video"] | None = None,
     offset: int = Query(0, ge=0),
-    operator: OperatorPrincipal = Depends(_read),
+    operator: OperatorPrincipal = Depends(_require_workspace_read),
 ):
     with SessionLocal() as db:
-        query = (
-            db.query(MediaJob)
-            .options(defer(MediaJob.recipe))
-            .filter_by(user_id=operator.workspace_id)
-        )
+        query = db.query(MediaJob).filter_by(user_id=operator.workspace_id)
         if kind:
             query = query.filter(
-                MediaJob.model.in_([k for k, v in native.MODELS.items() if v[0] == kind])
+                MediaJob.model.in_(
+                    [model_id for model_id, info in native.MODELS.items() if info[0] == kind]
+                )
             )
+        rows = query.order_by(MediaJob.created.desc(), MediaJob.id).offset(offset).limit(24)
         return [
-            media.public(row)
-            for row in query.order_by(MediaJob.created.desc(), MediaJob.id).offset(offset).limit(24)
+            media.public(row, detail=True, local=operator.is_local_operator) for row in rows
         ]
 
 
-def owned(db: Session, operator: OperatorPrincipal, job_id: str) -> MediaJob:
-    row = (
-        db.query(MediaJob)
-        .options(defer(MediaJob.recipe))
-        .filter_by(user_id=operator.workspace_id, id=job_id)
-        .first()
-    )
+def _get_owned_media_job(
+    db: Session,
+    operator: OperatorPrincipal,
+    job_id: str,
+    *,
+    include_recipe: bool = False,
+) -> MediaJob:
+    query = db.query(MediaJob)
+    if not include_recipe:
+        query = query.options(defer(MediaJob.recipe))
+    row = query.filter_by(user_id=operator.workspace_id, id=job_id).first()
     if not row:
         raise HTTPException(404, "Media not found")
     return row
 
 
 @router.get("/jobs/{job_id}")
-def detail(job_id: str, operator: OperatorPrincipal = Depends(_read)):
+def get_media_job(job_id: str, operator: OperatorPrincipal = Depends(_require_workspace_read)):
     with SessionLocal() as db:
         return media.public(
-            owned(db, operator, job_id), detail=True, local=operator.is_local_operator
+            _get_owned_media_job(db, operator, job_id, include_recipe=True),
+            detail=True,
+            local=operator.is_local_operator,
         )
 
 
 @router.post("/jobs/{job_id}/cancel")
-def cancel(job_id: str, operator: OperatorPrincipal = Depends(_write)):
+def cancel_media_job(job_id: str, operator: OperatorPrincipal = Depends(_require_workspace_write)):
     try:
         media.cancel(operator.workspace_id, job_id)
     except KeyError as exc:
         raise HTTPException(404, "Media not found") from exc
-    return detail(job_id, operator)
+    return get_media_job(job_id, operator)
 
 
 @router.get("/jobs/{job_id}/file/{format}")
-def file(
+def get_media_job_file(
     job_id: str,
     format: Literal["jpg", "png", "mp4", "webm"],
     download: bool = False,
-    operator: OperatorPrincipal = Depends(_read),
+    operator: OperatorPrincipal = Depends(_require_workspace_read),
 ):
     with SessionLocal() as db:
-        row = owned(db, operator, job_id)
+        row = _get_owned_media_job(db, operator, job_id)
         if row.status != "succeeded":
             raise HTTPException(404, "Media unavailable")
-        path = (
-            media.output(job_id)
-            / {"jpg": "poster.jpg", "png": "image.png", "mp4": "video.mp4", "webm": "video.webm"}[
-                format
-            ]
-        )
+        path = media.output(job_id) / _FORMAT_FILENAMES[format]
         if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
             raise HTTPException(404, "Rendition unavailable")
         return FileResponse(
@@ -299,16 +309,10 @@ def file(
 
 
 @router.delete("/jobs/{job_id}", status_code=204)
-def delete(job_id: str, operator: OperatorPrincipal = Depends(_write)):
-    with SessionLocal() as db:
-        row = owned(db, operator, job_id)
-        if row.status in media.PENDING:
-            raise HTTPException(409, "Cancel generation first")
-        path = media.output(job_id)
-        if path.exists():
-            try:
-                shutil.rmtree(path)
-            except OSError as exc:
-                raise HTTPException(409, "Close playback and retry deletion") from exc
-        db.delete(row)
-        db.commit()
+def delete_media_job(job_id: str, operator: OperatorPrincipal = Depends(_require_workspace_write)):
+    try:
+        media.delete_job(operator.workspace_id, job_id)
+    except KeyError as exc:
+        raise HTTPException(404, "Media not found") from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, str(exc)) from exc
