@@ -279,6 +279,39 @@ def _is_loopback_address(value: str) -> bool:
     )
 
 
+def build_relay_operator_principal(
+    *,
+    device_id: str,
+    target_node_id: str,
+    workspace_id: int,
+    capabilities: frozenset[OperatorCapability] = frozenset(
+        {OperatorCapability.WORKSPACE_READ, OperatorCapability.TOOLS_EXECUTE}
+    ),
+    expires_at: datetime | None = None,
+) -> OperatorPrincipal:
+    """Build a non-local OperatorPrincipal for an authenticated P2P relay peer.
+
+    Relay principals are never loopback, never local operators, and are never
+    granted ``TOOLS_MANAGE`` or ``SETTINGS_WRITE``.
+    """
+    allowed = capabilities - {
+        OperatorCapability.TOOLS_MANAGE,
+        OperatorCapability.SETTINGS_WRITE,
+    }
+    return OperatorPrincipal(
+        subject=f"device:{device_id}",
+        authentication_method="relay-device",
+        workspace_id=workspace_id,
+        is_loopback=False,
+        capabilities=allowed,
+        controller_node_id=device_id,
+        target_node_id=target_node_id,
+        audience=f"geist-node:{target_node_id}",
+        expires_at=expires_at,
+        credential_id=device_id,
+    )
+
+
 def _not_authenticated() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,

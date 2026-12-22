@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
+import secrets
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
@@ -28,6 +31,12 @@ class PendingToolApproval:
     can_grant: bool = False
     expires_at: float = field(
         default_factory=lambda: time.monotonic() + DEFAULT_APPROVAL_TIMEOUT_SECONDS
+    )
+    approval_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    approval_nonce: str = field(default_factory=lambda: secrets.token_urlsafe(16))
+    side_effect: str = "external_write"
+    expires_at_epoch: float = field(
+        default_factory=lambda: time.time() + DEFAULT_APPROVAL_TIMEOUT_SECONDS
     )
     denial_reason: str | None = None
     event: threading.Event = field(default_factory=threading.Event)
@@ -51,10 +60,12 @@ class ToolApprovalRegistry:
         arguments_fingerprint: str,
         definition_fingerprint: str,
         can_grant: bool = False,
+        side_effect: str = "external_write",
         timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
     ) -> PendingToolApproval:
         if not math.isfinite(timeout_seconds) or timeout_seconds < 0:
             raise ValueError("Approval timeout must be finite and non-negative")
+        clamped_timeout = max(0.0, timeout_seconds)
         pending = PendingToolApproval(
             run_id=run_id,
             call_id=call_id,
@@ -63,7 +74,9 @@ class ToolApprovalRegistry:
             arguments_fingerprint=arguments_fingerprint,
             definition_fingerprint=definition_fingerprint,
             can_grant=can_grant,
-            expires_at=time.monotonic() + max(0.0, timeout_seconds),
+            side_effect=side_effect,
+            expires_at=time.monotonic() + clamped_timeout,
+            expires_at_epoch=time.time() + clamped_timeout,
         )
         with self._lock:
             if (run_id, call_id) in self._pending:
@@ -73,6 +86,36 @@ class ToolApprovalRegistry:
             self._pending[(run_id, call_id)] = pending
         return pending
 
+    def get(
+        self,
+        run_id: str,
+        call_id: str,
+        *,
+        workspace_id: int | None = None,
+    ) -> PendingToolApproval | None:
+        with self._lock:
+            pending = self._pending.get((run_id, call_id))
+            if pending is None:
+                return None
+            if workspace_id is not None and pending.workspace_id != workspace_id:
+                return None
+            if time.monotonic() >= pending.expires_at:
+                self._settle(pending, "deny", "timeout")
+                return None
+            return pending
+
+    def pending_for_workspace(self, workspace_id: int) -> list[PendingToolApproval]:
+        now = time.monotonic()
+        active: list[PendingToolApproval] = []
+        with self._lock:
+            for pending in list(self._pending.values()):
+                if now >= pending.expires_at:
+                    self._settle(pending, "deny", "timeout")
+                    continue
+                if pending.workspace_id == workspace_id:
+                    active.append(pending)
+        return active
+
     def resolve(
         self,
         run_id: str,
@@ -80,9 +123,16 @@ class ToolApprovalRegistry:
         decision: ToolApprovalDecision,
         *,
         workspace_id: int,
+        expected_arguments_fingerprint: str | None = None,
+        expected_definition_fingerprint: str | None = None,
+        expected_approval_id: str | None = None,
+        expected_approval_nonce: str | None = None,
+        allow_standing: bool = True,
     ) -> bool:
         if decision not in {"approve", "session", "always", "deny"}:
             raise ValueError("Invalid tool approval decision")
+        if not allow_standing and decision in {"session", "always"}:
+            raise ValueError("Standing grants are not permitted for remote approvals")
         with self._lock:
             pending = self._pending.get((run_id, call_id))
             if pending is None or pending.workspace_id != workspace_id:
@@ -90,6 +140,22 @@ class ToolApprovalRegistry:
             if time.monotonic() >= pending.expires_at:
                 self._settle(pending, "deny", "timeout")
                 return False
+            if expected_approval_id is not None and not hmac.compare_digest(
+                pending.approval_id, expected_approval_id
+            ):
+                raise ValueError("Approval ID mismatch")
+            if expected_approval_nonce is not None and not hmac.compare_digest(
+                pending.approval_nonce, expected_approval_nonce
+            ):
+                raise ValueError("Approval nonce mismatch")
+            if expected_arguments_fingerprint is not None and not hmac.compare_digest(
+                pending.arguments_fingerprint, expected_arguments_fingerprint
+            ):
+                raise ValueError("Approval arguments fingerprint mismatch")
+            if expected_definition_fingerprint is not None and not hmac.compare_digest(
+                pending.definition_fingerprint, expected_definition_fingerprint
+            ):
+                raise ValueError("Approval definition fingerprint mismatch")
             if decision in {"session", "always"} and not pending.can_grant:
                 raise ValueError(
                     "This tool requires invocation approval; standing grants are unavailable"
