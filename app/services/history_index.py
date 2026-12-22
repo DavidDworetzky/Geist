@@ -1,6 +1,6 @@
 """Maintenance and read-only candidate selection for the optional SQLite history index."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from enum import Enum
@@ -90,6 +90,17 @@ def _installed(conn: Connection, cache: Cache = Cache.FILTER) -> bool:
         )
     }
     return all(existing.get(name) == ddl for name, ddl in _triggers(cache))
+
+
+def removed_since_snapshot(conn: Connection, caches: Iterable[Cache]) -> bool:
+    """Whether any cache a reader snapshotted was dropped, redefined or lost its triggers."""
+    for cache in caches:
+        try:
+            if not _installed(conn, cache):
+                return True
+        except UnknownIndexSchemaError:
+            return True
+    return False
 
 
 def _configure(engine: Engine, cache: Cache, *, clear: bool) -> None:

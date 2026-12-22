@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -333,9 +333,9 @@ def _indexed_recall(
         hybrid = hybrid and semantic_recall.enabled(conn, workspace_id)
         passage = None
         partial = False
+        filters = vectors = None
         try:
             filters = history_index.read_snapshot(conn) if lexical else None
-            vectors = None
             if hybrid:
                 with suppress(history_index.UnknownIndexSchemaError):
                     vectors = history_index.read_snapshot(conn, history_index.Cache.SEMANTIC)
@@ -356,56 +356,91 @@ def _indexed_recall(
                 return None
             if vectors:
                 passage, partial = semantic_recall.select(
-                    rows, workspace_id, vectors, params, window.covered, cancellation
+                    rows,
+                    workspace_id,
+                    vectors,
+                    params,
+                    window.covered,
+                    cancellation,
+                    admissible=_date_admissible(rows, params, cancellation),
                 )
                 _check_cancelled(cancellation)
                 if not vectors.current(conn) or not snapshot.current(conn):
                     return None
                 if passage and passage.chat not in window.chat_ids:
-                    if len(window.chat_ids) < EVIDENCE_CHAT_LIMIT:
-                        window.chat_ids.append(passage.chat)
-                    else:
-                        passage = None
+                    if len(window.chat_ids) == EVIDENCE_CHAT_LIMIT:
+                        # A verified semantic source outranks the oldest unverified
+                        # lexical candidate. Leaving that candidate out is partial.
+                        window.chat_ids.pop()
                         partial = True
+                    window.chat_ids.append(passage.chat)
         except history_index.UnknownIndexSchemaError:
             return None
-        except OperationalError as exc:
-            # Only a concurrent cache removal or schema change permits a fallback.
-            if any(
-                str(exc.orig) == f"no such table: {cache.value}"
-                or str(exc.orig).startswith(f"no such column: {cache.value}.")
-                for cache in history_index.Cache
-            ):
+        except OperationalError:
+            # Only a concurrent removal or redefinition of a cache this search read
+            # permits a fallback. Locking and I/O failures must still surface.
+            snapshotted = [cache.cache for cache in (filters, vectors) if cache is not None]
+            try:
+                removed = history_index.removed_since_snapshot(conn, snapshotted)
+            except OperationalError:
+                removed = False
+            if removed:
                 return None
             raise
 
-        def verify_sources(selected: semantic_recall.Passage | None = None) -> SearchPage:
+        def verify_sources() -> SearchPage:
             _check_cancelled(cancellation)
             scoped = _recall_rows(session, workspace_id, destination_chat_id).filter_by(
                 local_only_taint=False
             )
             candidates = scoped.filter(ChatSession.chat_session_id.in_(window.chat_ids))
-            return _scan(candidates, params, cancellation, collect_evidence=True, passage=selected)
+            return _scan(candidates, params, cancellation, collect_evidence=True, passage=passage)
 
-        page = verify_sources(passage)
+        page = verify_sources()
         page.truncated |= partial
         version = snapshot.checked_version(conn)
         _check_cancelled(cancellation)
         if version != snapshot.version or page.scanned_chats != len(window.chat_ids):
-            # A stale selection can miss new matches. Recheck only the original IDs
-            # once, under fresh scope, if both scans fit the transcript budget.
-            if window.chat_ids and page.scanned_chats + len(window.chat_ids) <= EVIDENCE_CHAT_LIMIT:
+            # A stale selection can miss new matches, but every returned hit was
+            # verified against its live transcript under the current scope.
+            if not window.chat_ids:
+                # Nothing was read yet, so the unindexed scan stays within budget.
+                return None
+            if page.scanned_chats + len(window.chat_ids) <= EVIDENCE_CHAT_LIMIT:
+                # Recheck the original IDs once, under fresh scope.
                 session.expire_all()
                 retry = verify_sources()
                 if snapshot.checked_version(conn) == version:
                     _check_cancelled(cancellation)
-                    retry.truncated = True
-                    retry.before_chat_id = None
-                    return retry
-            return SearchPage(matches=[], before_chat_id=None, scanned_chats=0, truncated=True)
+                    page = retry
+            page.truncated = True
+            page.before_chat_id = None
+            return page
         page.scanned_chats = window.covered
         page.before_chat_id = None if page.truncated else window.before_chat_id
         return page
+
+
+def _date_admissible(
+    rows: Query[ChatSession], params: RecallParams, cancel: Event | None
+) -> Callable[[semantic_recall.Passage], bool] | None:
+    """Reject semantic sources outside the requested dates before choosing a winner."""
+    if params.date_from is None and params.date_to is None:
+        return None
+    timestamps: dict[int, list[datetime | None]] = {}
+
+    def admissible(candidate: semantic_recall.Passage) -> bool:
+        _check_cancelled(cancel)
+        if candidate.chat not in timestamps:
+            row = rows.filter(ChatSession.chat_session_id == candidate.chat).one_or_none()
+            history = conversation_history(row) if row is not None else []
+            timestamps[candidate.chat] = [
+                message_timestamp(turn) if isinstance(turn, dict) else None for turn in history
+            ]
+        turns = timestamps[candidate.chat]
+        return 0 <= candidate.turn < len(turns) and _in_range(turns[candidate.turn], params)
+
+    return admissible
 
 
 def search_for_recall(

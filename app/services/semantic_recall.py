@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import re
+from collections.abc import Callable
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from threading import Event, Lock
@@ -26,6 +27,8 @@ _PASSAGE_LIMIT = 4096
 _MIN_SCORE = 0.835
 _STRONG_SCORE = 0.85
 _NEGATIONS = {"not", "no", "never", "without", "except", "neither", "nor"}
+# Distinct sources kept for date admissibility, ranked by score.
+_SHORTLIST = 8
 # Function words carry no subject, action or qualifier for near_miss.
 _STOPWORDS = frozenset(
     """
@@ -150,8 +153,14 @@ def select(
     params: RecallParams,
     covered: int,
     cancel: Event | None,
+    admissible: Callable[[Passage], bool] | None = None,
 ) -> tuple[Passage | None, bool]:
-    """Score independent of lexical negatives, within the same scoped page."""
+    """Score independent of lexical negatives, within the same scoped page.
+
+    ``admissible`` applies request filters, such as a date range, before the
+    winner and runner-up are chosen, so an out-of-range passage never hides an
+    in-range one.
+    """
     if not covered:
         return None, False
     if not enabled(rows.session.connection(), workspace):
@@ -198,9 +207,19 @@ def select(
             score = cosine_similarity(vector, values)
             if source not in best or score > best[source].score:
                 best[source] = Passage(chat, source, turn, ROLES[role], start, end, score)
-                if len(best) > 2:
+                if len(best) > (2 if admissible is None else _SHORTLIST):
                     del best[min(best, key=lambda k: best[k].score)]
-    top = sorted(best.values(), key=lambda p: p.score, reverse=True)
+    ranked = sorted(best.values(), key=lambda p: p.score, reverse=True)
+    top: list[Passage] = []
+    for candidate in ranked:
+        if len(top) == 2:
+            break
+        _check(cancel)
+        if admissible is None or admissible(candidate):
+            top.append(candidate)
+    if len(top) < 2 and len(ranked) == _SHORTLIST and admissible is not None:
+        # Admissible passages may rank below the shortlist.
+        partial = True
     _check(cancel)
     if not top or top[0].score < _MIN_SCORE:
         return None, partial
@@ -256,6 +275,11 @@ def reference(
 def authentic(
     workspace: int, destination: int, run_id: str, params: RecallParams, ref: SemanticReference
 ) -> bool:
-    return params.match == "keywords" and hmac.compare_digest(
-        ref.signature, _signature(workspace, destination, run_id, params, ref)
-    )
+    """A locked storage key cannot vouch for a reference, so treat it as unverified."""
+    if params.match != "keywords":
+        return False
+    try:
+        expected = _signature(workspace, destination, run_id, params, ref)
+    except DecryptionError:
+        return False
+    return hmac.compare_digest(ref.signature, expected)
