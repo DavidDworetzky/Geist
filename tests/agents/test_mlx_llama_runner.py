@@ -1063,6 +1063,7 @@ def test_muse_glimmer_mlx_sliding_window_kv_cache_parity():
     mx = pytest.importorskip("mlx.core")
     pytest.importorskip("mlx_lm")
     from mlx_lm.models.cache import KVCache, RotatingKVCache
+
     from agents.architectures.muse_glimmer.config import ModelArgs
     from agents.architectures.muse_glimmer.model import Model
 
