@@ -26,6 +26,19 @@ _PASSAGE_LIMIT = 4096
 _MIN_SCORE = 0.835
 _STRONG_SCORE = 0.85
 _NEGATIONS = {"not", "no", "never", "without", "except", "neither", "nor"}
+# Function words carry no subject, action or qualifier for near_miss.
+_STOPWORDS = frozenset(
+    """
+    a about above after again against all am an and any are as at be been before being
+    below between both but by can could did do does doing down during each few for from
+    further had has have having he her here hers herself him himself his how i if in into
+    is it its itself just me might more most must my myself of off on once only or other
+    our ours ourselves out over own same shall she should so some such than that the their
+    theirs them themselves then there these they this those through to too under until up
+    very was we were what when where which while who whom why will with would you your
+    yours yourself yourselves
+    """.split()
+)
 _TABLE = table(
     "history_semantic",
     column("chat_id"),
@@ -68,12 +81,25 @@ def eligible(params: RecallParams) -> bool:
     )
 
 
+def _stem(word: str) -> str:
+    """Fold common English inflections so "decided" and "decide" share a term."""
+    for suffix in ("ing", "ed", "es", "s"):
+        if len(word) > len(suffix) + 2 and word.endswith(suffix):
+            word = word[: -len(suffix)]
+            break
+    return word[:-1] if len(word) > 3 and word.endswith("e") else word
+
+
+def _content_words(text: str) -> set[str]:
+    return {_stem(word) for word in re.findall(r"\w+", text.casefold()) if word not in _STOPWORDS}
+
+
 def near_miss(query: str, excerpt: str) -> bool:
-    """High word overlap can hide a changed subject, action or qualifier."""
-    words = set(query.casefold().split())
-    shared = words.intersection(re.findall(r"\w+", excerpt.casefold()))
+    """High content-word overlap can hide a changed subject, action or qualifier."""
+    words = _content_words(query)
+    shared = words & _content_words(excerpt)
     # If most of the query was copied, require the remaining terms too.
-    return len(shared) >= 3 and len(words) / 2 < len(shared) < len(words)
+    return len(shared) >= 2 and len(words) / 2 < len(shared) < len(words)
 
 
 def close_encoder() -> None:

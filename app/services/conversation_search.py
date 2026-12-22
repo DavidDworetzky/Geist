@@ -269,11 +269,11 @@ def _scan(
             yield from _message_hits(row, history, params, phrase, terms, cancellation)
             if passage and passage.chat == row.chat_session_id and isinstance(params, RecallParams):
                 semantic = _semantic_hit(row, history, params, passage, cancellation)
-                if semantic is None:
-                    unverified = True
-                elif not semantic_recall.near_miss(
+                if semantic is None or semantic_recall.near_miss(
                     params.query, semantic.message[passage.start : passage.end]
                 ):
+                    unverified = True
+                else:
                     yield semantic
 
     resume_at = None
