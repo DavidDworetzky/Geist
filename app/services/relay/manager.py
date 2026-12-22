@@ -13,6 +13,7 @@ Wired into ``app/main.py`` FastAPI lifespan:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -192,10 +193,8 @@ class RelayManager:
         self._runner_task = None
         if runner is not None and not runner.done():
             runner.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await runner
-            except asyncio.CancelledError:
-                pass
         await self._teardown_active_resources()
         self._state = "stopped"
 
@@ -209,10 +208,8 @@ class RelayManager:
             if not task.done():
                 task.cancel()
         for task in list(self._session_tasks.values()):
-            try:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-            except (asyncio.CancelledError, Exception):
-                pass
         self._session_tasks.clear()
 
         for transport in list(self._pending_transports.values()):
@@ -400,19 +397,19 @@ class RelayManager:
         if target == "OfferReceived":
             session_id = str(payload.get("sessionId", ""))
             sdp = str(payload.get("sdp", ""))
-            transport = self._pending_transports.get(session_id)
-            if transport is None or not sdp:
+            pending_transport = self._pending_transports.get(session_id)
+            if pending_transport is None or not sdp:
                 return
-            answer_sdp = await transport.accept_offer_and_create_answer(sdp)
+            answer_sdp = await pending_transport.accept_offer_and_create_answer(sdp)
             await signaling.send_answer(session_id=session_id, sequence=1, sdp=answer_sdp)
             return
 
         if target == "IceCandidateReceived":
             session_id = str(payload.get("sessionId", ""))
-            transport = self._pending_transports.get(session_id)
-            if transport is None:
+            ice_transport = self._pending_transports.get(session_id)
+            if ice_transport is None:
                 return
-            await transport.add_ice_candidate(
+            await ice_transport.add_ice_candidate(
                 {
                     "candidate": payload.get("candidate", ""),
                     "sdpMid": payload.get("sdpMid"),
@@ -424,9 +421,9 @@ class RelayManager:
 
         if target in {"SessionLeft", "SessionCompleted"}:
             session_id = str(payload.get("sessionId", ""))
-            transport = self._pending_transports.pop(session_id, None)
-            if transport is not None:
-                await transport.close()
+            closed_transport = self._pending_transports.pop(session_id, None)
+            if closed_transport is not None:
+                await closed_transport.close()
 
     def _cleanup_session(self, session_id: str) -> None:
         self._session_tasks.pop(session_id, None)

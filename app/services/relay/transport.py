@@ -14,6 +14,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import importlib.util
 import logging
@@ -355,15 +356,11 @@ class LoopbackPeerTransport(PeerTransport):
         self._remote = None
         if self._hub is not None:
             self._hub.unregister(self.peer_id)
-        try:
+        with contextlib.suppress(asyncio.QueueFull):
             self._inbox.put_nowait(None)
-        except asyncio.QueueFull:
-            pass
         if remote is not None and not remote._closed:
-            try:
+            with contextlib.suppress(asyncio.QueueFull):
                 remote._inbox.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
 
 
 class WebRTCDataChannelTransport(PeerTransport):
@@ -445,10 +442,8 @@ class WebRTCDataChannelTransport(PeerTransport):
     def _signal_closed(self) -> None:
         self._closed = True
         self._open_event.set()
-        try:
+        with contextlib.suppress(asyncio.QueueFull):
             self._inbox.put_nowait(None)
-        except asyncio.QueueFull:
-            pass
 
     @property
     def is_open(self) -> bool:

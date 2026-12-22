@@ -57,7 +57,7 @@ class RelayAuditLog:
                 return GENESIS_HASH
             parsed = json.loads(last_line)
             if isinstance(parsed, dict) and isinstance(parsed.get("entry_hash"), str):
-                return parsed["entry_hash"]
+                return str(parsed["entry_hash"])
         except (OSError, json.JSONDecodeError):
             logger.warning("Unable to recover previous hash from %s", self.path.name)
         return GENESIS_HASH

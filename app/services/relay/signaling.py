@@ -13,6 +13,7 @@ Uses Pitchblend Cloud strictly as a lightweight rendezvous control plane:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -672,10 +673,8 @@ class PitchblendSignalingClient:
         self._recv_task = None
         if recv_task is not None and not recv_task.done():
             recv_task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await recv_task
-            except asyncio.CancelledError:
-                pass
         ws = self._ws
         self._ws = None
         if ws is not None:

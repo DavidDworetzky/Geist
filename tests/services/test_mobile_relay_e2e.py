@@ -50,6 +50,7 @@ from app.services.relay.transport import (
     LoopbackPeerTransport,
     LoopbackTransportHub,
     PeerTransport,
+    TransportClosedError,
 )
 from app.services.tool_approvals import ToolApprovalRegistry
 
@@ -468,14 +469,14 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
         assert chat_resp["ok"] is True
         # Wait briefly for background stream events to flush over DataChannel.
         deadline = time.monotonic() + 2.0
-        while not any(e.get("ev") == "run_completed" for e in chat_events):
+        while not any(e.get("event") == "run_completed" for e in chat_events):
             if time.monotonic() > deadline:
                 break
             raw_evt = await asyncio.wait_for(offer_transport.recv(), timeout=1.0)
             evt_msg = json.loads(hw_session.decrypt_frame(raw_evt).decode("utf-8"))
             if evt_msg.get("t") == "evt":
                 chat_events.append(evt_msg)
-        assert any(e.get("ev") == "text_delta" for e in chat_events)
+        assert any(e.get("event") == "text_delta" for e in chat_events)
 
         # Disallowed ops (settings/MCP/inference-hosts) are rejected.
         bad_op, _ = await _send_rpc(offer_transport, hw_session, "settings.write", {"foo": "bar"})
@@ -723,7 +724,7 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
         rev_node_task = asyncio.create_task(
             bridge.serve_transport(rev_answer, session_id="sess-revoked")
         )
-        with pytest.raises(Exception):
+        with pytest.raises((TransportClosedError, PeerAuthenticationError, TimeoutError)):
             await _client_handshake(
                 transport=rev_offer,
                 identity=hw_phone,

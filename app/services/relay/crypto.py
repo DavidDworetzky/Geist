@@ -657,15 +657,14 @@ def verify_membership_chain(
             raise MembershipVerificationError(
                 "Membership update added or removed an unexpected number of devices"
             )
-        if update.action == "device_added":
-            if (
-                update.subject_activation_id is None
-                or normalize_uuid(update.subject_activation_id) in previous
-                or normalize_uuid(update.subject_activation_id) not in normalized_members
-            ):
-                raise MembershipVerificationError(
-                    "device_added update did not add exactly its declared subject"
-                )
+        if update.action == "device_added" and (
+            update.subject_activation_id is None
+            or normalize_uuid(update.subject_activation_id) in previous
+            or normalize_uuid(update.subject_activation_id) not in normalized_members
+        ):
+            raise MembershipVerificationError(
+                "device_added update did not add exactly its declared subject"
+            )
         if update.action == "device_revoked":
             if update.subject_activation_id is None:
                 raise MembershipVerificationError("device_revoked update missing subject")
@@ -747,7 +746,7 @@ def read_jwt_jti(ticket_jwt: str) -> str:
         raise RelayCryptoError("Sync ticket payload is not valid JSON") from error
     if not isinstance(payload, dict) or not isinstance(payload.get("jti"), str):
         raise RelayCryptoError("Sync ticket missing jti claim")
-    jti = payload["jti"]
+    jti = str(payload["jti"])
     base64url_decode(jti, max_length=64)
     return jti
 

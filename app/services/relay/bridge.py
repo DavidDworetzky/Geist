@@ -8,6 +8,7 @@ arbitrary HTTP routes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import hmac
@@ -28,7 +29,7 @@ from app.security.operator import (
     build_relay_operator_principal,
 )
 from app.services.chat_orchestrator import ChatStreamEvent, RunControlRegistry
-from app.services.relay.audit import RelayAuditLog
+from app.services.relay.audit import RelayAuditEventType, RelayAuditLog
 from app.services.relay.crypto import (
     ApprovalSignaturePayload,
     DeviceKeyTier,
@@ -795,7 +796,8 @@ class RelayBridge:
                             }
                     if not session.e2ee.is_closed and self._is_device_authorized(session.device_id):
                         session.event_seq += 1
-                        try:
+                        with contextlib.suppress(TransportError, FrameAuthenticationError):
+                            # Detach policy: relay-origin runs keep running if transport drops.
                             await session.send_json(
                                 {
                                     "t": "evt",
@@ -804,9 +806,6 @@ class RelayBridge:
                                     "payload": payload,
                                 }
                             )
-                        except (TransportError, FrameAuthenticationError):
-                            # Detach policy: relay-origin runs keep running if transport drops.
-                            pass
             except Exception as error:
                 if not run_started_future.done():
                     run_started_future.set_exception(error)
@@ -1214,7 +1213,7 @@ class RelayBridge:
                 request_id, "approval_not_found", "Pending approval already settled or expired"
             )
 
-        audit_event = "approval" if decision == "approve" else "deny"
+        audit_event: RelayAuditEventType = "approval" if decision == "approve" else "deny"
         self.audit.record(
             audit_event,
             outcome="ok",
