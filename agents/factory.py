@@ -80,6 +80,8 @@ class AgentFactory:
                     f"{model} is server-backed. Create an online agent with the "
                     f"'{spec.provider}' provider or an OpenAI-compatible endpoint."
                 )
+            if spec.backend == "llama_server":
+                return "llama_server"
             if sys.platform in {"win32", "linux"}:
                 return "llama_server"
             if sys.platform == "darwin" and platform.machine().lower() in {

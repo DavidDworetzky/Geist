@@ -66,6 +66,7 @@ STATUS_SCREEN = """<!doctype html>
             return;
           }
           document.getElementById('state').textContent =
+            (status.tailscale ? 'Tailscale only · ' + (status.device || '') + ' · ' : '') +
             status.model + ' · ' + status.host + ':' + status.port + ' · ' +
             (status.active ? 'Generating' : status.state);
           document.getElementById('fingerprint').textContent = status.fingerprint || 'Loading…';

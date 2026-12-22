@@ -14,6 +14,40 @@ The initiating machine prepares the prompt, including any enabled memory context
 
 Use **Stop hosting** to return the desktop to normal Geist. In the terminal, enter `stop` to exit, or `revoke CLIENT_CODE` to remove a client's authorization. On a managed Pitchblend desktop, hosting waits for Electron to acknowledge sync suspension. A wrapper without that handshake returns to normal operation.
 
+## Reach a home model through Tailscale
+
+Install and sign in to Tailscale on both machines. Use the native client
+with its CLI and IPv4 interface enabled. In **Inference servers**, select
+**Tailscale only** on the host, choose a model and start hosting. The terminal
+equivalent uses the address printed by `tailscale ip -4` on the home machine.
+
+```console
+geist inference-server --model qwen3-4b-q4-k-m --tailscale --host 100.101.102.103
+```
+
+Allow only the intended client devices to reach the host on TCP 8443 (or
+the selected port) in your [tailnet policy](https://tailscale.com/docs/reference/syntax/grants)
+and host firewall. Check for broader overlapping grants. No public forwarding
+is needed. The normal UI, host administration and model runtime remain local.
+
+On the travel computer, choose **Tailscale only** and select the home device
+or enter its MagicDNS name or Tailscale IPv4 address. The list shows visible
+devices, including ones without Geist. Inspect the selected host and complete
+the fingerprint and approval steps above before leaving. The saved model is
+marked **Tailscale**. Try a prompt from a hotspot. Leave the host awake and
+running. Local-Only and Strict ZDR restrictions still apply on the client.
+
+The client checks the destination on every request and reuses Tailscale
+status for up to two seconds per connection pool. If a status lookup fails
+during hosting or a client connection, Geist retries it once and blocks
+new requests until verification succeeds. A second failure, a confirmed
+disconnect or a local identity change stops the host with status 1. Reconnect
+and restart hosting. If the device or address changes, inspect it again
+before use. Check the port and grants if inspection times out. Interrupted
+turns require a new request.
+To return to LAN, stop hosting and explicitly choose the LAN interface,
+then inspect and confirm that destination on the client.
+
 ## Qualification
 
 The deterministic host tests cover separate clients, authenticated routes, transient client-supplied context, tool results, failures, and cleanup. The opt-in native tests use a disposable profile, a hard link to an existing Qwen3 4B GGUF on the same volume, and the operator's staged llama.cpp runtime. Set `GEIST_TEST_INFERENCE_GGUF` and `GEIST_LLAMA_RUNTIME_ROOT` before running `pytest tests/test_inference_native.py`. For LAN qualification, repeat pairing on two physical machines, revoke the client during idle time, and repeat with multicast disabled. Verify actual MLX and llama.cpp generation on their respective native platforms before release.

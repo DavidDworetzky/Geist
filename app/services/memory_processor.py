@@ -6,13 +6,14 @@ from typing import Any
 from app.models.database.chat_session import ChatSession
 from app.models.database.database import SessionLocal
 from app.models.database.memory import MemoryEmbedding, MemoryFolder, MemoryRecord
+from app.services.conversation_search import message_source_id
 from app.services.embedding_service import (
     EMBEDDING_DIMENSIONS,
     EMBEDDING_MODEL_ID,
     embed_text,
     pack_vector,
 )
-from app.services.memory_extraction import extract_durable_facts, summarize_entries
+from app.services.memory_extraction import fact_matches, summarize_entries
 from app.services.memory_scheduler import memory_idle_seconds, schedule_chat_memory
 
 
@@ -20,11 +21,11 @@ def _content_hash(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def _completed_entries(chat: ChatSession) -> list[dict[str, Any]]:
+def _completed_entries(chat: ChatSession) -> list[tuple[int, dict[str, Any]]]:
     history = json.loads(chat.chat_history or "[]")
     return [
-        entry
-        for entry in history
+        (index, entry)
+        for index, entry in enumerate(history)
         if isinstance(entry, dict) and entry.get("status", "completed") == "completed"
     ]
 
@@ -213,8 +214,14 @@ def process_chat_memory(
         snapshot_mode = str(chat.memory_mode)
         snapshot_folder_id = chat.folder_id
 
-    summary = summarize_entries(previous_text, delta)
-    facts = extract_durable_facts(delta)
+    summary = summarize_entries(previous_text, [entry for _, entry in delta])
+    facts: dict[str, str] = {}
+    for index, entry in delta:
+        user_text = entry.get("user")
+        if isinstance(user_text, str):
+            for fact, _, _ in fact_matches(user_text):
+                if fact not in facts:
+                    facts[fact] = message_source_id(chat, entry, index, "user")
 
     with SessionLocal() as session:
         current_query = session.query(ChatSession).filter(
@@ -260,7 +267,7 @@ def process_chat_memory(
         fact_scope = "user" if scope_mode == "public" else ("folder" if folder_id else None)
         fact_type = "user_fact" if fact_scope == "user" else "folder_fact"
         if fact_scope is not None:
-            for fact in facts:
+            for fact, source_id in facts.items():
                 fact_hash = _content_hash(fact)
                 duplicate = (
                     session.query(MemoryRecord)
@@ -282,6 +289,7 @@ def process_chat_memory(
                     folder_id=folder_id,
                     chat_session_id=chat_session_id if fact_scope == "folder" else None,
                     source_chat_session_id=chat_session_id,
+                    source_message_id=source_id,
                     scope=fact_scope,
                     record_type=fact_type,
                     content=fact,

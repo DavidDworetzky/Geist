@@ -1,6 +1,6 @@
 """Qwen hybrid target with captured recurrent inputs for speculative rollback.
 
-Forward math follows mlx-lm 0.31.3 (Apple, MIT); see THIRD_PARTY_NOTICES.md.
+Forward math follows mlx-lm 0.32.2 (Apple, MIT); see THIRD_PARTY_NOTICES.md.
 """
 
 from dataclasses import dataclass
@@ -9,7 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.cache import make_prompt_cache
-from mlx_lm.models.gated_delta import gated_delta_update
+from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 
 
 @dataclass
@@ -55,9 +55,7 @@ def captured_delta(layer, inputs, mask, cache):
             strict=False,
         )
     ]
-    inv_scale = k.shape[-1] ** -0.5
-    q = (inv_scale**2) * mx.fast.rms_norm(q, None, 1e-6)
-    k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
+    q, k = normalize_qk(q, k, inv_scale=layer.head_k_dim**-0.5, eps=1e-6)
     record = DeltaInputs(q, k, v, a, b, cache[1], conv_input, mask)
     out, cache[1] = gated_delta_update(
         q,
