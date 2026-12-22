@@ -1233,14 +1233,24 @@ def test_hybrid_retry_after_unrelated_commit_keeps_semantic_hit(
 def test_full_lexical_window_keeps_verified_semantic_hit(
     database, recall, semantic_build, monkeypatch
 ):
-    _add(database, 1, "The laptop stays in airplane mode.")
-    # A saturated filter is a lexical candidate that never verifies.
-    _add(database, 2, "x" * 70_000)
+    # Saturated filters are lexical candidates that never verify.
+    _add(database, 1, "x" * 70_000)
+    _add(database, 2, "y" * 70_000)
+    _add(database, 3, "The laptop stays in airplane mode.")
     semantic_build("The laptop stays in airplane mode.")
-    monkeypatch.setattr(search, "EVIDENCE_CHAT_LIMIT", 1)
+    monkeypatch.setattr(search, "EVIDENCE_CHAT_LIMIT", 2)
+    opened = []
+    scan = search._scan
+
+    def record(rows, *args, **kwargs):
+        opened.extend(chat for (chat,) in rows.with_entities(ChatSession.chat_session_id))
+        return scan(rows, *args, **kwargs)
+
+    monkeypatch.setattr(search, "_scan", record)
     page = recall("offline inference")
-    assert [hit.chat_id for hit in page.matches] == [1]
-    assert page.truncated and page.before_chat_id is None
+    assert sorted(opened) == [2, 3]
+    assert [hit.chat_id for hit in page.matches] == [3]
+    assert not page.truncated and page.before_chat_id == 2
 
 
 def test_semantic_date_range_prefers_in_range_passage(database, recall, monkeypatch):

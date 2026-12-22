@@ -346,8 +346,12 @@ def _indexed_recall(
             rows = _recall_rows(session, workspace_id, destination_chat_id).filter_by(
                 local_only_taint=False
             )
+            # Reserve one transcript for a semantic source outside the lexical window.
+            lexical_limit = EVIDENCE_CHAT_LIMIT
+            if vectors and EVIDENCE_CHAT_LIMIT > 1:
+                lexical_limit -= 1
             window = history_index.select_candidates(
-                rows, workspace_id, filters, params, EVIDENCE_CHAT_LIMIT, cancellation
+                rows, workspace_id, filters, params, lexical_limit, cancellation
             )
             if window is None:
                 return None
@@ -368,12 +372,11 @@ def _indexed_recall(
                 if not vectors.current(conn) or not snapshot.current(conn):
                     return None
                 if passage and passage.chat not in window.chat_ids:
-                    if len(window.chat_ids) == EVIDENCE_CHAT_LIMIT:
-                        # A verified semantic source outranks the oldest unverified
-                        # lexical candidate. Leaving that candidate out is partial.
-                        window.chat_ids.pop()
+                    if len(window.chat_ids) < EVIDENCE_CHAT_LIMIT:
+                        window.chat_ids.append(passage.chat)
+                    else:
+                        passage = None
                         partial = True
-                    window.chat_ids.append(passage.chat)
         except history_index.UnknownIndexSchemaError:
             return None
         except OperationalError:
