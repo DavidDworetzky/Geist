@@ -270,17 +270,18 @@ def _history_index_command(args: argparse.Namespace) -> int:
     from sqlalchemy import URL, select
     from sqlalchemy.exc import SQLAlchemyError
 
-    path = RuntimePaths.resolve(data_dir=args.data_dir).database_path
-    if not path.is_file():
-        raise FileNotFoundError("Expected an existing local Geist database")
-
-    from app.models.database.database_config import DatabaseConfig, create_database_engine
-    from app.models.database.geist_user import DEFAULT_WORKSPACE_KEY, GeistUser
-    from app.services.history_index import Cache, build_index, clear_index
-
-    url = URL.create("sqlite", database=str(path))
-    engine = create_database_engine(DatabaseConfig("sqlite", str(url)))
+    engine = None
     try:
+        path = RuntimePaths.resolve(data_dir=args.data_dir).database_path
+        if not path.is_file():
+            raise FileNotFoundError("Expected an existing local Geist database")
+
+        from app.models.database.database_config import DatabaseConfig, create_database_engine
+        from app.models.database.geist_user import DEFAULT_WORKSPACE_KEY, GeistUser
+        from app.services.history_index import Cache, build_index, clear_index
+
+        url = URL.create("sqlite", database=str(path))
+        engine = create_database_engine(DatabaseConfig("sqlite", str(url)))
         if args.action == "clear":
             clear_index(engine, Cache.SEMANTIC if args.semantic else Cache.FILTER)
             print("Local history index removed")
@@ -304,15 +305,18 @@ def _history_index_command(args: argparse.Namespace) -> int:
             deferred += batch.deferred
         print(json.dumps({"built": built, "current": current, "deferred": deferred}))
         return 1 if deferred else 0
-    except SQLAlchemyError:
-        raise RuntimeError(
-            "History index unavailable. Check the local database and retry."
-        ) from None
     except KeyboardInterrupt:
         print("History indexing interrupted. Run again to resume.", file=sys.stderr)
         return 130
+    except SQLAlchemyError:
+        message = "History index unavailable. Check the local database and retry."
+    except (FileNotFoundError, RuntimeError) as exc:
+        message = str(exc)
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
+    print(message, file=sys.stderr)
+    return 1
 
 
 def _upgrade_database_command(args: argparse.Namespace) -> int:

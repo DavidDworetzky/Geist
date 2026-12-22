@@ -1209,6 +1209,52 @@ def test_delete_job_blocks_cancelling_worker_and_restores_on_commit_failure(clie
     assert not media.output(job_id).with_suffix(".deleting").exists()
 
 
+def test_delete_media_job_maps_service_errors(client, monkeypatch):
+    monkeypatch.setattr(native, "render", fake_render)
+    job = client.post(
+        API + "/jobs",
+        json={"request_id": "delete-errors-1", "model": "flux-klein-4b", "prompt": "Dune"},
+    ).json()
+    job_id = job["id"]
+    wait_for(client, job_id, "succeeded")
+
+    missing = client.delete(f"{API}/jobs/{'0' * 32}")
+    assert missing.status_code == 404
+    assert missing.json()["detail"] == "Media not found"
+
+    monkeypatch.setitem(media._cancel, job_id, threading.Event())
+    busy = client.delete(f"{API}/jobs/{job_id}")
+    assert busy.status_code == 409
+    assert busy.json()["detail"] == "Cancel generation first"
+    monkeypatch.delitem(media._cancel, job_id)
+
+    asset_dir = media.output(job_id)
+    original_rename = Path.rename
+
+    def locked_rename(self: Path, target: Path):
+        if self == asset_dir:
+            raise PermissionError(errno.EACCES, "locked", str(asset_dir))
+        return original_rename(self, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", locked_rename)
+        locked = client.delete(f"{API}/jobs/{job_id}")
+    assert locked.status_code == 409
+    assert locked.json()["detail"] == "Close playback and retry deletion"
+    assert str(asset_dir) not in locked.json()["detail"]
+    assert (asset_dir / "image.png").is_file()
+
+    def raw_os_error(workspace_id: int, target_job_id: str) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy", "/private/asset/path")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "delete_job", raw_os_error)
+        raw_locked = client.delete(f"{API}/jobs/{job_id}")
+    assert raw_locked.status_code == 409
+    assert raw_locked.json()["detail"] == "Close playback and retry deletion"
+    assert "/private/asset/path" not in raw_locked.json()["detail"]
+
+
 def test_recover_reconciles_pending_deleting_directories(client, monkeypatch):
     monkeypatch.setattr(native, "render", fake_render)
     job = client.post(

@@ -327,8 +327,10 @@ def test_interrupted_reservation_is_retryable(database, monkeypatch):
 
 
 def test_cli_rejects_missing_database(tmp_path, capsys):
-    assert cli.main(["history-index", "build", "--data-dir", str(tmp_path)]) == 2
-    assert "existing local Geist database" in capsys.readouterr().err
+    assert cli.main(["history-index", "build", "--data-dir", str(tmp_path)]) == 1
+    captured = capsys.readouterr()
+    assert "existing local Geist database" in captured.err
+    assert "Traceback" not in captured.err
     assert not (tmp_path / "geist.sqlite3").exists()
 
 
@@ -938,8 +940,10 @@ def test_semantic_cli_isolated_and_offline(database, tmp_path, capsys, monkeypat
     original = _rows(database)
     monkeypatch.setenv("GEIST_MODEL_HOME", str(tmp_path / "missing"))
     args = ["--semantic", "--data-dir", str(tmp_path)]
-    assert cli.main(["history-index", "build", *args]) == 2
-    assert "encoder" in capsys.readouterr().err
+    assert cli.main(["history-index", "build", *args]) == 1
+    captured = capsys.readouterr()
+    assert "encoder" in captured.err
+    assert "Traceback" not in captured.err
     assert not inspect(database).has_table("history_semantic")
     store = SimpleNamespace(
         status=lambda _: {"status": "installed", "runtime_ready": True, "path": str(tmp_path)},

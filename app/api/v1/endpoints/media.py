@@ -314,5 +314,7 @@ def delete_media_job(job_id: str, operator: OperatorPrincipal = Depends(_require
         media.delete_job(operator.workspace_id, job_id)
     except KeyError as exc:
         raise HTTPException(404, "Media not found") from exc
-    except (ValueError, OSError) as exc:
+    except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(409, "Close playback and retry deletion") from exc
