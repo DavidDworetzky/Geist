@@ -481,7 +481,7 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
             offer_transport,
             hw_session,
             "chat.send",
-            {"chat_id": 1, "message": secret_prompt},
+            {"chat_id": 1, "prompt": secret_prompt},
         )
         assert chat_resp["ok"] is True
         # Wait briefly for background stream events to flush over DataChannel.
