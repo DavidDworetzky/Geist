@@ -33,7 +33,7 @@ def sanitize_muse_glimmer_weights(
             mapped_key = "model." + key[len("model.language_model.") :]
         else:
             mapped_key = key
-        if tie_word_embeddings and mapped_key == "lm_head.weight":
+        if tie_word_embeddings and mapped_key.startswith("lm_head."):
             continue
         sanitized[mapped_key] = value
     return sanitized

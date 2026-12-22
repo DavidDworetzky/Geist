@@ -137,14 +137,25 @@ def strip_muse_glimmer_response_markup(text: str) -> str:
     segments = list(_MUSE_GLIMMER_SEGMENT_PATTERN.finditer(text))
     if segments:
         visible: list[str] = []
+        cursor = 0
         for match in segments:
+            gap = text[cursor : match.start()]
+            gap_cleaned = _ATEM_BLOCK_PATTERN.sub("", gap)
+            gap_cleaned = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", gap_cleaned).strip()
+            if gap_cleaned:
+                visible.append(gap_cleaned)
             recipient = match.group(1)
-            if recipient not in _MUSE_GLIMMER_VISIBLE_RECIPIENTS:
-                continue
-            body = _ATEM_BLOCK_PATTERN.sub("", match.group(2))
-            body = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", body).strip()
-            if body:
-                visible.append(body)
+            if recipient in _MUSE_GLIMMER_VISIBLE_RECIPIENTS:
+                body = _ATEM_BLOCK_PATTERN.sub("", match.group(2))
+                body = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", body).strip()
+                if body:
+                    visible.append(body)
+            cursor = match.end()
+        tail = text[cursor:]
+        tail_cleaned = _ATEM_BLOCK_PATTERN.sub("", tail)
+        tail_cleaned = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", tail_cleaned).strip()
+        if tail_cleaned:
+            visible.append(tail_cleaned)
         return "\n\n".join(visible)
     cleaned = _ATEM_BLOCK_PATTERN.sub("", text)
     cleaned = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", cleaned)
@@ -465,10 +476,19 @@ def _split_muse_glimmer_response(raw_response: str) -> tuple[list[str], str]:
         return blocks, visible_text
 
     visible_parts: list[str] = []
+    cursor = 0
     for match in segments:
+        gap = raw_response[cursor : match.start()]
+        gap_blocks, gap_remaining = _extract_atem_blocks(gap)
+        atem_blocks.extend(gap_blocks)
+        cleaned_gap = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", gap_remaining).strip()
+        if cleaned_gap:
+            visible_parts.append(cleaned_gap)
+
         recipient = match.group(1)
         body = match.group(2)
         if recipient == "self":
+            cursor = match.end()
             continue
         if recipient in _MUSE_GLIMMER_VISIBLE_RECIPIENTS:
             blocks, remaining = _extract_atem_blocks(body)
@@ -476,17 +496,25 @@ def _split_muse_glimmer_response(raw_response: str) -> tuple[list[str], str]:
             cleaned_body = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", remaining).strip()
             if cleaned_body:
                 visible_parts.append(cleaned_body)
+            cursor = match.end()
             continue
         stripped_body = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", body).strip()
-        if not stripped_body:
-            continue
-        if _has_atem_markup(stripped_body):
-            blocks, remainder = _extract_atem_blocks(stripped_body)
-            if remainder:
-                raise MalformedToolCallError("Model returned unexpected text in ATEM tool channel")
-            atem_blocks.extend(blocks)
-        else:
-            raise MalformedToolCallError("Model returned malformed tool-channel payload")
+        if stripped_body:
+            if _has_atem_markup(stripped_body):
+                blocks, remainder = _extract_atem_blocks(stripped_body)
+                if remainder:
+                    raise MalformedToolCallError("Model returned unexpected text in ATEM tool channel")
+                atem_blocks.extend(blocks)
+            else:
+                raise MalformedToolCallError("Model returned malformed tool-channel payload")
+        cursor = match.end()
+
+    tail = raw_response[cursor:]
+    tail_blocks, tail_remaining = _extract_atem_blocks(tail)
+    atem_blocks.extend(tail_blocks)
+    cleaned_tail = _MUSE_GLIMMER_SPECIAL_TAG_PATTERN.sub("", tail_remaining).strip()
+    if cleaned_tail:
+        visible_parts.append(cleaned_tail)
 
     return atem_blocks, "\n\n".join(visible_parts)
 
@@ -522,6 +550,8 @@ def _parse_atem_block(block_body: str, tools: list[dict[str, Any]]) -> list[dict
             if parameter is None:
                 raise MalformedToolCallError("Model returned malformed ATEM parameter markup")
             raw_key, value_text = parameter.groups()
+            # Meta's Muse Glimmer chat template HTML-escapes XML attribute values
+            # (esc_attr) but emits parameter bodies verbatim without XML escaping.
             key = html.unescape(raw_key)
             if key in arguments:
                 raise MalformedToolCallError("Model returned a duplicate function parameter")

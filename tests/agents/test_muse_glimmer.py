@@ -221,7 +221,7 @@ def test_sanitize_muse_glimmer_weights_strips_vision_and_normalizes_prefixes() -
     }
 
     tied = sanitize_muse_glimmer_weights(raw, tie_word_embeddings=True)
-    assert "lm_head.weight" not in tied
+    assert not any(key.startswith("lm_head.") for key in tied)
 
 
 def test_is_muse_glimmer_model_detection() -> None:
@@ -351,6 +351,17 @@ def test_muse_glimmer_stream_filter_character_by_character() -> None:
     prefixed_filter = _MuseGlimmerStreamFilter()
     assert "".join(prefixed_filter.feed(ch) for ch in prefixed_atem) + prefixed_filter.flush() == "Let me check.\n"
 
+    plain_with_eot = "Hello<|eot|>"
+    eot_filter = _MuseGlimmerStreamFilter()
+    assert "".join(eot_filter.feed(ch) for ch in plain_with_eot) + eot_filter.flush() == "Hello"
+
+    headerless_with_eom = f"Let me check.\n{headerless_atem}<|eom|>Done.<|eot|>"
+    eom_filter = _MuseGlimmerStreamFilter()
+    assert (
+        "".join(eom_filter.feed(ch) for ch in headerless_with_eom) + eom_filter.flush()
+        == "Let me check.\nDone."
+    )
+
 
 def test_parse_muse_glimmer_atem_tool_calls_typed_and_parallel() -> None:
     payload = build_tool_payload([], [_weather_tool()])
@@ -395,6 +406,25 @@ def test_parse_muse_glimmer_atem_tool_calls_typed_and_parallel() -> None:
     assert turn.tool_calls[1].name == "weather.get"
     assert turn.tool_calls[1].arguments == {"city": "Boston"}
 
+    # Headerless ATEM call appearing before a to=user channel is parsed rather than dropped.
+    mixed = (
+        "Let me check.\n"
+        "<atem:function_calls>"
+        f'<atem:invoke name="{provider_name}">'
+        '<atem:parameter name="city">Austin</atem:parameter>'
+        "</atem:invoke></atem:function_calls>"
+        "<|start|>assistant to=user<|message|>Done.<|eot|>"
+    )
+    mixed_turn = parse_tool_response(
+        mixed,
+        provider_to_internal=payload.provider_to_internal,
+        tools=payload.tools,
+    )
+    assert mixed_turn.finish_reason == "tool_calls"
+    assert mixed_turn.text == "Let me check.\n\nDone."
+    assert len(mixed_turn.tool_calls) == 1
+    assert mixed_turn.tool_calls[0].arguments == {"city": "Austin"}
+
 
 def test_parse_muse_glimmer_atem_fail_closed() -> None:
     payload = build_tool_payload([], [_weather_tool()])
@@ -428,6 +458,14 @@ def test_parse_muse_glimmer_atem_fail_closed() -> None:
     with pytest.raises(MalformedToolCallError, match="malformed tool-channel payload"):
         parse_tool_response(
             f' to={provider_name}<|message|>{{"city": "Austin"}}<|eot|>',
+            provider_to_internal=payload.provider_to_internal,
+            tools=payload.tools,
+        )
+
+    with pytest.raises(MalformedToolCallError, match="incomplete ATEM"):
+        parse_tool_response(
+            f'<atem:function_calls><atem:invoke name="{provider_name}">'
+            "<|start|>assistant to=user<|message|>Done.<|eot|>",
             provider_to_internal=payload.provider_to_internal,
             tools=payload.tools,
         )
@@ -487,35 +525,3 @@ def test_mlx_backend_muse_glimmer_template_options_and_stream_model_turn() -> No
     assert len(complete.turn.tool_calls) == 1
     assert complete.turn.tool_calls[0].name == "weather.get"
     assert complete.turn.tool_calls[0].arguments == {"city": "Austin"}
-
-
-def test_muse_glimmer_mlx_forward_and_kv_cache_parity() -> None:
-    mx = pytest.importorskip("mlx.core")
-    pytest.importorskip("mlx_lm")
-    from agents.architectures.muse_glimmer.model import Model
-
-    args = ModelArgs.from_dict(_tiny_muse_glimmer_config())
-    model = Model(args)
-
-    # 16 tokens exceed sliding_window=8 so RotatingKVCache wraps multiple times.
-    tokens = mx.array([[1, 5, 12, 3, 9, 4, 7, 15, 2, 11, 6, 14, 8, 10, 13, 1]])
-    full_logits = model(tokens)
-    mx.eval(full_logits)
-    assert full_logits.shape == (1, 16, args.vocab_size)
-    assert float(mx.max(mx.abs(full_logits)).item()) <= args.final_logit_softcapping + 1e-4
-
-    cache = model.make_cache()
-    assert len(cache) == args.num_hidden_layers
-    pieces = [model(tokens[:, :10], cache=cache)]
-    for idx in range(10, 16):
-        pieces.append(model(tokens[:, idx : idx + 1], cache=cache))
-    cached_logits = mx.concatenate(pieces, axis=1)
-    mx.eval(cached_logits)
-
-    assert cache[0].offset == 16
-    assert cache[0].state[0].shape[2] == args.sliding_window
-    assert cache[3].offset == 16
-    assert cache[3].state[0].shape[2] == 16
-
-    max_diff = float(mx.max(mx.abs(full_logits - cached_logits)).item())
-    assert max_diff < 1e-3

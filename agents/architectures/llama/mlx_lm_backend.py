@@ -80,6 +80,34 @@ def _resolve_eos_token_ids(model_path: Path, config: dict[str, Any]) -> Any:
     return None
 
 
+def _load_in_repo_model(
+    path_or_id: str,
+    model_types: frozenset[str],
+    model_cls: type[Any],
+    args_cls: type[Any],
+) -> tuple[Any, Any]:
+    from mlx_lm.utils import load_model, load_tokenizer
+
+    def _get_model_classes(config: dict[str, Any]) -> tuple[type[Any], type[Any]]:
+        if config.get("model_type") in model_types:
+            return model_cls, args_cls
+        from mlx_lm.utils import _get_classes
+
+        return _get_classes(config)
+
+    model_path = Path(path_or_id)
+    model, config = load_model(
+        model_path,
+        lazy=False,
+        get_model_classes=_get_model_classes,
+    )
+    tokenizer = load_tokenizer(
+        model_path,
+        eos_token_ids=_resolve_eos_token_ids(model_path, config),
+    )
+    return model, tokenizer
+
+
 def _load_model_and_tokenizer(path_or_id: str) -> tuple[Any, Any]:
     """Load an MLX model and tokenizer, routing in-repo architectures when needed.
 
@@ -89,48 +117,18 @@ def _load_model_and_tokenizer(path_or_id: str) -> tuple[Any, Any]:
     """
     model_type = _read_local_model_type(path_or_id)
     if model_type in INKLING2_MODEL_TYPES:
-        from mlx_lm.utils import load_model, load_tokenizer
-
         from agents.architectures.inkling2 import Model as Inkling2Model
         from agents.architectures.inkling2 import ModelArgs as Inkling2ModelArgs
 
-        def _get_inkling2_classes(config: dict[str, Any]) -> tuple[type[Any], type[Any]]:
-            if config.get("model_type") in INKLING2_MODEL_TYPES:
-                return Inkling2Model, Inkling2ModelArgs
-            from mlx_lm.utils import _get_classes
-
-            return _get_classes(config)
-
-        model_path = Path(path_or_id)
-        model, config = load_model(
-            model_path,
-            lazy=False,
-            get_model_classes=_get_inkling2_classes,
-        )
-        tokenizer = load_tokenizer(model_path, eos_token_ids=_resolve_eos_token_ids(model_path, config))
-        return model, tokenizer
+        return _load_in_repo_model(path_or_id, INKLING2_MODEL_TYPES, Inkling2Model, Inkling2ModelArgs)
 
     if model_type in MUSE_GLIMMER_MODEL_TYPES:
-        from mlx_lm.utils import load_model, load_tokenizer
-
         from agents.architectures.muse_glimmer.config import ModelArgs as MuseGlimmerModelArgs
         from agents.architectures.muse_glimmer.model import Model as MuseGlimmerModel
 
-        def _get_muse_glimmer_classes(config: dict[str, Any]) -> tuple[type[Any], type[Any]]:
-            if config.get("model_type") in MUSE_GLIMMER_MODEL_TYPES:
-                return MuseGlimmerModel, MuseGlimmerModelArgs
-            from mlx_lm.utils import _get_classes
-
-            return _get_classes(config)
-
-        model_path = Path(path_or_id)
-        model, config = load_model(
-            model_path,
-            lazy=False,
-            get_model_classes=_get_muse_glimmer_classes,
+        return _load_in_repo_model(
+            path_or_id, MUSE_GLIMMER_MODEL_TYPES, MuseGlimmerModel, MuseGlimmerModelArgs
         )
-        tokenizer = load_tokenizer(model_path, eos_token_ids=_resolve_eos_token_ids(model_path, config))
-        return model, tokenizer
 
     from mlx_lm import load
 
@@ -273,10 +271,13 @@ class _MuseGlimmerStreamFilter:
     _HEADER_PATTERN = re.compile(r"(?:<\|start\|>\s*assistant\b)?\s*to=([^\s<]+)<\|message\|>")
     _ATEM_OPEN = "<atem:function_calls>"
     _ATEM_CLOSE = "</atem:function_calls>"
-    _END_MARKERS = (
+    _CONTROL_MARKERS = (
         "<|eom|>",
         "<|eot|>",
         "<|end_of_text|>",
+    )
+    _END_MARKERS = (
+        *_CONTROL_MARKERS,
         "<|start|>",
         _ATEM_OPEN,
     )
@@ -314,6 +315,7 @@ class _MuseGlimmerStreamFilter:
                 or stripped.startswith("<|start|>")
                 or "<|message|>".startswith(stripped)
                 or cls._ATEM_OPEN.startswith(stripped)
+                or any(marker.startswith(stripped) for marker in cls._CONTROL_MARKERS)
             )
         if stripped in ("t", "to"):
             return True
@@ -352,13 +354,20 @@ class _MuseGlimmerStreamFilter:
 
             if not self._in_visible:
                 match = self._HEADER_PATTERN.search(self._buffer)
-                atem_pos = self._buffer.find(self._ATEM_OPEN) if not self._saw_markup else -1
-                if atem_pos != -1 and (match is None or atem_pos < match.start()):
-                    if atem_pos:
-                        self._emit_visible(output, self._buffer[:atem_pos])
-                    self._in_atem = True
-                    self._buffer = self._buffer[atem_pos + len(self._ATEM_OPEN) :]
-                    continue
+                if not self._saw_markup:
+                    inline_pos = -1
+                    inline_marker = ""
+                    for marker in (self._ATEM_OPEN, *self._CONTROL_MARKERS):
+                        idx = self._buffer.find(marker)
+                        if idx != -1 and (inline_pos == -1 or idx < inline_pos):
+                            inline_pos = idx
+                            inline_marker = marker
+                    if inline_pos != -1 and (match is None or inline_pos < match.start()):
+                        if inline_pos:
+                            self._emit_visible(output, self._buffer[:inline_pos])
+                        self._in_atem = inline_marker == self._ATEM_OPEN
+                        self._buffer = self._buffer[inline_pos + len(inline_marker) :]
+                        continue
                 if match is not None:
                     if match.start() and not self._saw_markup:
                         self._emit_visible(output, self._buffer[: match.start()])
@@ -395,10 +404,8 @@ class _MuseGlimmerStreamFilter:
                     self._need_separator = True
                 if end_marker == "<|start|>":
                     self._buffer = self._buffer[end_pos:]
-                elif end_marker == self._ATEM_OPEN:
-                    self._in_atem = True
-                    self._buffer = self._buffer[end_pos + len(end_marker) :]
                 else:
+                    self._in_atem = end_marker == self._ATEM_OPEN
                     self._buffer = self._buffer[end_pos + len(end_marker) :]
                 continue
             retained = _stop_prefix_length(self._buffer, self._END_MARKERS)
