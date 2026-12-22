@@ -87,9 +87,9 @@ def _stem(word: str) -> str:
     """Fold common English inflections so "decided" and "decide" share a term."""
     if len(word) > 5 and word.endswith("ing"):
         word = word[:-3]
-    elif len(word) > 4 and word.endswith("ed"):
-        word = word[:-2]
-    elif len(word) > 4 and word.endswith("es") and word[:-2].endswith(_SIBILANTS):
+    elif len(word) > 4 and (
+        word.endswith("ed") or (word.endswith("es") and word[:-2].endswith(_SIBILANTS))
+    ):
         word = word[:-2]
     elif len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
         word = word[:-1]
