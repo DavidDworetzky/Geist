@@ -353,7 +353,7 @@ class MembershipMember:
     public_key_thumbprint: str
     public_key: str
     state: MembershipDeviceState
-    device_tier: DeviceKeyTier = "hardware"
+    device_tier: DeviceKeyTier = "software"
 
     def normalized(self, *, license_id: str) -> MembershipMember:
         """Validate canonical key/thumbprint/activation ID binding and return normalized copy."""
@@ -366,6 +366,8 @@ class MembershipMember:
             raise MembershipVerificationError("Member activationId does not match SPKI/license")
         if self.state not in _STATE_RANK:
             raise MembershipVerificationError(f"Invalid member state: {self.state!r}")
+        if self.device_tier not in ("hardware", "software"):
+            raise MembershipVerificationError(f"Invalid member device tier: {self.device_tier!r}")
         return MembershipMember(
             activation_id=act_id,
             public_key_thumbprint=expected_thumbprint,

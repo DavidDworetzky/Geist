@@ -41,7 +41,13 @@ class RelayAuditLog:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or (default_data_dir() / "relay-audit.log")
         self._lock = threading.Lock()
+        self._corrupted = False
         self._last_hash = self._recover_last_hash()
+
+    @property
+    def is_corrupted(self) -> bool:
+        """Return True when the on-disk audit tail could not be parsed during startup recovery."""
+        return self._corrupted
 
     def _recover_last_hash(self) -> str:
         if not self.path.is_file():
@@ -58,9 +64,12 @@ class RelayAuditLog:
             parsed = json.loads(last_line)
             if isinstance(parsed, dict) and isinstance(parsed.get("entry_hash"), str):
                 return str(parsed["entry_hash"])
+            self._corrupted = True
+            return hashlib.sha256(last_line.encode("utf-8")).hexdigest()
         except (OSError, json.JSONDecodeError):
+            self._corrupted = True
             logger.warning("Unable to recover previous hash from %s", self.path.name)
-        return GENESIS_HASH
+            return hashlib.sha256(last_line.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _compute_entry_hash(record_without_hash: dict[str, Any]) -> str:
@@ -132,7 +141,10 @@ class RelayAuditLog:
 
     def verify_chain(self) -> bool:
         """Verify that every entry in the audit log links cleanly to its predecessor."""
-        entries = self.read_entries()
+        try:
+            entries = self.read_entries()
+        except (OSError, json.JSONDecodeError):
+            return False
         expected_prev = GENESIS_HASH
         for entry in entries:
             if not isinstance(entry, dict):

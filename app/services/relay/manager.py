@@ -285,10 +285,25 @@ class RelayManager:
             device_id=mesh_client.activation_id,
         )
 
-        # Wait until disconnected or stop requested.
+        # Wait until either stop is requested or SignalR disconnects without busy-polling.
         stop_event = self._stop_event
-        while stop_event is not None and not stop_event.is_set() and signaling.is_connected:
-            await asyncio.sleep(0.05)
+        if stop_event is None or stop_event.is_set() or not signaling.is_connected:
+            return
+        stop_task = asyncio.create_task(stop_event.wait())
+        disc_task = asyncio.create_task(signaling.wait_disconnected())
+        try:
+            _, pending = await asyncio.wait(
+                {stop_task, disc_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for waiter in pending:
+                waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await waiter
+        finally:
+            for waiter in (stop_task, disc_task):
+                if not waiter.done():
+                    waiter.cancel()
 
     async def _run_loop(self) -> None:
         backoff = self.config.initial_backoff_seconds
@@ -362,6 +377,8 @@ class RelayManager:
                 )
                 return
 
+            # Pitchblend SyncHub shares a monotonic sequence per (sessionId, role):
+            # the SDP answer uses sequence=1, so outbound ICE candidates start at 2.
             ice_seq = 1
 
             async def _forward_local_ice(candidate: dict[str, Any]) -> None:

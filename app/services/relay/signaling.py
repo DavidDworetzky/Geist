@@ -614,6 +614,7 @@ class PitchblendSignalingClient:
         self._handlers: list[SignalREventHandler] = []
         self._session_peers: dict[str, tuple[str, SyncPeerRole]] = {}
         self._connected = False
+        self._disconnected_event: asyncio.Event | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -664,11 +665,24 @@ class PitchblendSignalingClient:
             raise
 
         self._connected = True
+        self._disconnected_event = asyncio.Event()
         self._recv_task = asyncio.create_task(self._receive_loop())
+
+    async def wait_disconnected(self) -> None:
+        """Block until the SignalR WebSocket connection terminates."""
+        event = self._disconnected_event
+        if not self._connected or event is None:
+            return
+        await event.wait()
+
+    def _mark_disconnected(self) -> None:
+        self._connected = False
+        if self._disconnected_event is not None:
+            self._disconnected_event.set()
 
     async def close(self) -> None:
         """Close the SignalR WebSocket connection and fail any pending invocations."""
-        self._connected = False
+        self._mark_disconnected()
         recv_task = self._recv_task
         self._recv_task = None
         if recv_task is not None and not recv_task.done():
@@ -979,13 +993,14 @@ class PitchblendSignalingClient:
                     elif frame_type == 6:
                         continue
                     elif frame_type == 7:
-                        self._connected = False
+                        self._mark_disconnected()
                         return
         except asyncio.CancelledError:
+            self._mark_disconnected()
             raise
         except Exception as error:
             logger.debug("SignalR receive loop ended: %s", error)
-            self._connected = False
+            self._mark_disconnected()
             for future in list(self._pending.values()):
                 if not future.done():
                     future.set_exception(SignalingError(f"SignalR disconnected: {error}"))

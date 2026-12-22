@@ -82,6 +82,24 @@ class RelayRuntimeHooks:
     list_chats: Callable[[int, int], Any]
     get_chat_history: Callable[[int, int, int], Any]
     start_chat_stream: Callable[[str, int | None, int, ToolOrigin], Iterator[ChatStreamEvent]]
+    chat_belongs_to_workspace: Callable[[int, int], bool] | None = None
+
+
+def _parse_int_arg(
+    args: Mapping[str, Any],
+    key: str,
+    default: int,
+    *,
+    minimum: int = 1,
+    maximum: int | None = None,
+) -> int | None:
+    """Parse a strict JSON integer argument, rejecting bools, strings, floats, and nulls."""
+    value = args.get(key, default)
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        return None
+    if maximum is not None and value > maximum:
+        return maximum
+    return value
 
 
 def build_default_runtime_hooks() -> RelayRuntimeHooks:
@@ -95,12 +113,25 @@ def build_default_runtime_hooks() -> RelayRuntimeHooks:
         run_controls,
     )
     from app.models.database.chat_session import (
+        ChatSession,
         get_paginated_chat_history,
         get_paginated_chat_sessions,
     )
+    from app.models.database.database import SessionLocal
     from app.models.database.geist_user import get_default_workspace
     from app.services.tool_approvals import approval_registry
     from app.services.user_settings_service import UserSettingsService
+
+    def _chat_belongs_to_workspace(chat_id: int, workspace_id: int) -> bool:
+        with SessionLocal() as session:
+            row = (
+                session.query(ChatSession)
+                .filter(ChatSession.chat_session_id == chat_id)
+                .first()
+            )
+            if row is None:
+                return False
+            return row.user_id is None or int(row.user_id) == workspace_id
 
     def _start_chat_stream(
         prompt: str,
@@ -141,6 +172,7 @@ def build_default_runtime_hooks() -> RelayRuntimeHooks:
             session_id, page, page_size
         ),
         start_chat_stream=_start_chat_stream,
+        chat_belongs_to_workspace=_chat_belongs_to_workspace,
     )
 
 
@@ -254,22 +286,23 @@ class RelayBridge:
             self.membership.set_device_tier(normalized, tier)
 
     def update_membership(self, snapshot: VerifiedMembershipSnapshot) -> None:
-        """Replace verified mesh membership and immediately drop newly revoked sessions."""
+        """Replace verified mesh membership and drop sessions for revoked/suspended devices."""
         self.membership = snapshot
         for device_id in list(self._active_sessions):
             if not self._is_device_authorized(device_id):
-                self._revoked_devices.add(device_id)
-                for peer_session in list(self._active_sessions.get(device_id, [])):
+                member = snapshot.get_member(device_id)
+                if member is not None and member.state == "revoked":
+                    self._revoked_devices.add(normalize_uuid(device_id))
+                sessions = self._active_sessions.pop(device_id, [])
+                for peer_session in sessions:
                     peer_session.e2ee.close()
+                    with contextlib.suppress(RuntimeError):
+                        asyncio.get_running_loop().create_task(peer_session.close())
 
     def _device_tier(self, device_id: str) -> DeviceKeyTier:
+        """Return locally attested device tier, failing closed to ``software``."""
         normalized = normalize_uuid(device_id)
-        if normalized in self._device_tiers:
-            return self._device_tiers[normalized]
-        member = self.membership.get_member(normalized)
-        if member is not None:
-            return member.device_tier
-        return "software"
+        return self._device_tiers.get(normalized, "software")
 
     def _is_device_authorized(self, device_id: str) -> bool:
         try:
@@ -526,15 +559,32 @@ class RelayBridge:
             expires_at=datetime.fromtimestamp(session.e2ee.created_at + 3600.0, tz=UTC),
         )
 
-        response = await self._dispatch_op(
-            session=session,
-            principal=principal,
-            request_id=request_id,
-            op=op,
-            args=args,
-            signature=signature if isinstance(signature, str) else None,
-            payload_sha256=digest,
-        )
+        try:
+            response = await self._dispatch_op(
+                session=session,
+                principal=principal,
+                request_id=request_id,
+                op=op,
+                args=args,
+                signature=signature if isinstance(signature, str) else None,
+                payload_sha256=digest,
+            )
+        except Exception as error:
+            logger.exception("Relay request dispatch failed for op=%s", op)
+            self.audit.record(
+                "error",
+                outcome="internal_error",
+                device_id=session.device_id,
+                session_id=session.session_id,
+                request_id=request_id,
+                op=op,
+                payload_sha256=digest,
+                device_tier=session.device_tier,
+                reason=type(error).__name__,
+            )
+            response = self._error_response(
+                request_id, "internal_error", "Relay request failed unexpectedly"
+            )
         self._idempotency.record_response(
             device_id=session.device_id,
             request_id=request_id,
@@ -608,8 +658,12 @@ class RelayBridge:
         if op == "chats.list":
             if not principal.has_capability(OperatorCapability.WORKSPACE_READ):
                 return self._error_response(request_id, "forbidden", "Capability required")
-            page = max(1, int(args.get("page", 1)))
-            page_size = max(1, min(100, int(args.get("page_size", 20))))
+            page = _parse_int_arg(args, "page", 1, minimum=1)
+            page_size = _parse_int_arg(args, "page_size", 20, minimum=1, maximum=100)
+            if page is None or page_size is None:
+                return self._error_response(
+                    request_id, "invalid_args", "page and page_size must be positive integers"
+                )
             chats = await asyncio.to_thread(self.hooks.list_chats, page, page_size)
             self.audit.record(
                 "command",
@@ -629,8 +683,31 @@ class RelayBridge:
             chat_id = args.get("chat_id")
             if not isinstance(chat_id, int) or isinstance(chat_id, bool) or chat_id < 1:
                 return self._error_response(request_id, "invalid_args", "Valid chat_id is required")
-            page = max(1, int(args.get("page", 1)))
-            page_size = max(1, min(100, int(args.get("page_size", 20))))
+            page = _parse_int_arg(args, "page", 1, minimum=1)
+            page_size = _parse_int_arg(args, "page_size", 20, minimum=1, maximum=100)
+            if page is None or page_size is None:
+                return self._error_response(
+                    request_id, "invalid_args", "page and page_size must be positive integers"
+                )
+            if self.hooks.chat_belongs_to_workspace is not None:
+                owned = await asyncio.to_thread(
+                    self.hooks.chat_belongs_to_workspace, chat_id, principal.workspace_id
+                )
+                if not owned:
+                    self.audit.record(
+                        "command",
+                        outcome="rejected",
+                        device_id=session.device_id,
+                        session_id=session.session_id,
+                        request_id=request_id,
+                        op=op,
+                        payload_sha256=payload_sha256,
+                        device_tier=session.device_tier,
+                        reason="workspace_mismatch",
+                    )
+                    return self._error_response(
+                        request_id, "forbidden", "Chat does not belong to this workspace"
+                    )
             history = await asyncio.to_thread(
                 self.hooks.get_chat_history, chat_id, page, page_size
             )
@@ -742,6 +819,25 @@ class RelayBridge:
             if not isinstance(raw_chat_id, int) or isinstance(raw_chat_id, bool) or raw_chat_id < 1:
                 return self._error_response(request_id, "invalid_args", "Invalid chat_id")
             chat_id = raw_chat_id
+            if self.hooks.chat_belongs_to_workspace is not None:
+                owned = await asyncio.to_thread(
+                    self.hooks.chat_belongs_to_workspace, chat_id, principal.workspace_id
+                )
+                if not owned:
+                    self.audit.record(
+                        "command",
+                        outcome="rejected",
+                        device_id=session.device_id,
+                        session_id=session.session_id,
+                        request_id=request_id,
+                        op="chat.send",
+                        payload_sha256=payload_sha256,
+                        device_tier=session.device_tier,
+                        reason="workspace_mismatch",
+                    )
+                    return self._error_response(
+                        request_id, "forbidden", "Chat does not belong to this workspace"
+                    )
 
         events_iter = self.hooks.start_chat_stream(
             prompt.strip(),
@@ -821,7 +917,23 @@ class RelayBridge:
         session.background_tasks.add(task)
         task.add_done_callback(session.background_tasks.discard)
 
-        started = await asyncio.wait_for(run_started_future, timeout=10.0)
+        try:
+            started = await asyncio.wait_for(run_started_future, timeout=10.0)
+        except (TimeoutError, Exception) as error:
+            self.audit.record(
+                "error",
+                outcome="chat_start_failed",
+                device_id=session.device_id,
+                session_id=session.session_id,
+                request_id=request_id,
+                op="chat.send",
+                payload_sha256=payload_sha256,
+                device_tier=session.device_tier,
+                reason=type(error).__name__,
+            )
+            return self._error_response(
+                request_id, "chat_start_failed", "Failed to start chat run"
+            )
         run_id = started.get("run_id")
         self.audit.record(
             "command",
@@ -1120,7 +1232,13 @@ class RelayBridge:
         if peer_member is None:
             return self._error_response(request_id, "device_revoked", "Device is not active")
 
-        pending_expires = int(args.get("pending_expires_at", int(pending.expires_at_epoch)))
+        pending_expires = _parse_int_arg(
+            args, "pending_expires_at", int(pending.expires_at_epoch), minimum=0
+        )
+        if pending_expires is None:
+            return self._error_response(
+                request_id, "invalid_args", "pending_expires_at must be a non-negative integer"
+            )
         if pending_expires != int(pending.expires_at_epoch):
             self.audit.record(
                 "approval" if decision == "approve" else "deny",

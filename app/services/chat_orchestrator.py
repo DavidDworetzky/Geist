@@ -1276,7 +1276,12 @@ class ChatOrchestrator:
 
                     effective_origin = self.run_controls.origin(run.run_id)
                     if effective_origin == "relay" and context.origin != "relay":
-                        context = replace(context, origin="relay", local_operator=False)
+                        context = replace(
+                            context,
+                            origin="relay",
+                            local_operator=False,
+                            local_video_library=False,
+                        )
 
                     definition = self.registry.get(call.name, context)
                     invocation_approval = None

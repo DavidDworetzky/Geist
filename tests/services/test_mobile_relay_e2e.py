@@ -862,3 +862,169 @@ def test_unverified_rogue_signaling_offer_rejected_by_signaling():
                 "signature": rogue_signature,
             },
         )
+
+
+def test_review_hardening_regression_guards(tmp_path: Path):
+    async def _run() -> None:
+        node = P256DeviceIdentity.generate(device_tier="hardware")
+        phone = P256DeviceIdentity.generate(device_tier="hardware")
+        m_node = _member(node)
+        m_phone = _member(phone)
+        u1 = sign_membership_update(
+            identity=node,
+            license_id=LICENSE_ID,
+            revision=1,
+            action="bootstrap",
+            subject_activation_id=m_node.activation_id,
+            members=(m_node,),
+        )
+        u2 = sign_membership_update(
+            identity=node,
+            license_id=LICENSE_ID,
+            revision=2,
+            action="device_added",
+            subject_activation_id=m_phone.activation_id,
+            members=(m_node, m_phone),
+        )
+        membership = verify_membership_chain(LICENSE_ID, (u1, u2))
+
+        audit_path = tmp_path / "audit.log"
+        audit = RelayAuditLog(audit_path)
+        hooks_base, approvals, _ = _make_runtime_fixture()
+        hooks = RelayRuntimeHooks(
+            workspace_id_provider=hooks_base.workspace_id_provider,
+            run_controls=hooks_base.run_controls,
+            approval_registry=hooks_base.approval_registry,
+            list_chats=hooks_base.list_chats,
+            get_chat_history=hooks_base.get_chat_history,
+            start_chat_stream=hooks_base.start_chat_stream,
+            chat_belongs_to_workspace=lambda cid, ws_id: cid == 1 and ws_id == 1,
+        )
+        # Deliberately do NOT call bridge.set_device_tier(phone, "hardware"):
+        # unattested devices must fail closed to "software".
+        bridge = RelayBridge(
+            node_identity=node,
+            membership=membership,
+            hooks=hooks,
+            audit_log=audit,
+        )
+
+        offer, answer = LoopbackPeerTransport.create_pair()
+        server_task = asyncio.create_task(bridge.serve_transport(answer, session_id="sess-guard"))
+        session = await _client_handshake(
+            transport=offer,
+            identity=phone,
+            membership=membership,
+            session_id="sess-guard",
+        )
+
+        # 1. Invalid page argument returns invalid_args without killing the session.
+        bad_page, _ = await _send_rpc(offer, session, "chats.list", {"page": "nope"})
+        assert bad_page["ok"] is False
+        assert bad_page["error"]["code"] == "invalid_args"
+
+        # 2. Cross-workspace chat_id is rejected on both chats.history and chat.send.
+        forbidden_hist, _ = await _send_rpc(offer, session, "chats.history", {"chat_id": 999})
+        assert forbidden_hist["ok"] is False
+        assert forbidden_hist["error"]["code"] == "forbidden"
+
+        forbidden_send, _ = await _send_rpc(
+            offer, session, "chat.send", {"chat_id": 999, "prompt": "hi"}
+        )
+        assert forbidden_send["ok"] is False
+        assert forbidden_send["error"]["code"] == "forbidden"
+
+        # 3. Unattested device defaults to software tier and cannot approve Write calls.
+        pending = approvals.request(
+            run_id="run-guard",
+            call_id="call-guard",
+            tool_name="workspace.write_file",
+            arguments_fingerprint="arg-fp",
+            workspace_id=1,
+            definition_fingerprint="def-fp",
+            side_effect="filesystem_write",
+        )
+        req_id = generate_ulid()
+        sig_payload = ApprovalSignaturePayload(
+            approval_id=pending.approval_id,
+            call_id=pending.call_id,
+            run_id=pending.run_id,
+            target_node_id=m_node.activation_id,
+            device_id=m_phone.activation_id,
+            approval_nonce=pending.approval_nonce,
+            tool_name=pending.tool_name,
+            arguments_fingerprint=pending.arguments_fingerprint,
+            definition_fingerprint=pending.definition_fingerprint,
+            decision="approve",
+            pending_expires_at=int(pending.expires_at_epoch),
+            request_id=req_id,
+        )
+        approve_resp, _ = await _send_rpc(
+            offer,
+            session,
+            "run.approve",
+            {
+                "run_id": pending.run_id,
+                "approval_id": pending.approval_id,
+                "call_id": pending.call_id,
+                "approval_nonce": pending.approval_nonce,
+                "target_node_id": m_node.activation_id,
+            },
+            request_id=req_id,
+            sig=sign_tool_approval(phone, sig_payload),
+        )
+        assert approve_resp["ok"] is False
+        assert approve_resp["error"]["code"] == "software_tier_approval_denied"
+
+        # 4. Suspending a device drops its active session without permanently blacklisting it.
+        u3_suspend = sign_membership_update(
+            identity=node,
+            license_id=LICENSE_ID,
+            revision=3,
+            action="snapshot",
+            subject_activation_id=None,
+            members=(m_node, _member(phone, state="suspended")),
+        )
+        suspended_snap = verify_membership_chain(
+            LICENSE_ID, (u3_suspend,), trusted_anchor=membership
+        )
+        bridge.update_membership(suspended_snap)
+        await asyncio.wait_for(server_task, timeout=2.0)
+
+        u4_restore = sign_membership_update(
+            identity=node,
+            license_id=LICENSE_ID,
+            revision=4,
+            action="snapshot",
+            subject_activation_id=None,
+            members=(m_node, m_phone),
+        )
+        restored_snap = verify_membership_chain(
+            LICENSE_ID, (u4_restore,), trusted_anchor=suspended_snap
+        )
+        bridge.update_membership(restored_snap)
+
+        offer2, answer2 = LoopbackPeerTransport.create_pair()
+        server_task_2 = asyncio.create_task(
+            bridge.serve_transport(answer2, session_id="sess-restored")
+        )
+        session2 = await _client_handshake(
+            transport=offer2,
+            identity=phone,
+            membership=restored_snap,
+            session_id="sess-restored",
+        )
+        ok_resp, _ = await _send_rpc(offer2, session2, "node.status")
+        assert ok_resp["ok"] is True
+        await offer2.close()
+        await asyncio.wait_for(server_task_2, timeout=2.0)
+
+        # 5. Corrupted audit log tail causes verify_chain() -> False and flags is_corrupted.
+        assert audit.verify_chain() is True
+        with audit_path.open("a", encoding="utf-8") as handle:
+            handle.write("{corrupt-tail\n")
+        assert audit.verify_chain() is False
+        reloaded_audit = RelayAuditLog(audit_path)
+        assert reloaded_audit.is_corrupted is True
+
+    asyncio.run(_run())
