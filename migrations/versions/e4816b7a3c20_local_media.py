@@ -38,6 +38,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_table("media_job")
-    for name in ("image_model", "video_model"):
-        op.drop_column("user_settings", name)
+    inspector = sa.inspect(op.get_bind())
+    if inspector.has_table("media_job"):
+        op.drop_table("media_job")
+    columns = {column["name"] for column in inspector.get_columns("user_settings")}
+    columns_to_drop = [name for name in ("image_model", "video_model") if name in columns]
+    if columns_to_drop:
+        with op.batch_alter_table("user_settings") as batch_op:
+            for name in columns_to_drop:
+                batch_op.drop_column(name)

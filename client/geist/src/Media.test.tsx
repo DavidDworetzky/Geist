@@ -1,7 +1,7 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { MediaCard, MediaComposer, MediaSettings } from './Media';
+import MediaGallery, { MediaCard, MediaComposer, MediaSettings } from './Media';
 
 const originalFetch = global.fetch;
 const profile = {
@@ -138,4 +138,60 @@ test('a completed card links both exports on the current origin', async () => {
     'href',
     '/api/v1/media/jobs/sample/file/webm?download=true',
   );
+});
+
+test('gallery renders cards from the list response without per-card fetches', async () => {
+  const jobs = [
+    {
+      id: 'job-1',
+      kind: 'image',
+      model: 'flux-klein-4b',
+      status: 'succeeded',
+      chat_id: 1,
+      bytes: 200000,
+      created: '2026-12-20T00:00:00Z',
+      recipe: {
+        model: 'flux-klein-4b',
+        prompt: 'First mountain',
+        size: '1024x1024',
+        steps: 4,
+        sampler: 'euler',
+        seed: 1,
+      },
+    },
+    {
+      id: 'job-2',
+      kind: 'video',
+      model: 'wan-1.3b',
+      status: 'succeeded',
+      chat_id: 2,
+      bytes: 500000,
+      created: '2026-12-20T00:01:00Z',
+      recipe: {
+        model: 'wan-1.3b',
+        prompt: 'Second river',
+        size: '832x480',
+        steps: 28,
+        sampler: 'dpm++2m',
+        scheduler: 'simple',
+        guidance: 4,
+        flow_shift: 5,
+        seconds: 5,
+        seed: 2,
+      },
+    },
+  ];
+  const fetcher = jest.fn(() => response(jobs));
+  global.fetch = fetcher;
+
+  render(
+    <MemoryRouter>
+      <MediaGallery />
+    </MemoryRouter>,
+  );
+
+  expect(await screen.findByText('First mountain')).toBeInTheDocument();
+  expect(screen.getByText('Second river')).toBeInTheDocument();
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(fetcher).toHaveBeenCalledWith('/api/v1/media/jobs?offset=0', { method: 'GET' });
 });
