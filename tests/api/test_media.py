@@ -824,6 +824,75 @@ def test_remote_operator_cannot_inherit_private_stack(client, monkeypatch):
     assert client.post(API + "/jobs", json=body).status_code == 422
 
 
+def test_gallery_list_scrubs_private_stacks_for_remote_operators(client, monkeypatch):
+    from app.security.operator import OperatorCapability, OperatorPrincipal, get_operator_principal
+
+    identifier = add_adapter(client)
+    stack = [{"id": identifier, "weight": 0.5}]
+    monkeypatch.setattr(native, "render", fake_render)
+    body = {"model": video_loras.MODEL, "request_id": "gallery-video-1", "prompt": "Lake"}
+    job = client.post(API + "/jobs", json={**body, "loras": stack}).json()
+    wait_for(client, job["id"], "succeeded")
+    [local] = client.get(API + "/jobs").json()
+    assert local["recipe"]["loras"] == stack
+    assert local["lora_names"] == {identifier: "Private style 0"}
+    principal = OperatorPrincipal(
+        "remote", "remote", 1, False, frozenset({OperatorCapability.WORKSPACE_READ})
+    )
+    with monkeypatch.context() as patch:
+        patch.setitem(client.app.dependency_overrides, get_operator_principal, lambda: principal)
+        [remote] = client.get(API + "/jobs").json()
+        detail = client.get(API + "/jobs/" + job["id"]).json()
+    for row in (remote, detail):
+        assert row["private_loras"] is True
+        assert "loras" not in row["recipe"] and "lora_names" not in row
+        assert identifier not in json.dumps(row)
+
+
+def test_lora_render_stages_adapters_beside_cached_runtime(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    adapter = {"id": "a" * 64, "weight": 0.5}
+    spec = native.recipe(
+        video_loras.MODEL,
+        native.WanOptions(prompt="A private prompt", seed=0, loras=[adapter]),
+        11,
+    )
+    staged: list[tuple[int, Path]] = []
+    launched = []
+
+    def stage(workspace, model, stack, folder, cancel):
+        staged.append((workspace, folder))
+        (folder / "adapter0.safetensors").write_bytes(b"adapter")
+        return "<lora:adapter0.safetensors:0.50000000>"
+
+    def record(folder, args, cancel, timeout, *, runtime_dir=None):
+        launched.append(args[0])
+        assert runtime_dir == runtime
+        if args[0] == "sd-cli":
+            assert args[args.index("--lora-model-dir") + 1] == "."
+            assert (folder / "adapter0.safetensors").is_file()
+            assert not list(runtime.glob("adapter*"))
+            prompt = (folder / "prompt.txt").read_text()
+            assert prompt == spec["prompt"] + " <lora:adapter0.safetensors:0.50000000>"
+            for frame in range(81):
+                (folder / f"frame_{frame:03}.png").touch()
+
+    monkeypatch.setattr(native, "root", lambda: tmp_path)
+    monkeypatch.setattr(native.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+    monkeypatch.setattr(native, "ensure_runtime", lambda cancel: runtime)
+    monkeypatch.setattr(native, "ensure_verified", lambda *_: None)
+    monkeypatch.setattr(native, "device", lambda folder: "cuda0")
+    monkeypatch.setattr(native, "execute", record)
+    monkeypatch.setattr(video_loras, "stage", stage)
+    with pytest.raises(ValueError, match="workspace"):
+        native.render(spec, tmp_path / "missing", threading.Event(), lambda _: None)
+    native.render(spec, tmp_path / "out", threading.Event(), lambda _: None, workspace=7)
+    assert [workspace for workspace, _ in staged] == [7]
+    assert staged[0][1] != runtime and not staged[0][1].exists()
+    assert launched == ["sd-cli", "ffmpeg", "ffmpeg"]
+
+
 def test_default_stack_and_direct_overrides(client, monkeypatch):
     first, second = add_adapter(client), add_adapter(client, 1)
     stack = [{"id": first, "weight": 0.6}, {"id": second, "weight": -0.3}]
