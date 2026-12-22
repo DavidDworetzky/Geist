@@ -229,6 +229,25 @@ def test_rejects_shared_phrases_with_different_subjects(query, message):
     assert not semantic_recall.near_miss(query, "A completely different paraphrase")
 
 
+@pytest.mark.parametrize(
+    "query,message",
+    [
+        ("how do we back up the database", "We back up our database every night to the NAS."),
+        (
+            "when is the team offsite in spring",
+            "The team offsite is scheduled for the spring retreat at the lake.",
+        ),
+        (
+            "what did we decide about the backups for our servers",
+            "We decided the server backup runs hourly.",
+        ),
+        ("move standup to the afternoon", "The standup moved to the afternoon."),
+    ],
+)
+def test_keeps_paraphrases_that_share_only_function_words(query, message):
+    assert not semantic_recall.near_miss(query, message)
+
+
 def test_real_manager_with_synthetic_local_download(workspace_client, tmp_path, monkeypatch):
     import hashlib
     from pathlib import Path
