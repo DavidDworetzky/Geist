@@ -5,9 +5,11 @@ import logging
 import os
 import platform
 import threading
+from collections.abc import Generator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
+from uuid import uuid4
 
 import anyio
 import uvicorn
@@ -29,7 +31,7 @@ from agents.model_catalog import default_local_model_id
 from agents.model_load_errors import ModelMemoryError
 from agents.model_load_status import model_load_status_registry
 from agents.models.agent_completion import AgentCompletion
-from agents.models.tool_calling import ModelRequestConfig, ToolContext
+from agents.models.tool_calling import ChatMessage, ModelRequestConfig, ToolContext
 from agents.online_agent import OnlineAgent
 from agents.prompt.prompt import AGENT_PROMPTS, TOOL_USE_PROMPT
 from app.api.v1.endpoints.files import router as files_router
@@ -56,11 +58,13 @@ from app.models.completion import (
     FileRevertParams,
     InitializeAgentParams,
     RunInstructionParams,
+    SideConversationParams,
     ToolApprovalParams,
     ToolToggleParams,
 )
 from app.models.database.agent_preset import AgentPreset
 from app.models.database.chat_session import (
+    ChatSession,
     get_all_chat_history,
     get_chat_history,
     get_paginated_chat_history,
@@ -87,7 +91,12 @@ from app.security.operator import (
     require_operator_capability,
 )
 from app.services import media
-from app.services.chat_orchestrator import ChatOrchestrator, ChatStreamEvent, RunControlRegistry
+from app.services.chat_orchestrator import (
+    ChatOrchestrator,
+    ChatStreamEvent,
+    RunCapacityError,
+    RunControlRegistry,
+)
 from app.services.conversation_search import resolve_citation, search_chat_messages
 from app.services.goal_runtime import DatabaseGoalStore, GoalRuntimeRegistry
 from app.services.job_queue import start_worker, stop_worker
@@ -742,12 +751,141 @@ def stream_chat_completion(params: CompleteTextParams, chat_id: int | None = Non
         yield sse_event(event.event, event.payload)
 
 
-async def async_stream_chat_completion(params: CompleteTextParams, chat_id: int | None = None):
-    events = stream_chat_events(params, chat_id, yield_approval_wait=True)
+def _side_source_is_restricted(workspace_id: int, source_chat_id: int | None) -> bool:
+    if source_chat_id is None:
+        return False
+    # A chat can become local-only after the client snapshots it. Read only
+    # its privacy flag and fail closed if the source is no longer accessible.
+    with SessionLocal() as session:
+        taint = (
+            session.query(ChatSession.local_only_taint)
+            .filter_by(user_id=workspace_id, chat_session_id=source_chat_id)
+            .scalar()
+        )
+        return taint is not False
+
+
+def stream_side_conversation(
+    params: SideConversationParams, workspace_id: int
+) -> Generator[ChatStreamEvent]:
+    # Do not enter the durable tool/goal loop, even on errors or cancellation.
+    run_id = uuid4().hex
+    try:
+        cancellation = run_controls.start(run_id, workspace_id=workspace_id)
+    except RunCapacityError as error:
+        yield ChatStreamEvent("error", {"message": str(error)})
+        yield ChatStreamEvent("done", {"chat_id": None})
+        return
+
+    ids = {"run_id": run_id, "chat_id": None}
+    try:
+        run_controls.seal(run_id)
+        yield ChatStreamEvent("run_started", ids)
+        settings = UserSettingsService.get_or_create_workspace_settings_by_id(workspace_id)
+        online = settings.default_agent_type == "online"
+        if online and (
+            params.local_only
+            or settings.privacy_mode == "local_only"
+            or _side_source_is_restricted(workspace_id, params.source_chat_id)
+        ):
+            yield ChatStreamEvent(
+                "error", {"message": "Choose a local model for this local-only conversation."}
+            )
+            yield ChatStreamEvent("done", ids)
+            return
+        config = ModelRequestConfig(
+            max_tokens=settings.default_max_tokens,
+            temperature=settings.default_temperature,
+            top_p=settings.default_top_p,
+            frequency_penalty=settings.default_frequency_penalty,
+            presence_penalty=settings.default_presence_penalty,
+        )
+        messages = [
+            ChatMessage(
+                role="system",
+                content=chat_system_prompt(False)
+                + "\n\nThis is a temporary side conversation. Use prior messages only as "
+                "context. Answer the latest question directly without resuming the main "
+                "task or claiming to perform actions. No tools are available.",
+            )
+        ]
+        # Preserve unanswered questions without sending adjacent user roles.
+        pending: list[str] = []
+        for pair in params.context:
+            if not pair.user.strip():
+                continue
+            if not pair.ai.strip():
+                pending.append(f"Earlier unanswered question: {pair.user}")
+                continue
+            messages.append(ChatMessage(role="user", content="\n\n".join([*pending, pair.user])))
+            pending.clear()
+            messages.append(ChatMessage(role="assistant", content=pair.ai))
+        messages.append(ChatMessage(role="user", content="\n\n".join([*pending, params.prompt])))
+
+        if cancellation.is_set():
+            yield ChatStreamEvent("cancelled", ids)
+            yield ChatStreamEvent("done", ids)
+            return
+
+        answer = ""
+        with media.text_turn(not online):
+            agent = get_active_agent(AgentType.HTTPAGENT if online else AgentType.LOCALAGENT)
+            # Loading may block. Do not start inference after a stop during the load.
+            if cancellation.is_set():
+                yield ChatStreamEvent("cancelled", ids)
+                yield ChatStreamEvent("done", ids)
+                return
+            events = (
+                agent.stream_model_turn(messages, [], config, cancellation=cancellation)
+                if isinstance(agent, OnlineAgent)
+                else agent.stream_model_turn(messages, [], config)
+            )
+            try:
+                while not cancellation.is_set():
+                    event = next(events, None)
+                    if event is None or cancellation.is_set():
+                        break
+                    if event.kind == "text_delta":
+                        yield ChatStreamEvent("delta", {"text": event.text})
+                    elif event.kind == "turn_complete":
+                        if event.turn and not event.turn.tool_calls:
+                            answer = event.turn.text
+                        break
+            finally:
+                close = getattr(events, "close", None)
+                if callable(close):
+                    close()
+        if cancellation.is_set():
+            yield ChatStreamEvent("cancelled", ids)
+        elif answer.strip():
+            yield ChatStreamEvent("final", {**ids, "message": [answer]})
+        else:
+            yield ChatStreamEvent("error", {"message": "Side reply incomplete. Try again."})
+    except ModelMemoryError as error:
+        yield ChatStreamEvent("error", {"message": str(error), "model_load": error.to_status()})
+    except (media.MediaBusyError, LocalModelBusyError) as error:
+        yield ChatStreamEvent("error", {"message": str(error)})
+    except Exception as error:
+        # Provider exceptions may contain private prompts or response bodies.
+        logger.error("Side conversation %s failed (%s)", run_id, type(error).__name__)
+        yield ChatStreamEvent("error", {"message": "Side conversation failed. Check your model."})
+    finally:
+        run_controls.finish(run_id)
+    yield ChatStreamEvent("done", ids)
+
+
+async def async_stream_chat_completion(
+    params: CompleteTextParams | SideConversationParams, chat_id: int | None = None
+):
     run_id: str | None = None
     completed = False
     workspace = await run_in_threadpool(get_default_workspace)
     workspace_id = workspace.workspace_id
+    events = (
+        stream_side_conversation(params, workspace_id)
+        if isinstance(params, SideConversationParams)
+        else stream_chat_events(params, chat_id, yield_approval_wait=True)
+    )
     try:
         async for event in iterate_in_threadpool(events):
             if event.event == "run_started":
@@ -894,6 +1032,14 @@ def create_app(
     def complete_text_endpoint(params: CompleteTextParams, request: Request) -> AgentCompletion:
         authorize_requested_workspace_root(params, request)
         return run_chat_completion(params)
+
+    @agent_router.post("/side_conversation")
+    async def side_conversation(params: SideConversationParams):
+        return StreamingResponse(
+            async_stream_chat_completion(params),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     @agent_router.post("/complete_text_stream")
     async def complete_text_stream_endpoint(params: CompleteTextParams, request: Request):

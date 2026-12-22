@@ -9,6 +9,7 @@ import useChatMemory, { MemoryScope } from './Hooks/useChatMemory';
 import useOverflowObserver from './Hooks/useOverflowObserver';
 import useChatWorkspace from './Hooks/useChatWorkspace';
 import ChatTextArea from './Components/ChatTextArea';
+import { useSideConversation, sideCommand } from './Components/SideConversation';
 import ChatMessageSearch, { MessageMatch } from './Components/ChatMessageSearch';
 import { MediaComposer } from './Media';
 import EnhancedChatInput from './Components/EnhancedChatInput';
@@ -81,6 +82,7 @@ const Chat = () => {
   const [missingSearchMessage, setMissingSearchMessage] = useState(false);
   const firstLoadedTurn = useRef(0);
   const loadedHistoryChat = useRef<string>();
+  const [historyPrivacy, setHistoryPrivacy] = useState<{ chatId: string; localOnly: boolean }>();
   const [chatTitles, setChatTitles] = useState<ChatTitles>(getInitialChatTitles);
   const [editingChatId, setEditingChatId] = useState<number | null>(null);
   const [chatTitleDraft, setChatTitleDraft] = useState('');
@@ -308,6 +310,7 @@ const Chat = () => {
   useLayoutEffect(() => {
     historyGeneration.current += 1;
     loadedHistoryChat.current = undefined;
+    setHistoryPrivacy(undefined);
     setMissingSearchMessage(false);
     historyRequestPending.current = false;
     setIsLoadingHistory(false);
@@ -365,6 +368,11 @@ const Chat = () => {
       });
 
       const total = data.total_messages || 0;
+      setHistoryPrivacy(previous => ({
+        chatId: currentChatId,
+        localOnly: data.local_only_taint === true
+          || (previous?.chatId === currentChatId && previous.localOnly),
+      }));
       loadedHistoryChat.current = currentChatId;
       firstLoadedTurn.current = Math.max(0, total - pageNum * PAGE_SIZE);
       setPage(pageNum);
@@ -525,12 +533,28 @@ const Chat = () => {
     ]);
   }, [completedTurn, refreshChatSessions, refreshFolders, routeChatId, state_chat_id]);
 
-  const submitDisabled = isSteering
-    || (isLoading && (!activeTurn?.run_id || activeTurn.status === 'cancelling'))
-    || isProcessingFiles || isMemoryLoading || localRuntimeBlocking;
+  const waitingForHistory = Boolean(chatId && historyPrivacy?.chatId !== chatId);
+  const sideDisabled = Boolean(userSettingsLoading || localRuntimeBlocking || waitingForHistory);
+  const side = useSideConversation({
+    chatId, assignedId: state_chat_id, disabled: sideDisabled, userSettings,
+    localOnly: historyPrivacy?.localOnly || activePrivacyMode === 'local_only'
+      || userSettings?.default_agent_type !== 'online',
+  });
+  const command = sideCommand(userInput);
+  const submitDisabled = command
+    ? localRuntimeBlocking
+    : isSteering || (isLoading && (!activeTurn?.run_id || activeTurn.status === 'cancelling'))
+      || isProcessingFiles || isMemoryLoading || localRuntimeBlocking;
 
   const handleSubmit = async (message: string) => {
     if (message.trim() && !submitDisabled) {
+      const requestedSide = sideCommand(message);
+      if (requestedSide) {
+        if (sideDisabled || requestedSide.question.length > 20000) return;
+        side.open(displayedHistory, requestedSide.question);
+        if (!side.busy || !requestedSide.question) setUserInput('');
+        return;
+      }
       jumpToLatest();
       if (isLoading) {
         if (await steerRun(message)) {
@@ -581,6 +605,7 @@ const Chat = () => {
   }, [chatId, fetchHistory, navigate, setDrawerState]);
 
   const handleNewChat = () => {
+    side.close();
     jumpToLatest();
     const newChatScope: MemoryScope = folderFilter === 'all'
       ? { kind: 'public' }
@@ -1309,6 +1334,7 @@ const Chat = () => {
           </aside>
 
           {missingSearchMessage && <p role="status">The matching message is no longer available.</p>}
+          {chatDrawerState === 'minimized' && side.panel}
           <div className="chat-composer-dock" aria-hidden={chatDrawerState === 'expanded'}>
             <div className="media-actions creation-mode" role="group" aria-label="Create">
               {(['text', 'image', 'video'] as const).map(mode => (
@@ -1322,6 +1348,16 @@ const Chat = () => {
                   {mode[0].toUpperCase() + mode.slice(1)}
                 </button>
               ))}
+              <button
+                type="button"
+                ref={side.trigger}
+                aria-expanded={side.isOpen}
+                title="Ask a temporary question (/btw)"
+                disabled={sideDisabled}
+                onClick={() => side.open(displayedHistory)}
+              >
+                Side chat
+              </button>
               <NavLink to="/media">Gallery</NavLink>
             </div>
             {creationMode !== 'text' ? (
@@ -1406,7 +1442,7 @@ const Chat = () => {
                 placeholder={isLoading ? 'Add instructions for the agent...' : localModelPlaceholder}
                 modelLoading={userSettings?.default_agent_type === 'local' && localRuntimeLoading}
                 onShowModelError={runtimeFailed ? () => setDismissedFailure(null) : undefined}
-                submitLabel={isLoading ? 'Add instructions' : 'Send'}
+                submitLabel={command ? 'Ask in side chat' : isLoading ? 'Add instructions' : 'Send'}
                 handleKeyDown={handleKeyDown}
                 rows={3}
                 sessionId={routeChatId ?? state_chat_id ?? 1}
@@ -1435,6 +1471,27 @@ const Chat = () => {
                   </button>
                 )}
               />
+              {waitingForHistory && chatId && historyLoadFailed && (
+                <p role="alert">
+                  Side chat needs this chat’s history.
+                  <button type="button" className="button button-small button-secondary"
+                    disabled={isLoadingHistory} onClick={() => void fetchHistory(1, chatId)}>
+                    Retry history
+                  </button>
+                </p>
+              )}
+              {command && waitingForHistory && !historyLoadFailed && (
+                <p role="status">Loading chat history. Send your side question when it’s ready.</p>
+              )}
+              {command && userSettingsLoading && !waitingForHistory && (
+                <p role="status">Loading settings. Send your side question when they’re ready.</p>
+              )}
+              {command && command.question.length > 20000 && (
+                <p role="alert">Shorten the side question to 20,000 characters.</p>
+              )}
+              {command?.question && side.busy && (
+                <p role="status">Wait for the side reply or stop it before asking again.</p>
+              )}
               {steeringError && <p role="alert">{steeringError}</p>}
               {steeringStatus && <p role="status">{steeringStatus}</p>}
             </div>

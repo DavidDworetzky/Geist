@@ -1560,6 +1560,75 @@ textarea:focus-visible {
     transform var(--geist-motion-standard) var(--geist-ease-emphasized);
 }
 
+.side-chat {
+  position: absolute;
+  z-index: 15;
+  top: var(--chat-toolbar-clearance);
+  right: var(--chat-scrollbar-lane);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(440px, 100%);
+  max-height: min(
+    calc(100% - var(--chat-toolbar-clearance) - 8px),
+    max(240px, calc(100% - var(--chat-toolbar-clearance) - var(--chat-composer-clearance) - 60px))
+  );
+  padding: 14px;
+  overflow: auto;
+  background: var(--geist-color-surface-strong);
+  border: 1px solid var(--geist-color-border-strong);
+  border-radius: var(--geist-radius-lg);
+  box-shadow: var(--geist-shadow-panel);
+}
+
+.side-chat header,
+.side-chat form {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.side-chat p {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--geist-color-text-muted);
+}
+
+.side-chat-log {
+  min-height: 3rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.side-chat-log:empty {
+  display: none;
+}
+
+.side-chat-log > * + * {
+  margin-top: 10px;
+}
+
+.side-question {
+  width: fit-content;
+  max-width: 90%;
+  margin-left: auto;
+  padding: 6px 10px;
+  background: var(--geist-color-surface);
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-md);
+}
+
+.side-chat textarea {
+  flex: 1;
+  min-width: 0;
+  padding: 9px;
+  resize: vertical;
+}
+
 .chat-runtime-notice {
   display: grid;
   gap: 8px;

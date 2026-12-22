@@ -597,6 +597,11 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
     execution?: {
       signal?: AbortSignal;
       agenticMode?: boolean;
+      sideContext?: {
+        context: Array<{ user: string; ai: string }>;
+        local_only: boolean;
+        source_chat_id?: number;
+      };
       onFinal?: (response: CompleteTextResponse) => void;
     },
   ) => {
@@ -621,16 +626,19 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
     );
 
     try {
-      const endpoint = currentChatId !== null
-        ? `/agent/complete_text_stream/${currentChatId}`
-        : '/agent/complete_text_stream';
+      const sideContext = execution?.sideContext;
+      const endpoint = sideContext
+        ? '/agent/side_conversation'
+        : currentChatId !== null
+          ? `/agent/complete_text_stream/${currentChatId}`
+          : '/agent/complete_text_stream';
 
       const response = await fetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
+        body: JSON.stringify(sideContext ? { prompt, ...sideContext } : {
           prompt,
           ...params,
           ...memorySettings,
@@ -779,6 +787,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
         return;
       }
       flushPendingText();
+      activeRunIdRef.current = null;
       abortControllerRef.current?.abort();
       dispatch({ type: 'CANCELLED' });
     } catch (error) {
