@@ -1,5 +1,6 @@
 """Native, one-shot diffusion and video encoding. No model code or network server."""
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -13,7 +14,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Literal
 
@@ -44,6 +45,7 @@ VIDEO_NEGATIVE = (
 _verified_lock = threading.Lock()
 _verified_cache: dict[tuple[str, str, str], tuple[int, int, int]] = {}
 _runtime_lock = threading.Lock()
+_active_runtimes: dict[Path, int] = {}
 
 
 class Prompt(BaseModel):
@@ -467,56 +469,116 @@ def _is_runtime_cache_valid(runtime_dir: Path, cancel: threading.Event) -> bool:
     return True
 
 
+def _prune_unused_runtimes_locked(runtime_root: Path, *, keep: Path) -> None:
+    if not runtime_root.is_dir():
+        return
+    for sibling in runtime_root.iterdir():
+        if sibling.name == keep.name or sibling.name.startswith(".staging-"):
+            continue
+        if _active_runtimes.get(sibling.resolve(), 0) > 0:
+            continue
+        if sibling.is_symlink() or sibling.is_file():
+            sibling.unlink(missing_ok=True)
+        elif sibling.is_dir():
+            shutil.rmtree(sibling, ignore_errors=True)
+
+
+def _release_runtime_locked(runtime_dir: Path, key: Path) -> None:
+    remaining = _active_runtimes.get(key, 0) - 1
+    if remaining > 0:
+        _active_runtimes[key] = remaining
+        return
+    _active_runtimes.pop(key, None)
+    runtime_root = root() / "runtime"
+    if runtime_dir.parent.resolve() == runtime_root.resolve() and all(k in PINS for k in RUNTIME):
+        current = runtime_root / _runtime_cache_key()
+        if key != current.resolve() and current.is_dir():
+            _prune_unused_runtimes_locked(runtime_root, keep=current)
+
+
+def _ensure_runtime_locked(cancel: threading.Event) -> Path:
+    runtime_root = root() / "runtime"
+    runtime_dir = runtime_root / _runtime_cache_key()
+    if _is_runtime_cache_valid(runtime_dir, cancel):
+        return runtime_dir
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(dir=runtime_root, prefix=".staging-"))
+    staging.chmod(0o700)
+    try:
+        unpack(staging, cancel)
+        extracted_files = {
+            entry.name: entry.stat().st_size
+            for entry in staging.iterdir()
+            if entry.is_file() and not entry.is_symlink()
+        }
+        source_signatures: dict[str, list[int]] = {}
+        for key in RUNTIME:
+            sig = _file_signature(component(key))
+            if sig is not None:
+                source_signatures[key] = list(sig)
+        if extracted_files and len(source_signatures) == len(RUNTIME):
+            (staging / ".ready.json").write_text(
+                json.dumps(
+                    {
+                        "pins": _runtime_pins(),
+                        "files": extracted_files,
+                        "source_signatures": source_signatures,
+                    },
+                    sort_keys=True,
+                ),
+                encoding="utf8",
+            )
+        if runtime_dir.is_symlink():
+            runtime_dir.unlink()
+        elif runtime_dir.exists():
+            shutil.rmtree(runtime_dir)
+        staging.replace(runtime_dir)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    _prune_unused_runtimes_locked(runtime_root, keep=runtime_dir)
+    return runtime_dir
+
+
 def ensure_runtime(cancel: threading.Event) -> Path:
     """Return a cached private runtime directory, unpacking pinned archives only on cache miss."""
     with _runtime_lock:
-        runtime_root = root() / "runtime"
-        runtime_dir = runtime_root / _runtime_cache_key()
-        if _is_runtime_cache_valid(runtime_dir, cancel):
-            return runtime_dir
-        runtime_root.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(dir=runtime_root, prefix=".staging-"))
-        staging.chmod(0o700)
-        try:
-            unpack(staging, cancel)
-            extracted_files = {
-                entry.name: entry.stat().st_size
-                for entry in staging.iterdir()
-                if entry.is_file() and not entry.is_symlink()
-            }
-            source_signatures: dict[str, list[int]] = {}
-            for key in RUNTIME:
-                sig = _file_signature(component(key))
-                if sig is not None:
-                    source_signatures[key] = list(sig)
-            if extracted_files and len(source_signatures) == len(RUNTIME):
-                (staging / ".ready.json").write_text(
-                    json.dumps(
-                        {
-                            "pins": _runtime_pins(),
-                            "files": extracted_files,
-                            "source_signatures": source_signatures,
-                        },
-                        sort_keys=True,
-                    ),
-                    encoding="utf8",
-                )
-            if runtime_dir.is_symlink():
-                runtime_dir.unlink()
-            elif runtime_dir.exists():
-                shutil.rmtree(runtime_dir)
-            staging.replace(runtime_dir)
-        except BaseException:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise
-        for sibling in runtime_root.iterdir():
-            if sibling.name == runtime_dir.name or sibling.name.startswith(".staging-"):
-                continue
-            if sibling.is_symlink() or sibling.is_file():
-                sibling.unlink(missing_ok=True)
-            elif sibling.is_dir():
-                shutil.rmtree(sibling, ignore_errors=True)
-        return runtime_dir
+        return _ensure_runtime_locked(cancel)
+
+
+_DEFAULT_ENSURE_RUNTIME = ensure_runtime
+
+
+@contextlib.contextmanager
+def _pin_runtime(runtime_dir: Path) -> Iterator[None]:
+    key = runtime_dir.resolve()
+    with _runtime_lock:
+        _active_runtimes[key] = _active_runtimes.get(key, 0) + 1
+    try:
+        yield
+    finally:
+        with _runtime_lock:
+            _release_runtime_locked(runtime_dir, key)
+
+
+@contextlib.contextmanager
+def _acquire_runtime(cancel: threading.Event) -> Iterator[Path]:
+    """Ensure and pin a runtime directory so concurrent cache updates cannot delete it mid-use."""
+    if ensure_runtime is _DEFAULT_ENSURE_RUNTIME:
+        with _runtime_lock:
+            runtime_dir = _ensure_runtime_locked(cancel)
+            key = runtime_dir.resolve()
+            _active_runtimes[key] = _active_runtimes.get(key, 0) + 1
+    else:
+        runtime_dir = ensure_runtime(cancel)
+        key = runtime_dir.resolve()
+        with _runtime_lock:
+            _active_runtimes[key] = _active_runtimes.get(key, 0) + 1
+    try:
+        yield runtime_dir
+    finally:
+        with _runtime_lock:
+            _release_runtime_locked(runtime_dir, key)
 
 
 def worker_environment(folder: Path) -> dict[str, str]:
@@ -594,9 +656,9 @@ def device(folder: Path) -> str:
 
 
 def check_runtime(cancel: threading.Event) -> None:
-    runtime_dir = ensure_runtime(cancel)
-    check(cancel)
-    device(runtime_dir)
+    with _acquire_runtime(cancel) as runtime_dir:
+        check(cancel)
+        device(runtime_dir)
 
 
 # A report consists of one short diagnostic and a staged file path.
@@ -672,15 +734,21 @@ def execute(
     report = None
     if args[0] == "sd-cli" and "--lora-model-dir" in args:
         report = _AdapterReport({p.name for p in folder.glob("adapter*.safetensors")})
-    with subprocess.Popen(
-        [str(binary_dir / (args[0] + EXE)), *args[1:]],
-        cwd=folder,
-        env=worker_environment(binary_dir),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE if report else subprocess.DEVNULL,
-        stderr=subprocess.STDOUT if report else subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    ) as process:
+    pin: contextlib.AbstractContextManager[None] = (
+        _pin_runtime(runtime_dir) if runtime_dir is not None else contextlib.nullcontext()
+    )
+    with (
+        pin,
+        subprocess.Popen(
+            [str(binary_dir / (args[0] + EXE)), *args[1:]],
+            cwd=folder,
+            env=worker_environment(binary_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if report else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if report else subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as process,
+    ):
         deadline = time.monotonic() + timeout
         try:
             # Poll the direct child, not EOF. Popen closes our read handle
@@ -737,87 +805,127 @@ def render(
         raise ValueError("Free at least 5 GB for native generation.")
     video = spec["kind"] == "video"
     width, height = spec["size"].split("x")
-    runtime_dir = ensure_runtime(cancel)
-    backend = device(runtime_dir)
-    weights, vae, encoder = MODELS[model][2]
-    for component_key in (weights, vae, encoder):
-        ensure_verified(component(component_key), component_key, cancel)
-    with tempfile.TemporaryDirectory(dir=root()) as tmp:
-        work_dir = Path(tmp)
-        prompt = spec["prompt"]
-        if spec.get("loras"):
-            if workspace is None:
-                raise ValueError("Missing local workspace")
-            stack = video_loras.Stack(loras=spec["loras"])
-            prompt += " " + video_loras.stage(workspace, model, stack, work_dir, cancel)
-        (work_dir / "prompt.txt").write_text(prompt, encoding="utf8")
-        args = [
-            "sd-cli",
-            "--backend",
-            backend,
-            "-M",
-            "vid_gen" if video else "img_gen",
-            "--diffusion-model",
-            str(component(weights)),
-            "--vae",
-            str(component(vae)),
-            "--t5xxl" if video else "--llm",
-            str(component(encoder)),
-            "--prompt-file",
-            "prompt.txt",
-            "-W",
-            width,
-            "-H",
-            height,
-            "--seed",
-            str(spec["seed"]),
-            "--steps",
-            str(spec["steps"]),
-            "--cfg-scale",
-            str(spec.get("guidance", 1)),
-            "--sampling-method",
-            spec["sampler"],
-            "--disable-image-metadata",
-            "-o",
-            "frame_%03d.png" if video else "image.png",
-        ]
-        if spec.get("loras"):
-            args.extend(["--lora-model-dir", "."])
-        if video:
-            args.extend(
-                [
-                    "--video-frames",
-                    str(spec["seconds"] * 16 + 1),
-                    "--fps",
-                    "16",
-                    "--flow-shift",
-                    str(spec["flow_shift"]),
-                    "--rng",
-                    "cpu",
-                    "--scheduler",
-                    spec["scheduler"],
-                ]
-            )
-            if spec["seconds"] > 1:
+    with _acquire_runtime(cancel) as runtime_dir:
+        backend = device(runtime_dir)
+        weights, vae, encoder = MODELS[model][2]
+        for component_key in (weights, vae, encoder):
+            ensure_verified(component(component_key), component_key, cancel)
+        with tempfile.TemporaryDirectory(dir=root()) as tmp:
+            work_dir = Path(tmp)
+            prompt = spec["prompt"]
+            if spec.get("loras"):
+                if workspace is None:
+                    raise ValueError("Missing local workspace")
+                stack = video_loras.Stack(loras=spec["loras"])
+                prompt += " " + video_loras.stage(workspace, model, stack, work_dir, cancel)
+            (work_dir / "prompt.txt").write_text(prompt, encoding="utf8")
+            args = [
+                "sd-cli",
+                "--backend",
+                backend,
+                "-M",
+                "vid_gen" if video else "img_gen",
+                "--diffusion-model",
+                str(component(weights)),
+                "--vae",
+                str(component(vae)),
+                "--t5xxl" if video else "--llm",
+                str(component(encoder)),
+                "--prompt-file",
+                "prompt.txt",
+                "-W",
+                width,
+                "-H",
+                height,
+                "--seed",
+                str(spec["seed"]),
+                "--steps",
+                str(spec["steps"]),
+                "--cfg-scale",
+                str(spec.get("guidance", 1)),
+                "--sampling-method",
+                spec["sampler"],
+                "--disable-image-metadata",
+                "-o",
+                "frame_%03d.png" if video else "image.png",
+            ]
+            if spec.get("loras"):
+                args.extend(["--lora-model-dir", "."])
+            if video:
                 args.extend(
                     [
-                        "--temporal-tiling",
-                        "--extra-tiling-args",
-                        "temporal_tile_frames=4,temporal_tile_overlap=1",
+                        "--video-frames",
+                        str(spec["seconds"] * 16 + 1),
+                        "--fps",
+                        "16",
+                        "--flow-shift",
+                        str(spec["flow_shift"]),
+                        "--rng",
+                        "cpu",
+                        "--scheduler",
+                        spec["scheduler"],
                     ]
                 )
-            if spec["negative_prompt"]:
-                (work_dir / "negative.txt").write_text(spec["negative_prompt"], encoding="utf8")
-                args.extend(["--negative-prompt-file", "negative.txt"])
-        else:
-            args.extend(["--offload-to-cpu", "--vae-tiling", "--attn-type", "flash"])
-        stage("generating")
-        execute(work_dir, args, cancel, 3600, runtime_dir=runtime_dir)
-        stage("encoding")
-        output.mkdir(mode=0o700)
-        if video:
-            if len(list(work_dir.glob("frame_*.png"))) != spec["seconds"] * 16 + 1:
-                raise ValueError("Incomplete video frames")
+                if spec["seconds"] > 1:
+                    args.extend(
+                        [
+                            "--temporal-tiling",
+                            "--extra-tiling-args",
+                            "temporal_tile_frames=4,temporal_tile_overlap=1",
+                        ]
+                    )
+                if spec["negative_prompt"]:
+                    (work_dir / "negative.txt").write_text(spec["negative_prompt"], encoding="utf8")
+                    args.extend(["--negative-prompt-file", "negative.txt"])
+            else:
+                args.extend(["--offload-to-cpu", "--vae-tiling", "--attn-type", "flash"])
+            stage("generating")
+            execute(work_dir, args, cancel, 3600, runtime_dir=runtime_dir)
+            stage("encoding")
+            output.mkdir(mode=0o700)
+            if video:
+                if len(list(work_dir.glob("frame_*.png"))) != spec["seconds"] * 16 + 1:
+                    raise ValueError("Incomplete video frames")
+                execute(
+                    work_dir,
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-xerror",
+                        "-framerate",
+                        "16",
+                        "-i",
+                        "frame_%03d.png",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:v",
+                        "libvpx-vp9",
+                        "-row-mt",
+                        "1",
+                        "-speed",
+                        "4",
+                        "-crf",
+                        "22",
+                        "-b:v",
+                        "0",
+                        str(output / "video.webm"),
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:v",
+                        "libx264",
+                        "-movflags",
+                        "+faststart",
+                        str(output / "video.mp4"),
+                    ],
+                    cancel,
+                    600,
+                    runtime_dir=runtime_dir,
+                )
+                source = sorted(work_dir.glob("frame_*.png"))[0]
+            else:
+                source = output / "image.png"
+                (work_dir / "image.png").replace(source)
             execute(
                 work_dir,
                 [
@@ -825,55 +933,15 @@ def render(
                     "-v",
                     "error",
                     "-xerror",
-                    "-framerate",
-                    "16",
                     "-i",
-                    "frame_%03d.png",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:v",
-                    "libvpx-vp9",
-                    "-row-mt",
+                    str(source),
+                    "-vf",
+                    "scale=384:-2",
+                    "-frames:v",
                     "1",
-                    "-speed",
-                    "4",
-                    "-crf",
-                    "22",
-                    "-b:v",
-                    "0",
-                    str(output / "video.webm"),
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:v",
-                    "libx264",
-                    "-movflags",
-                    "+faststart",
-                    str(output / "video.mp4"),
+                    str(output / "poster.jpg"),
                 ],
                 cancel,
-                600,
+                60,
                 runtime_dir=runtime_dir,
             )
-            source = sorted(work_dir.glob("frame_*.png"))[0]
-        else:
-            source = output / "image.png"
-            (work_dir / "image.png").replace(source)
-        execute(
-            work_dir,
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-xerror",
-                "-i",
-                str(source),
-                "-vf",
-                "scale=384:-2",
-                "-frames:v",
-                "1",
-                str(output / "poster.jpg"),
-            ],
-            cancel,
-            60,
-            runtime_dir=runtime_dir,
-        )

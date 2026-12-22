@@ -1364,6 +1364,63 @@ def test_render_reuses_cached_runtime_and_verified_weights(tmp_path, monkeypatch
     assert "flux" in verify_calls
 
 
+def test_ensure_runtime_preserves_in_use_sibling_until_released(tmp_path, monkeypatch):
+    import hashlib
+    import zipfile
+
+    downloads = tmp_path / "downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
+
+    def write_pin(content: bytes) -> tuple[str, int, str]:
+        digest = hashlib.sha256(content).hexdigest()
+        (downloads / digest).write_bytes(content)
+        return ("https://example/" + digest, len(content), digest)
+
+    def make_zip(members: dict[str, bytes]) -> bytes:
+        zip_path = tmp_path / f"zip-{hash(tuple(members))}.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for member_name, data in members.items():
+                zf.writestr(member_name, data)
+        return zip_path.read_bytes()
+
+    pins = {
+        "rt_sd": write_pin(make_zip({"sd-cli": b"sd-binary-v1"})),
+        "rt_ffmpeg": write_pin(make_zip({"imageio_ffmpeg/binaries/ffmpeg-linux": b"ffmpeg-v1"})),
+        "flux": write_pin(b"flux-weights"),
+        "flux_vae": write_pin(b"vae-weights"),
+        "qwen": write_pin(b"qwen-weights"),
+    }
+    monkeypatch.setattr(native, "root", lambda: tmp_path)
+    monkeypatch.setattr(native, "EXE", "")
+    monkeypatch.setattr(native, "RUNTIME", ("rt_sd", "rt_ffmpeg"))
+    monkeypatch.setattr(native, "PINS", pins)
+    monkeypatch.setattr(native, "device", lambda _: "vulkan0")
+    monkeypatch.setattr(native.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**10))
+
+    seen: dict[str, Path] = {}
+
+    def fake_exec(work_dir, args, cancel, timeout, *, runtime_dir=None):
+        assert runtime_dir is not None
+        if args[0] == "sd-cli":
+            seen["v1"] = runtime_dir
+            # Simulate a concurrent runtime version update while this render is in flight.
+            monkeypatch.setattr(native, "VERSION", native.VERSION + "-next")
+            seen["v2"] = native.ensure_runtime(cancel)
+            assert seen["v2"] != seen["v1"]
+            assert seen["v1"].is_dir() and (seen["v1"] / "sd-cli").is_file()
+            assert seen["v2"].is_dir() and (seen["v2"] / "sd-cli").is_file()
+            (work_dir / "image.png").write_bytes(b"png")
+
+    monkeypatch.setattr(native, "execute", fake_exec)
+
+    spec = native.recipe("flux-klein-4b", native.Options(prompt="Fjord", seed=1), 1)
+    native.render(spec, tmp_path / "out", threading.Event(), lambda _: None)
+    assert "v1" in seen and "v2" in seen
+    # Once the in-flight render releases v1, deferred cleanup removes the superseded directory.
+    assert not seen["v1"].exists()
+    assert seen["v2"].is_dir()
+
+
 def test_download_resets_oversized_and_corrupt_part_in_same_attempt(tmp_path, monkeypatch):
     import contextlib
     import hashlib
