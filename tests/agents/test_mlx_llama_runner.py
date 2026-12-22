@@ -1062,6 +1062,7 @@ def test_mlx_lm_discards_cache_when_the_prefix_changes(monkeypatch, cache_offset
 def test_muse_glimmer_mlx_sliding_window_kv_cache_parity():
     mx = pytest.importorskip("mlx.core")
     pytest.importorskip("mlx_lm")
+    from mlx_lm.models.cache import KVCache, RotatingKVCache
     from agents.architectures.muse_glimmer.config import ModelArgs
     from agents.architectures.muse_glimmer.model import Model
 
@@ -1108,8 +1109,11 @@ def test_muse_glimmer_mlx_sliding_window_kv_cache_parity():
     cached_logits = mx.concatenate(pieces, axis=1)
     mx.eval(cached_logits)
 
+    assert isinstance(cache[0], RotatingKVCache)
     assert cache[0].offset == 16
     assert cache[0].state[0].shape[2] == args.sliding_window
+    assert isinstance(cache[3], KVCache) and not isinstance(cache[3], RotatingKVCache)
     assert cache[3].offset == 16
-    assert cache[3].state[0].shape[2] == 16
+    # mlx-lm >= 0.32 returns the pre-allocated step buffer (256) from KVCache.state.
+    assert cache[3].state[0].shape[2] >= 16
     assert float(mx.max(mx.abs(full_logits - cached_logits)).item()) < 1e-3
