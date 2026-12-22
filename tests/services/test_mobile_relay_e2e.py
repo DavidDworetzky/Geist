@@ -772,9 +772,8 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
         raw_audit = audit_path.read_text(encoding="utf-8")
         assert secret_prompt not in raw_audit
         assert "SECRET_TOOL_ARG_BODY_7744" not in raw_audit
-        ok, count = audit.verify_chain()
-        assert ok is True
-        assert count >= 10
+        assert audit.verify_chain() is True
+        assert len([line for line in raw_audit.splitlines() if line.strip()]) >= 10
 
         await node_sig.close()
         await hw_sig.close()
