@@ -270,13 +270,16 @@ class P256DeviceIdentity:
         identity = cls.generate(device_tier=device_tier)
         fd, tmp_name = tempfile.mkstemp(prefix=".identity-", dir=str(directory))
         try:
-            os.fchmod(fd, 0o600)
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(identity.to_pkcs8_pem())
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_name, key_path)
-            os.chmod(key_path, 0o600)
+            if os.name != "nt":
+                os.chmod(key_path, 0o600)
         except Exception:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)

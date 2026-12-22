@@ -974,8 +974,9 @@ class RelayBridge:
         requested_decision = args.get(
             "decision", "deny" if op == "run.deny" else "approve"
         )
+        requested_scope = args.get("scope")
 
-        if requested_decision in {"session", "always"}:
+        if requested_decision in {"session", "always"} or requested_scope in {"session", "always"}:
             self.audit.record(
                 "approval",
                 outcome="rejected",

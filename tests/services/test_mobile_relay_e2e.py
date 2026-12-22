@@ -11,12 +11,13 @@ from typing import Any
 import pytest
 
 from agents.models.tool_calling import (
+    PERMISSION_MODE_AUTO_APPROVE,
     ToolContext,
     ToolDefinition,
-    ToolPermissionPolicy,
+    ToolExecutionOutput,
     tool_requires_approval,
 )
-from app.security.operator import OperatorScope, build_relay_operator_principal
+from app.security.operator import OperatorCapability, build_relay_operator_principal
 from app.services.chat_orchestrator import ChatStreamEvent, RunControlRegistry
 from app.services.relay.audit import RelayAuditLog
 from app.services.relay.bridge import RelayBridge, RelayRuntimeHooks
@@ -244,7 +245,7 @@ def _make_runtime_fixture() -> tuple[RelayRuntimeHooks, ToolApprovalRegistry, Ru
     ):
         assert origin == "relay"
         rid = "run-chat-1"
-        runs.start(rid, origin="relay")
+        runs.start(rid, workspace_id=workspace_id, origin="relay")
         yield ChatStreamEvent(
             event="run_started",
             payload={"run_id": rid, "chat_id": chat_id or 1, "workspace_id": workspace_id},
@@ -268,43 +269,59 @@ def _make_runtime_fixture() -> tuple[RelayRuntimeHooks, ToolApprovalRegistry, Ru
 
 
 def test_relay_origin_permission_floor_and_sticky_taint_promotion():
-    policy = ToolPermissionPolicy(
-        mode="standard",
-        auto_approve=True,
-        always_allow=True,
-    )
+    def _noop_handler(_ctx: ToolContext, _args: Any) -> ToolExecutionOutput:
+        return ToolExecutionOutput(content="ok")
+
     read_tool = ToolDefinition(
         name="workspace.read_file",
         description="read",
-        input_schema={"type": "object"},
+        arguments_schema={"type": "object", "properties": {}},
+        handler=_noop_handler,
         side_effect="read",
         approval_exempt=True,
     )
     write_tool = ToolDefinition(
         name="workspace.write_file",
         description="write",
-        input_schema={"type": "object"},
+        arguments_schema={"type": "object", "properties": {}},
+        handler=_noop_handler,
         side_effect="filesystem_write",
         approval_exempt=True,
     )
     process_tool = ToolDefinition(
         name="terminal.run",
         description="shell",
-        input_schema={"type": "object"},
+        arguments_schema={"type": "object", "properties": {}},
+        handler=_noop_handler,
         side_effect="process",
         approval_exempt=True,
     )
 
-    local_ctx = ToolContext(workspace_id="default", origin="local")
-    relay_ctx = ToolContext(workspace_id="default", origin="relay")
+    always_allow = frozenset({"workspace.read_file", "workspace.write_file", "terminal.run"})
+    local_ctx = ToolContext(
+        workspace_id=1,
+        chat_id=1,
+        run_id="run-local",
+        permission_mode=PERMISSION_MODE_AUTO_APPROVE,
+        always_allow_tools=always_allow,
+        origin="local",
+    )
+    relay_ctx = ToolContext(
+        workspace_id=1,
+        chat_id=1,
+        run_id="run-relay",
+        permission_mode=PERMISSION_MODE_AUTO_APPROVE,
+        always_allow_tools=always_allow,
+        origin="relay",
+    )
 
     # Locally started auto_approve run skips approval; relay-origin NEVER skips non-read.
-    assert not tool_requires_approval(write_tool, policy, context=local_ctx)
-    assert not tool_requires_approval(read_tool, policy, context=relay_ctx)
-    assert tool_requires_approval(write_tool, policy, context=relay_ctx)
-    assert tool_requires_approval(process_tool, policy, context=relay_ctx)
+    assert not tool_requires_approval(write_tool, local_ctx)
+    assert not tool_requires_approval(read_tool, relay_ctx)
+    assert tool_requires_approval(write_tool, relay_ctx)
+    assert tool_requires_approval(process_tool, relay_ctx)
 
-    # Relay principal never receives settings or MCP management scopes.
+    # Relay principal never receives settings or MCP management capabilities.
     principal = build_relay_operator_principal(
         device_id="phone-1",
         target_node_id="node-1",
@@ -312,17 +329,17 @@ def test_relay_origin_permission_floor_and_sticky_taint_promotion():
     )
     assert not principal.is_loopback
     assert not principal.is_local_operator
-    assert OperatorScope.TOOLS_MANAGE not in principal.scopes
-    assert OperatorScope.SETTINGS_WRITE not in principal.scopes
+    assert OperatorCapability.TOOLS_MANAGE not in principal.capabilities
+    assert OperatorCapability.SETTINGS_WRITE not in principal.capabilities
 
     # Sticky promotion: local run receives relay run.instruct -> permanently relay-tainted.
     runs = RunControlRegistry()
-    runs.start("run-local-1", origin="local")
+    runs.start("run-local-1", workspace_id=1, origin="local")
     assert runs.origin("run-local-1") == "local"
-    assert runs.enqueue("run-local-1", "steered from phone", origin="relay")
+    assert runs.enqueue("run-local-1", 1, "inst-1", "steered from phone", origin="relay")
     assert runs.origin("run-local-1") == "relay"
     # Even a subsequent local instruction cannot un-taint the run.
-    assert runs.enqueue("run-local-1", "follow-up from desktop", origin="local")
+    assert runs.enqueue("run-local-1", 1, "inst-2", "follow-up from desktop", origin="local")
     assert runs.origin("run-local-1") == "relay"
 
 
@@ -454,11 +471,11 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
         secret_prompt = "TOP_SECRET_PROMPT_BODY_9911"
         status_resp, _ = await _send_rpc(offer_transport, hw_session, "node.status")
         assert status_resp["ok"] is True
-        assert status_resp["data"]["node_id"] == m_node.activation_id
+        assert status_resp["result"]["node_id"] == m_node.activation_id
 
         chats_resp, _ = await _send_rpc(offer_transport, hw_session, "chats.list", {"limit": 10})
         assert chats_resp["ok"] is True
-        assert chats_resp["data"]["chats"][0]["chat_id"] == 1
+        assert chats_resp["result"]["chats"][0]["chat_id"] == 1
 
         chat_resp, chat_events = await _send_rpc(
             offer_transport,
@@ -484,12 +501,12 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
         assert bad_op["error"]["code"] == "operation_not_allowed"
 
         # 3. Sticky origin="relay" promotion via run.instruct on a local run.
-        runs.start("run-local-auto", origin="local")
+        runs.start("run-local-auto", workspace_id=1, origin="local")
         instruct_resp, _ = await _send_rpc(
             offer_transport,
             hw_session,
             "run.instruct",
-            {"run_id": "run-local-auto", "text": "please refactor"},
+            {"run_id": "run-local-auto", "text": "SECRET_TOOL_ARG_BODY_7744"},
         )
         assert instruct_resp["ok"] is True
         assert runs.origin("run-local-auto") == "relay"
@@ -499,7 +516,7 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
             run_id="run-local-auto",
             call_id="call-write-1",
             tool_name="workspace.write_file",
-            arguments={"path": "notes.txt", "content": "SECRET_TOOL_ARG_BODY_7744"},
+            arguments_fingerprint="arg-fp-write-1",
             workspace_id=1,
             definition_fingerprint="def-fp-write",
             side_effect="filesystem_write",
@@ -508,7 +525,7 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
             run_id="run-local-auto",
             call_id="call-proc-1",
             tool_name="terminal.run",
-            arguments={"command": "rm -rf /tmp/demo"},
+            arguments_fingerprint="arg-fp-proc-1",
             workspace_id=1,
             definition_fingerprint="def-fp-proc",
             side_effect="process",
@@ -615,7 +632,7 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
         )
         assert write_resp["ok"] is True
         assert write_pending.event.is_set()
-        assert write_pending.approved is True
+        assert write_pending.decision == "approve"
 
         # 5. Software-tier device: blocked from approving Write, allowed to deny.
         tamper_enabled = [False]
@@ -642,7 +659,7 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
             run_id="run-local-auto",
             call_id="call-write-2",
             tool_name="workspace.write_file",
-            arguments={"path": "b.txt", "content": "x"},
+            arguments_fingerprint="arg-fp-write-2",
             workspace_id=1,
             definition_fingerprint="def-fp-write",
             side_effect="filesystem_write",
@@ -712,7 +729,7 @@ def test_e2e_p2p_session_over_mock_signalr_and_red_team_checklist(tmp_path: Path
         )
         assert sw_deny_resp["ok"] is True
         assert write_pending_2.event.is_set()
-        assert write_pending_2.approved is False
+        assert write_pending_2.decision == "deny"
 
         # 6. Immediate revocation takes effect within one message.
         await bridge.revoke_device(m_hw.activation_id, reason="stolen_phone")
