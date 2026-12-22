@@ -45,6 +45,48 @@ from agents.architectures.mlx_llama_runner import MLXLlamaRunner
 from agents.models.tool_calling import ModelEvent, ModelRequestConfig
 
 
+class _DummyTokenizer:
+    clean_up_tokenization_spaces = False
+    bos_token = None
+    chat_template = None
+
+    def __init__(self, *, eos_token_id: int) -> None:
+        self.eos_token_id = eos_token_id
+
+    def decode(self, tokens, **_kwargs) -> str:
+        return "x" * len(tokens)
+
+    def encode(self, _text: str, **_kwargs) -> list[int]:
+        return [1, 2, 3]
+
+    def get_vocab(self) -> dict[str, int]:
+        return {}
+
+    def apply_chat_template(self, *_args, **_kwargs) -> str:
+        return "prompt"
+
+
+def _live_cache_arrays(cache_item) -> list[mx.array]:
+    if hasattr(cache_item, "keys_and_values"):
+        return [entry for entry in cache_item.keys_and_values() if entry is not None]
+    if hasattr(cache_item, "cache"):
+        return [entry for entry in cache_item.cache if entry is not None]
+    return [entry for entry in cache_item.state if isinstance(entry, mx.array)]
+
+
+def _assert_cache_state_close(expected_cache, actual_cache) -> None:
+    for expected, actual in zip(expected_cache, actual_cache, strict=True):
+        for name in ("offset", "lengths", "left_padding"):
+            expected_value = getattr(expected, name, None)
+            actual_value = getattr(actual, name, None)
+            if isinstance(expected_value, mx.array) and isinstance(actual_value, mx.array):
+                assert bool(mx.array_equal(expected_value, actual_value).item())
+            else:
+                assert expected_value == actual_value
+        for a, b in zip(_live_cache_arrays(expected), _live_cache_arrays(actual), strict=True):
+            assert bool(mx.allclose(a, b, atol=3e-5, rtol=3e-4).item())
+
+
 @pytest.fixture
 def small_target():
     mx.random.seed(4)
@@ -79,11 +121,7 @@ def test_partial_verify_recovers_recurrent_and_attention_state(small_target, kee
     verified, _ = target.forward(block, actual_cache, capture=True)
     mx.eval(verified)
     target.rollback(actual_cache, keep)
-    for expected, actual in zip(expected_cache, actual_cache, strict=False):
-        for name in ("offset", "lengths", "left_padding"):
-            assert getattr(expected, name, None) == getattr(actual, name, None)
-        for a, b in zip(expected.state, actual.state, strict=False):
-            assert bool(mx.allclose(a, b, atol=3e-5, rtol=3e-4).item())
+    _assert_cache_state_close(expected_cache, actual_cache)
     next_id = mx.array([[12]])
     expected = model(next_id, cache=expected_cache)
     actual = model(next_id, cache=actual_cache)
@@ -103,9 +141,7 @@ def test_compiled_verifier_restores_state_across_different_widths(small_target, 
     assert bool(mx.allclose(expected, actual, atol=3e-5, rtol=3e-4).item())
     ordinary.rollback(expected_cache, keep)
     compiled.rollback(actual_cache, keep)
-    for expected, actual in zip(expected_cache, actual_cache, strict=True):
-        for a, b in zip(expected.state, actual.state, strict=True):
-            assert bool(mx.allclose(a, b, atol=3e-5, rtol=3e-4).item())
+    _assert_cache_state_close(expected_cache, actual_cache)
     next_block = mx.array([[44, 45, 46]])
     expected, _ = ordinary.forward(next_block, expected_cache, capture=True)
     actual, _ = compiled.forward(next_block, actual_cache, capture=True)
@@ -253,9 +289,7 @@ def test_long_copy_proposals_are_verified_and_cache_is_recoverable(
         assert decoder.last_stats["copy_accepted"] < decoder.last_stats["copy_proposed"]
     expected_cache = model.make_cache()
     mx.eval(model(mx.array([prompt + [0] * (count - 1)]), cache=expected_cache))
-    for expected, actual in zip(expected_cache, decoder._cached_state[0], strict=True):
-        for a, b in zip(expected.state, actual.state, strict=True):
-            assert bool(mx.allclose(a, b, atol=3e-5, rtol=3e-4).item())
+    _assert_cache_state_close(expected_cache, decoder._cached_state[0])
     assert list(decoder.generate(prompt + [0] * count + [9], max_tokens=3)) == [0, 0, 0]
     assert decoder.last_stats["cached_prompt_tokens"] == len(prompt) + count - 1
 
@@ -277,15 +311,7 @@ def test_installed_stream_generate_tail_and_cache_contract(small_target, count, 
 
     model, _ = small_target
     model.lm_head.weight = mx.zeros_like(model.lm_head.weight)
-    tokenizer = TokenizerWrapper(
-        SimpleNamespace(
-            decode=lambda tokens: "x" * len(tokens),
-            clean_up_tokenization_spaces=False,
-            eos_token_id=0 if eos else 127,
-            get_vocab=lambda: {},
-            chat_template=None,
-        )
-    )
+    tokenizer = TokenizerWrapper(_DummyTokenizer(eos_token_id=0 if eos else 127))
     cache = model.make_cache()
     responses = list(
         stream_generate(model, tokenizer, [1, 2, 3], max_tokens=count, prompt_cache=cache)
@@ -309,18 +335,7 @@ def test_independent_public_runners_keep_valid_metal_streams(small_target, monke
         target = TextModel(model.args)
         target.eval()
         target.lm_head.weight = mx.zeros_like(target.lm_head.weight)
-        tokenizer = TokenizerWrapper(
-            SimpleNamespace(
-                decode=lambda tokens: "x" * len(tokens),
-                encode=lambda *args, **kwargs: [1, 2, 3],
-                apply_chat_template=lambda *args, **kwargs: "prompt",
-                bos_token=None,
-                clean_up_tokenization_spaces=False,
-                eos_token_id=127,
-                get_vocab=lambda: {},
-                chat_template=None,
-            )
-        )
+        tokenizer = TokenizerWrapper(_DummyTokenizer(eos_token_id=127))
         return target, tokenizer
 
     monkeypatch.setattr(mlx_lm, "load", load_tiny)
@@ -468,9 +483,7 @@ def test_output_limit_inside_accepted_block_retains_exact_prefix(small_target, c
     expected = model.make_cache()
     mx.eval(model(mx.array([list(decoder._cached_tokens)]), cache=expected))
     actual = decoder._cached_state[0]
-    for a, b in zip(expected, actual, strict=True):
-        for x, y in zip(a.state, b.state, strict=True):
-            assert bool(mx.allclose(x, y, atol=3e-5, rtol=3e-4).item())
+    _assert_cache_state_close(expected, actual)
     followup = prompt + [0] * count + [4, 5]
     assert list(decoder.generate(followup, max_tokens=3)) == [0, 0, 0]
     assert decoder.last_stats["cached_prompt_tokens"] == len(prompt) + count - 1
@@ -523,9 +536,7 @@ def test_copy_block_eos_or_cancellation_preserves_emitted_prefix(small_target, c
         assert decoder._cached_tokens == tuple(prompt + [0] * 9)
         expected_cache = model.make_cache()
         mx.eval(model(mx.array([list(decoder._cached_tokens)]), cache=expected_cache))
-        for expected, actual in zip(expected_cache, decoder._cached_state[0], strict=True):
-            for a, b in zip(expected.state, actual.state, strict=True):
-                assert bool(mx.allclose(a, b, atol=3e-5, rtol=3e-4).item())
+        _assert_cache_state_close(expected_cache, decoder._cached_state[0])
     assert decoder.last_stats["copy_rounds"] == 1
     assert decoder.target.records == {}
 
@@ -584,9 +595,7 @@ def test_adaptive_transition_preserves_target_and_drafter_cache(
     expected_cache = model.make_cache()
     mx.eval(model(mx.array([prompt + output[:-1]]), cache=expected_cache))
     actual_cache, draft_cache, previous = decoder._cached_state
-    for expected, actual in zip(expected_cache, actual_cache, strict=True):
-        for a, b in zip(expected.state, actual.state, strict=True):
-            assert bool(mx.allclose(a, b, atol=3e-5, rtol=3e-4).item())
+    _assert_cache_state_close(expected_cache, actual_cache)
     assert all(
         item.offset + previous.shape[1] == len(decoder._cached_tokens) for item in draft_cache
     )
