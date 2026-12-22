@@ -334,11 +334,19 @@ def _indexed_recall(
         passage = None
         partial = False
         filters = vectors = None
+        read_caches: list[history_index.Cache] = []
         try:
-            filters = history_index.read_snapshot(conn) if lexical else None
+            if lexical:
+                read_caches.append(history_index.Cache.FILTER)
+                filters = history_index.read_snapshot(conn)
+                if filters is None:
+                    read_caches.pop()
             if hybrid:
+                read_caches.append(history_index.Cache.SEMANTIC)
                 with suppress(history_index.UnknownIndexSchemaError):
                     vectors = history_index.read_snapshot(conn, history_index.Cache.SEMANTIC)
+                if vectors is None:
+                    read_caches.pop()
                 partial = vectors is None
             snapshot = filters or vectors
             if snapshot is None:
@@ -382,9 +390,8 @@ def _indexed_recall(
         except OperationalError:
             # Only a concurrent removal or redefinition of a cache this search read
             # permits a fallback. Locking and I/O failures must still surface.
-            snapshotted = [cache.cache for cache in (filters, vectors) if cache is not None]
             try:
-                removed = history_index.removed_since_snapshot(conn, snapshotted)
+                removed = history_index.removed_since_snapshot(conn, read_caches)
             except OperationalError:
                 removed = False
             if removed:

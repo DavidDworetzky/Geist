@@ -248,6 +248,40 @@ def test_keeps_paraphrases_that_share_only_function_words(query, message):
     assert not semantic_recall.near_miss(query, message)
 
 
+@pytest.mark.parametrize(
+    "singular,plural",
+    [
+        ("process", "processes"),
+        ("business", "businesses"),
+        ("class", "classes"),
+        ("address", "addresses"),
+        ("box", "boxes"),
+        ("watch", "watches"),
+        ("crash", "crashes"),
+        ("quiz", "quizes"),
+        ("invoice", "invoices"),
+        ("release", "releases"),
+    ],
+)
+def test_stem_aligns_sibilant_plurals(singular, plural):
+    assert semantic_recall._stem(singular) == semantic_recall._stem(plural)
+
+
+def test_near_miss_handles_sibilant_plurals():
+    assert semantic_recall.near_miss(
+        "update billing processes for enterprise",
+        "Update onboarding process for enterprise.",
+    )
+    assert semantic_recall.near_miss(
+        "audit business class fares",
+        "Audit economy classes fares.",
+    )
+    assert not semantic_recall.near_miss(
+        "review process for small business",
+        "Review processes for small businesses.",
+    )
+
+
 def test_real_manager_with_synthetic_local_download(workspace_client, tmp_path, monkeypatch):
     import hashlib
     from pathlib import Path

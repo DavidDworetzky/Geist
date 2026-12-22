@@ -27,8 +27,7 @@ _PASSAGE_LIMIT = 4096
 _MIN_SCORE = 0.835
 _STRONG_SCORE = 0.85
 _NEGATIONS = {"not", "no", "never", "without", "except", "neither", "nor"}
-# Distinct sources kept for date admissibility, ranked by score.
-_SHORTLIST = 8
+_SIBILANTS = ("s", "x", "z", "ch", "sh")
 # Function words carry no subject, action or qualifier for near_miss.
 _STOPWORDS = frozenset(
     """
@@ -86,10 +85,14 @@ def eligible(params: RecallParams) -> bool:
 
 def _stem(word: str) -> str:
     """Fold common English inflections so "decided" and "decide" share a term."""
-    for suffix in ("ing", "ed", "es", "s"):
-        if len(word) > len(suffix) + 2 and word.endswith(suffix):
-            word = word[: -len(suffix)]
-            break
+    if len(word) > 5 and word.endswith("ing"):
+        word = word[:-3]
+    elif len(word) > 4 and word.endswith("ed"):
+        word = word[:-2]
+    elif len(word) > 4 and word.endswith("es") and word[:-2].endswith(_SIBILANTS):
+        word = word[:-2]
+    elif len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        word = word[:-1]
     return word[:-1] if len(word) > 3 and word.endswith("e") else word
 
 
@@ -186,6 +189,7 @@ def select(
     )
     partial = covered > _CHAT_LIMIT
     best: dict[str, Passage] = {}
+    rejected = False
     remaining = _PASSAGE_LIMIT
     for chat, generation, version, payload in query.yield_per(4):
         _check(cancel)
@@ -205,20 +209,21 @@ def select(
                 break
             remaining -= 1
             score = cosine_similarity(vector, values)
-            if source not in best or score > best[source].score:
-                best[source] = Passage(chat, source, turn, ROLES[role], start, end, score)
-                if len(best) > (2 if admissible is None else _SHORTLIST):
-                    del best[min(best, key=lambda k: best[k].score)]
-    ranked = sorted(best.values(), key=lambda p: p.score, reverse=True)
-    top: list[Passage] = []
-    for candidate in ranked:
-        if len(top) == 2:
-            break
-        _check(cancel)
-        if admissible is None or admissible(candidate):
-            top.append(candidate)
-    if len(top) < 2 and len(ranked) == _SHORTLIST and admissible is not None:
-        # Admissible passages may rank below the shortlist.
+            if (source in best and score <= best[source].score) or (
+                source not in best
+                and len(best) == 2
+                and score <= min(p.score for p in best.values())
+            ):
+                continue
+            candidate = Passage(chat, source, turn, ROLES[role], start, end, score)
+            if admissible is not None and not admissible(candidate):
+                rejected = True
+                continue
+            best[source] = candidate
+            if len(best) > 2:
+                del best[min(best, key=lambda k: best[k].score)]
+    top = sorted(best.values(), key=lambda p: p.score, reverse=True)
+    if rejected and len(top) < 2:
         partial = True
     _check(cancel)
     if not top or top[0].score < _MIN_SCORE:

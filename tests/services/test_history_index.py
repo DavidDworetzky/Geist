@@ -679,6 +679,41 @@ def test_non_ascii_chats_stay_selective_in_the_index(database, recall, monkeypat
     assert windows == [[1], [2], []]
 
 
+def test_concurrent_cache_drop_during_read_snapshot_falls_back(database, recall, monkeypatch):
+    _add(database)
+    list(index.build_index(database, 1))
+    real_read = index.read_snapshot
+
+    def drop_mid_snapshot(conn, cache=index.Cache.FILTER):
+        index.clear_index(database, cache)
+        raise OperationalError("PRAGMA", {}, RuntimeError("schema changed"))
+
+    monkeypatch.setattr(index, "read_snapshot", drop_mid_snapshot)
+    assert recall("maple").matches[0].chat_id == 1
+    assert not inspect(database).has_table("history_filter")
+
+    # An OperationalError during read_snapshot while the cache stays intact must still surface.
+    list(index.build_index(database, 1))
+
+    def locked_snapshot(conn, cache=index.Cache.FILTER):
+        raise OperationalError("PRAGMA", {}, RuntimeError("database is locked"))
+
+    monkeypatch.setattr(index, "read_snapshot", locked_snapshot)
+    with pytest.raises(OperationalError, match="database is locked"):
+        recall("maple")
+
+    # An absent optional semantic cache must not mask a real OperationalError on an intact filter.
+    monkeypatch.setattr(index, "read_snapshot", real_read)
+    monkeypatch.setenv("GEIST_SEMANTIC_RECALL", "1")
+
+    def fail_select(*args):
+        raise OperationalError("SELECT", {}, RuntimeError("database is locked"))
+
+    monkeypatch.setattr(index, "select_candidates", fail_select)
+    with pytest.raises(OperationalError, match="database is locked"):
+        recall("blue maple")
+
+
 def test_concurrent_cache_removal_falls_back_regardless_of_error_text(
     database, recall, monkeypatch
 ):
@@ -1282,8 +1317,81 @@ def test_semantic_date_range_prefers_in_range_passage(database, recall, monkeypa
     assert [hit.chat_id for hit in recall("travelling by train").matches] == [1]
     page = recall("travelling by train", date_from=date(2026, 1, 1))
     assert [hit.chat_id for hit in page.matches] == [2]
-    assert isinstance(page.matches[0], SemanticMatch) and not page.truncated
-    assert not recall("travelling by train", date_to=date(2024, 12, 31)).matches
+    assert isinstance(page.matches[0], SemanticMatch) and page.truncated
+    empty = recall("travelling by train", date_to=date(2024, 12, 31))
+    assert not empty.matches and empty.truncated
+    # With two admissible candidates, an out-of-range rejection leaves coverage complete.
+    _add(
+        database,
+        3,
+        chat_history=json.dumps([{"user": "Garden notes", "timestamp": "2026-03-01T00:00:00Z"}]),
+    )
+    list(index.build_index(database, 1))
+    list(semantic.build_semantic_index(database, 1, encoder))
+    complete = recall("travelling by train", date_from=date(2026, 1, 1))
+    assert [hit.chat_id for hit in complete.matches] == [2]
+    assert isinstance(complete.matches[0], SemanticMatch) and not complete.truncated
+
+
+def test_semantic_date_range_keeps_in_range_passage_from_same_chat_and_source(
+    database, recall, monkeypatch
+):
+    from datetime import date
+
+    from sqlalchemy.orm import Session
+
+    from app.schemas.conversation_search import RecallParams, SemanticMatch
+
+    old = "We took the train across Europe."
+    recent = "Railway trip planning for spring."
+    close = [0.95 * value for value in _UNIT]
+    close[2] = (1 - 0.95**2) ** 0.5
+    vectors = {old: _UNIT, recent: close}
+    other = [0.0, 0.0, 0.0, 1.0] + [0.0] * (e5.DIMENSIONS - 4)
+    _add(
+        database,
+        1,
+        chat_history=json.dumps(
+            [
+                {"user": old, "timestamp": "2025-06-01T00:00:00Z"},
+                {"user": recent, "timestamp": "2026-02-01T00:00:00Z"},
+            ]
+        ),
+    )
+    monkeypatch.setenv("GEIST_SEMANTIC_RECALL", "1")
+    monkeypatch.setattr(hybrid, "_query_vector", lambda query, cancel: _UNIT)
+    list(index.build_index(database, 1))
+    encoder = SimpleNamespace(
+        encode=lambda texts, kind, cancel: [vectors.get(t, other) for t in texts]
+    )
+    list(semantic.build_semantic_index(database, 1, encoder))
+    page = recall("travelling by train", date_from=date(2026, 1, 1))
+    assert [(hit.chat_id, hit.turn_index) for hit in page.matches] == [(1, 1)]
+    assert isinstance(page.matches[0], SemanticMatch) and page.truncated
+
+    # Even within the same source id, a higher-scoring inadmissible passage cannot displace
+    # a lower-scoring admissible passage regardless of passage order.
+    same_source = "a" * 64
+    for ordered in (
+        [(same_source, 0, 0, 0, 10, _UNIT), (same_source, 1, 0, 10, 20, close)],
+        [(same_source, 1, 0, 10, 20, close), (same_source, 0, 0, 0, 10, _UNIT)],
+    ):
+        monkeypatch.setattr(semantic, "passages", lambda _records, items=ordered: iter(items))
+        with Session(database) as session:
+            snapshot = index.read_snapshot(session.connection(), index.Cache.SEMANTIC)
+            assert snapshot is not None
+            rows = search._recall_rows(session, 1, 1).filter_by(local_only_taint=False)
+            winner, partial = hybrid.select(
+                rows,
+                1,
+                snapshot,
+                RecallParams(query="travelling by train"),
+                1,
+                None,
+                admissible=lambda candidate: candidate.turn == 1,
+            )
+        assert winner is not None and winner.turn == 1 and winner.start == 10
+        assert partial is True
 
 
 def test_semantic_reference_with_locked_key_is_unverified(monkeypatch):
