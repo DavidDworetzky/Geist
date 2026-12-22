@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from app.inference_client import Target, address, router
+from app.inference_tailscale import TailnetError, network
 from app.loopback_security import install_loopback_security
 
 
@@ -54,6 +55,12 @@ async def start_host(spec: Start, request: Request):
         raise HTTPException(409, "Finish or cancel the active chat turn first")
     if spec.host not in interfaces():
         raise HTTPException(400, "Select a local interface")
+    if spec.tailscale:
+        try:
+            if (await asyncio.to_thread(network)).local.host != spec.host:
+                raise TailnetError("Refresh and select the current Tailscale address.")
+        except TailnetError as error:
+            raise HTTPException(503, str(error)) from None
     address(spec)
     try:
         status = await asyncio.to_thread(get_local_model_manager().status, spec.model)
@@ -230,6 +237,8 @@ class DesktopModes:
                 target.model,
             ]
         )
+        if target.tailscale:
+            args.append("--tailscale")
         args.extend(hardware)
         child = await asyncio.create_subprocess_exec(
             *args,
@@ -244,6 +253,7 @@ class DesktopModes:
             "host": target.host,
             "port": target.port,
             "state": "loading",
+            "tailscale": target.tailscale,
         }
 
         @app.middleware("http")
@@ -306,7 +316,9 @@ class DesktopModes:
                     status.update(event)
             if not self.stop_host.is_set():
                 self.error = (
-                    "Inference process stopped. Check the installed model and listening address."
+                    "Tailscale host stopped. Check the connection, model and listening address."
+                    if target.tailscale
+                    else "Inference process stopped. Check the installed model and listening address."
                 )
             self.stop_host.set()
 

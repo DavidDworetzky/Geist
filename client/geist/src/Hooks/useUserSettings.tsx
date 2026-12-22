@@ -29,6 +29,8 @@ export interface AgentPermissions {
 export interface UserSettings {
   user_settings_id: number;
   user_id: number;
+  image_model?: string | null;
+  video_model?: string | null;
   default_agent_type: string;
   default_local_model: string;
   default_local_artifact_id: string | null;
@@ -54,6 +56,8 @@ export interface UserSettings {
 }
 
 export interface UserSettingsUpdate {
+  image_model?: string | null;
+  video_model?: string | null;
   default_agent_type?: string;
   default_local_model?: string;
   default_local_artifact_id?: string | null;

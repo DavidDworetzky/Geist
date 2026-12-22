@@ -1,11 +1,13 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from agents.agent_type import AgentType
 
 
 class CompleteTextParams(BaseModel):
+    # Set by the authenticated request boundary. Never accept locality from JSON.
+    _local_operator: bool = PrivateAttr(default=False)
     prompt: str
     max_tokens: int = 16
     n: int = 1
@@ -29,6 +31,29 @@ class CompleteTextParams(BaseModel):
     memory_mode: str = "public"
     folder_id: int | None = None
     workspace_root: str | None = None
+
+
+class SideConversationTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user: str = Field(max_length=2048)
+    ai: str = Field(max_length=2048)
+
+
+class SideConversationParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(min_length=1, max_length=20_000)
+    context: list[SideConversationTurn] = Field(default_factory=list, max_length=8)
+    local_only: bool = False
+    source_chat_id: int | None = Field(default=None, gt=0, le=2**63 - 1, strict=True)
+
+    @field_validator("prompt")
+    @classmethod
+    def nonempty_prompt(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Side question must not be blank")
+        return value.strip()
 
 
 class InitializeAgentParams(BaseModel):
