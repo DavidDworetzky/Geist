@@ -68,6 +68,52 @@ improve Google products and may be processed by human reviewers; do not send
 confidential data through unpaid quota. Paid-service prompts and responses are
 not used for product improvement, though limited safety logging still applies.
 
+## OpenRouter-hosted GPT-6.3 Astra
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`openai/gpt-6.3-astra`. OpenRouter added this stable, non-expiring ID on
+December 11, 2026; the dated alias is `openai/gpt-6.3-astra-20261211`.
+The [live model API](https://openrouter.ai/api/v1/models) and
+[endpoint API](https://openrouter.ai/api/v1/models/openai/gpt-6.3-astra-20261211/endpoints)
+report a 1,050,000-token context window, 128,000-token output limit, text,
+image, file, and audio input, streaming, JSON-schema structured output, and
+native function calling with all tool-choice modes. Geist's current generic
+message contract uses text, images, and native tools; it does not yet expose
+provider-native file or audio input.
+
+Reasoning is mandatory. OpenRouter supports low through max effort and defaults
+to medium, so Geist supplies medium when a caller does not choose an effort.
+The route does not accept `n`, temperature, `top_p`, frequency penalty,
+presence penalty, or stop; Geist removes those generic defaults while
+preserving tools, tool choice, structured output, and explicit reasoning.
+
+As verified on December 11, 2026, standard pricing was $8 per million input
+tokens, $40 per million output tokens, and $0.40 per million cached input
+tokens. Prompts above 272,000 tokens were priced at $16/M input and $60/M
+output. The endpoint API listed Amazon Bedrock and OpenAI standard routes at
+100% one-day uptime, plus an OpenAI Fast tier at twice the standard base rate.
+
+Independent evidence: [Vals' December 11 model report](https://www.vals-ai.com/models/openai_gpt-6.3-astra)
+ranked the model #1 on Vals Index v2.3 (71.74%), Code Migration v1.1
+(91.83%), Terminal-Bench 4.1 (71.72%), and SRE-Bench (82.06%) when tested at
+max effort. Provider claims: [OpenAI's December 11 release](https://openai.com/index/introducing-gpt-6-3-astra/)
+reports 67.3% on its Terminal-Bench 4.1 setup and stronger coding, visual, and
+professional-work results than GPT-6.2 Astra. Its
+[system card](https://deploymentsafety.openai.com/gpt-6-3-astra/gpt-6-3-astra.pdf)
+classifies cybersecurity capability as Critical and biological/chemical and
+AI-self-improvement capability as High, so production deployments should retain
+normal tool authorization and sandbox boundaries.
+
+Privacy differs by route. OpenRouter's
+[provider directory](https://openrouter.ai/providers) lists Amazon Bedrock as
+zero retention and OpenAI as retaining prompts; neither trains on prompts.
+OpenRouter itself does not train on inputs or outputs, but its
+[privacy policy](https://openrouter.ai/privacy) says provider practices still
+apply. Enforce `provider.zdr: true` through Geist's strict-ZDR policy before
+sending confidential workloads so the request cannot fall back to a retaining
+OpenAI route. Re-check the live endpoint and provider policy before relying on
+this routing for regulated data.
+
 ## OpenRouter-hosted GPT-6.1 Terra
 
 Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
