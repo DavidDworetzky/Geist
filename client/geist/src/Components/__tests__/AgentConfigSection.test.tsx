@@ -305,6 +305,19 @@ describe('AgentConfigSection', () => {
           providers: {
             openrouter: [
               {
+                id: 'meta/muse-ember-1.1:free',
+                name: 'Muse Ember 1.1 (Free)',
+                provider: 'openrouter',
+                context_window: 1048576,
+                max_output_tokens: 524288,
+                supports_vision: true,
+                supports_function_calling: true,
+                supports_reasoning: true,
+                supports_streaming: true,
+                recommended: true,
+                family: 'muse',
+              },
+              {
                 id: 'meta/muse-spark-1.2-contributor',
                 name: 'Muse Spark 1.2 Contributor',
                 provider: 'openrouter',
@@ -345,6 +358,7 @@ describe('AgentConfigSection', () => {
       );
 
       expect(await screen.findByRole('option', { name: 'OpenRouter' })).toBeInTheDocument();
+      expect(screen.getByRole('option', { name: 'Muse Ember 1.1 (Free)' })).toBeInTheDocument();
       expect(screen.getByRole('option', {
         name: 'Muse Spark 1.2 Contributor',
       })).toBeInTheDocument();
