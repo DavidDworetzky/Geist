@@ -171,6 +171,55 @@ def test_tool_registry_artifact_tools_and_shared_chat_ceiling(artifacts_db) -> N
     assert updated.status == "succeeded"
     assert json.loads(updated.content)["artifact"]["version"] == 2
 
+    # Mutating artifact tools must be registered with side_effect='write'.
+    defs_by_name = {d.name: d for d in registry.definitions_for_context(shared_context)}
+    assert defs_by_name["artifacts.create"].side_effect == "write"
+    assert defs_by_name["artifacts.update"].side_effect == "write"
+
+    # Stale expected_version returns structured version_conflict with actual_version.
+    conflict = registry.execute(
+        ToolCall.create(
+            "artifacts.update",
+            {"artifact_id": artifact_id, "content": "Stale draft", "expected_version": 1},
+        ),
+        shared_context,
+    )
+    assert conflict.status == "failed"
+    assert conflict.error == "version_conflict"
+    conflict_body = json.loads(conflict.content)
+    assert conflict_body["expected_version"] == 1
+    assert conflict_body["actual_version"] == 2
+
+    # Missing artifact returns structured not_found error.
+    missing = registry.execute(
+        ToolCall.create(
+            "artifacts.update",
+            {"artifact_id": "art_does_not_exist", "content": "x", "expected_version": 1},
+        ),
+        shared_context,
+    )
+    assert missing.status == "failed"
+    assert missing.error == "not_found"
+
+    # Empty update (no mutable fields) or missing expected_version fails schema validation.
+    empty_update = registry.execute(
+        ToolCall.create(
+            "artifacts.update",
+            {"artifact_id": artifact_id, "expected_version": 2},
+        ),
+        shared_context,
+    )
+    assert empty_update.status == "failed"
+
+    unversioned_update = registry.execute(
+        ToolCall.create(
+            "artifacts.update",
+            {"artifact_id": artifact_id, "content": "No version"},
+        ),
+        shared_context,
+    )
+    assert unversioned_update.status == "failed"
+
     searched = registry.execute(
         ToolCall.create("artifacts.search", {"query": "Updated"}),
         shared_context,

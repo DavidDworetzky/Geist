@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Collection
 
 from fastapi import HTTPException, status
@@ -11,15 +12,34 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.security.operator import authenticate_operator
 
 
-def _is_path_allowed_for_chat_scoped_principal(path: str, scoped_chat_id: int) -> bool:
+_RUN_INSTRUCTIONS_PATH_PATTERN = re.compile(r"^/agent/runs/([^/]+)/instructions$")
+
+
+def _is_path_allowed_for_chat_scoped_principal(
+    path: str,
+    scoped_chat_id: int,
+    *,
+    workspace_id: int | None = None,
+) -> bool:
     """Enforce the fail-closed route ceiling for chat-scoped collaborator tokens."""
     chat_prefix = f"/api/v1/chats/{scoped_chat_id}"
     if path == chat_prefix or path.startswith(f"{chat_prefix}/"):
         return True
-    return path in {
+    if path in {
         f"/agent/chat_history/{scoped_chat_id}",
         f"/agent/chat_history/{scoped_chat_id}/paginated",
-    }
+    }:
+        return True
+    run_match = _RUN_INSTRUCTIONS_PATH_PATTERN.match(path)
+    if run_match and workspace_id is not None:
+        from app import main as main_module
+
+        run_chat_id = main_module.run_controls.chat_id_for_run(
+            run_match.group(1),
+            workspace_id=workspace_id,
+        )
+        return run_chat_id is not None and int(run_chat_id) == int(scoped_chat_id)
+    return False
 
 
 DEFAULT_OPERATOR_AUTH_EXEMPT_PATHS = frozenset(
@@ -64,7 +84,9 @@ class OperatorAuthenticationMiddleware:
             if principal.is_chat_scoped and principal.scoped_chat_id is not None:
                 path = str(scope.get("path") or "")
                 if not _is_path_allowed_for_chat_scoped_principal(
-                    path, principal.scoped_chat_id
+                    path,
+                    principal.scoped_chat_id,
+                    workspace_id=principal.workspace_id,
                 ):
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,

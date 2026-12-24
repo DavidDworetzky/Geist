@@ -88,6 +88,7 @@ from app.security.operator import (
     OperatorCapability,
     OperatorPrincipal,
     get_operator_principal,
+    require_chat_access,
     require_operator_capability,
 )
 from app.services import media
@@ -581,20 +582,34 @@ def run_chat_completion(
         return _run_chat_completion(params, chat_id, agent)
 
 
-def _run_chat_completion(params: CompleteTextParams, chat_id: int | None, agent) -> AgentCompletion:
+def _run_chat_completion(
+    params: CompleteTextParams,
+    chat_id: int | None,
+    agent,
+    *,
+    author: dict[str, str] | None = None,
+    shared_chat: bool | None = None,
+) -> AgentCompletion:
+    from app.services.chat_collaboration import is_chat_shared
+
     active_agent = agent or get_active_agent(resolve_agent_type(params.agent_type))
     workspace_id = get_default_workspace().workspace_id
+    effective_shared = bool(shared_chat) or (chat_id is not None and is_chat_shared(chat_id))
     agentic_mode = resolved_agentic_mode(params, workspace_id)
     memory_enabled, memory_mode, folder_id = resolved_memory_settings(params, chat_id, workspace_id)
     workspace_root = resolved_workspace_root(params, chat_id, workspace_id)
-    memory_context = build_memory_context(
-        workspace_id,
-        params.prompt,
-        chat_session_id=chat_id,
-        memory_enabled=memory_enabled,
-        memory_mode=memory_mode,
-        folder_id=folder_id,
-    )
+    if effective_shared:
+        memory_enabled = False
+        memory_context = ""
+    else:
+        memory_context = build_memory_context(
+            workspace_id,
+            params.prompt,
+            chat_session_id=chat_id,
+            memory_enabled=memory_enabled,
+            memory_mode=memory_mode,
+            folder_id=folder_id,
+        )
     if not hasattr(active_agent, "stream_model_turn"):
         completion = active_agent.complete_text(
             prompt=params.prompt,
@@ -631,6 +646,8 @@ def _run_chat_completion(params: CompleteTextParams, chat_id: int | None, agent)
         memory_mode=memory_mode,
         folder_id=folder_id,
         workspace_root=workspace_root,
+        author=author,
+        shared_chat=effective_shared,
     )
 
 
@@ -641,6 +658,7 @@ def stream_chat_events(
     yield_approval_wait: bool = False,
     author: dict[str, str] | None = None,
     shared_chat: bool | None = None,
+    run_id: str | None = None,
 ):
     try:
         with media.text_turn(resolve_agent_type(params.agent_type) in _LOCAL_AGENT_TYPES):
@@ -650,6 +668,7 @@ def stream_chat_events(
                 yield_approval_wait=yield_approval_wait,
                 author=author,
                 shared_chat=shared_chat,
+                run_id=run_id,
             )
     except media.MediaBusyError:
         yield ChatStreamEvent(
@@ -670,16 +689,15 @@ def _stream_chat_events(
     yield_approval_wait: bool,
     author: dict[str, str] | None = None,
     shared_chat: bool | None = None,
+    run_id: str | None = None,
 ):
     try:
         from app.services.chat_collaboration import is_chat_shared
 
         agent = get_active_agent(resolve_agent_type(params.agent_type))
+        effective_shared = bool(shared_chat) or (chat_id is not None and is_chat_shared(chat_id))
         if hasattr(agent, "stream_model_turn"):
             workspace_id = get_default_workspace().workspace_id
-            effective_shared = (
-                bool(shared_chat) if shared_chat is not None else is_chat_shared(chat_id)
-            )
             agentic_mode = resolved_agentic_mode(params, workspace_id)
             memory_enabled, memory_mode, folder_id = resolved_memory_settings(
                 params, chat_id, workspace_id
@@ -718,6 +736,7 @@ def _stream_chat_events(
                 yield_approval_wait=yield_approval_wait,
                 author=author,
                 shared_chat=effective_shared,
+                run_id=run_id,
             )
             return
 
@@ -902,7 +921,11 @@ def stream_side_conversation(
 
 
 async def async_stream_chat_completion(
-    params: CompleteTextParams | SideConversationParams, chat_id: int | None = None
+    params: CompleteTextParams | SideConversationParams,
+    chat_id: int | None = None,
+    *,
+    author: dict[str, str] | None = None,
+    shared_chat: bool | None = None,
 ):
     run_id: str | None = None
     completed = False
@@ -911,7 +934,13 @@ async def async_stream_chat_completion(
     events = (
         stream_side_conversation(params, workspace_id)
         if isinstance(params, SideConversationParams)
-        else stream_chat_events(params, chat_id, yield_approval_wait=True)
+        else stream_chat_events(
+            params,
+            chat_id,
+            yield_approval_wait=True,
+            author=author,
+            shared_chat=shared_chat,
+        )
     )
     try:
         async for event in iterate_in_threadpool(events):
@@ -1081,9 +1110,16 @@ def create_app(
     async def update_chat_session_and_stream_complete_text(
         params: CompleteTextParams, session_id: int, request: Request
     ):
+        principal = await run_in_threadpool(get_operator_principal, request)
+        require_chat_access(session_id, principal)
         await run_in_threadpool(authorize_requested_workspace_root, params, request)
         return StreamingResponse(
-            async_stream_chat_completion(params, chat_id=session_id),
+            async_stream_chat_completion(
+                params,
+                chat_id=session_id,
+                author=principal.author_metadata() if principal.is_chat_scoped else None,
+                shared_chat=True if principal.is_chat_scoped else None,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

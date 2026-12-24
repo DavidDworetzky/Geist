@@ -24,7 +24,7 @@ ToolCallStatus = Literal[
     "failed",
     "cancelled",
 ]
-ToolSideEffect = Literal["read", "external_write", "filesystem_write", "process"]
+ToolSideEffect = Literal["read", "write", "external_write", "filesystem_write", "process"]
 ToolIntent = Literal[
     "answer",
     "sensitive_answer",

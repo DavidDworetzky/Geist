@@ -11,7 +11,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import replace
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from adapters.image_generation_adapter import ImageGenerationAdapter
 from adapters.job_status_adapter import JobStatusAdapter
@@ -75,7 +75,13 @@ class ArtifactUpdateArguments(StrictToolArguments):
     content: str | None = Field(default=None, max_length=500_000)
     title: str | None = Field(default=None, min_length=1, max_length=255)
     kind: str | None = Field(default=None, min_length=1, max_length=64)
-    expected_version: int | None = Field(default=None, ge=1)
+    expected_version: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _require_mutable_field(self) -> ArtifactUpdateArguments:
+        if self.content is None and self.title is None and self.kind is None:
+            raise ValueError("Provide at least one of content, title, or kind")
+        return self
 
 
 class ArtifactReadArguments(StrictToolArguments):
@@ -1058,7 +1064,7 @@ def build_default_tool_registry(
         chat_event_broker.publish(
             context.chat_id,
             "artifact_updated",
-            {"action": "created", "artifact": record.to_dict()},
+            {"action": "created", "artifact": record.to_dict(include_content=False)},
         )
         return ToolExecutionOutput(
             content=json.dumps({"artifact": record.to_dict()}, ensure_ascii=False),
@@ -1068,25 +1074,52 @@ def build_default_tool_registry(
     def artifact_update(
         context: ToolContext, arguments: ArtifactUpdateArguments
     ) -> ToolExecutionOutput:
-        from app.services.chat_artifacts import update_chat_artifact
+        from app.services.chat_artifacts import ArtifactVersionConflictError, update_chat_artifact
         from app.services.chat_events import chat_event_broker
 
         if context.chat_id is None:
             raise RuntimeError("Chat artifacts require an active chat session")
-        record = update_chat_artifact(
-            context.chat_id,
-            arguments.artifact_id,
-            content=arguments.content,
-            title=arguments.title,
-            kind=arguments.kind,
-            expected_version=arguments.expected_version,
-            actor_sub=context.actor_sub or "assistant",
-            actor_name=context.actor_name or "Assistant",
-        )
+        try:
+            record = update_chat_artifact(
+                context.chat_id,
+                arguments.artifact_id,
+                content=arguments.content,
+                title=arguments.title,
+                kind=arguments.kind,
+                expected_version=arguments.expected_version,
+                actor_sub=context.actor_sub or "assistant",
+                actor_name=context.actor_name or "Assistant",
+            )
+        except ArtifactVersionConflictError as exc:
+            return ToolExecutionOutput(
+                content=json.dumps(
+                    {
+                        "error": "version_conflict",
+                        "artifact_id": exc.artifact_id,
+                        "expected_version": exc.expected_version,
+                        "actual_version": exc.actual_version,
+                    },
+                    ensure_ascii=False,
+                ),
+                summary=(
+                    f"Artifact version conflict (expected v{exc.expected_version}, "
+                    f"actual v{exc.actual_version})"
+                ),
+                error="version_conflict",
+            )
+        except LookupError:
+            return ToolExecutionOutput(
+                content=json.dumps(
+                    {"error": "Artifact not found", "artifact_id": arguments.artifact_id},
+                    ensure_ascii=False,
+                ),
+                summary="Artifact not found",
+                error="not_found",
+            )
         chat_event_broker.publish(
             context.chat_id,
             "artifact_updated",
-            {"action": "updated", "artifact": record.to_dict()},
+            {"action": "updated", "artifact": record.to_dict(include_content=False)},
         )
         return ToolExecutionOutput(
             content=json.dumps({"artifact": record.to_dict()}, ensure_ascii=False),
@@ -1140,7 +1173,7 @@ def build_default_tool_registry(
             ),
             arguments_model=ArtifactCreateArguments,
             handler=artifact_create,
-            side_effect="read",
+            side_effect="write",
             requires_approval=False,
             enabled_by_default=True,
             source_adapter="ChatArtifactService.create",
@@ -1153,11 +1186,11 @@ def build_default_tool_registry(
             name="artifacts.update",
             description=(
                 "Update an existing local artifact in this chat session by artifact_id. "
-                "Supports optimistic concurrency via expected_version."
+                "Requires optimistic concurrency via expected_version."
             ),
             arguments_model=ArtifactUpdateArguments,
             handler=artifact_update,
-            side_effect="read",
+            side_effect="write",
             requires_approval=False,
             enabled_by_default=True,
             source_adapter="ChatArtifactService.update",

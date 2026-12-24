@@ -29,7 +29,14 @@ class ConversationState:
     def hydrate(self, messages: list[ChatMessage]) -> None:
         self.messages.extend(messages)
 
-    def begin_run(self, prompt: str) -> AgentRunContext:
+    def begin_run(self, prompt: str, *, run_id: str | None = None) -> AgentRunContext:
+        if run_id is not None:
+            return AgentRunContext(
+                conversation=self,
+                prompt=prompt,
+                run_id=run_id,
+                transcript=[ChatMessage(role="user", content=prompt)],
+            )
         return AgentRunContext(
             conversation=self,
             prompt=prompt,

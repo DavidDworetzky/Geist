@@ -17,10 +17,15 @@ from app.models.database.database import Base
 from app.models.database.geist_user import GeistUser
 from app.security import operator
 from app.security.middleware import OperatorAuthenticationMiddleware
-from app.security.operator import OPERATOR_AUTHENTICATION_SCHEME
+from app.security.operator import (
+    OPERATOR_AUTHENTICATION_SCHEME,
+    OperatorCapability,
+    OperatorPrincipal,
+)
 from app.services import chat_artifacts, chat_collaboration
 from app.services.chat_collaboration import SHARE_TOKEN_SCHEME
-from app.services.chat_orchestrator import RunControlRegistry
+from app.services.chat_events import chat_event_broker
+from app.services.chat_orchestrator import ChatStreamEvent, RunControlRegistry
 
 
 def _utcnow_naive() -> datetime:
@@ -75,8 +80,15 @@ def collab_api(tmp_path, monkeypatch):
     return client, chat1_id, chat2_id
 
 
-def test_owner_and_collaborator_share_and_edit_artifacts(collab_api) -> None:
+def test_owner_and_collaborator_share_and_edit_artifacts(collab_api, monkeypatch) -> None:
     client, chat1_id, chat2_id = collab_api
+
+    # Owner-only role allowlist rejects elevated roles with 422.
+    bad_role = client.post(
+        f"/api/v1/chats/{chat1_id}/participants",
+        json={"pitchblend_sub": "pb_owner_wannabe", "display_name": "Bad", "role": "owner"},
+    )
+    assert bad_role.status_code == 422
 
     invite = client.post(
         f"/api/v1/chats/{chat1_id}/participants",
@@ -86,7 +98,7 @@ def test_owner_and_collaborator_share_and_edit_artifacts(collab_api) -> None:
     token = invite.json()["share_token"]
     alice_headers = {"Authorization": f"{SHARE_TOKEN_SCHEME} {token}"}
 
-    # Collaborator cannot invite another participant.
+    # Collaborator cannot invite or revoke participants.
     assert (
         client.post(
             f"/api/v1/chats/{chat1_id}/participants",
@@ -95,6 +107,22 @@ def test_owner_and_collaborator_share_and_edit_artifacts(collab_api) -> None:
         ).status_code
         == 403
     )
+    assert (
+        client.delete(
+            f"/api/v1/chats/{chat1_id}/participants/pb_alice",
+            headers=alice_headers,
+        ).status_code
+        == 403
+    )
+
+    published: list[tuple[int, str, dict]] = []
+    original_publish = chat_event_broker.publish
+
+    def _capture_publish(cid: int, event_type: str, payload: dict):
+        published.append((cid, event_type, payload))
+        return original_publish(cid, event_type, payload)
+
+    monkeypatch.setattr(chat_event_broker, "publish", _capture_publish)
 
     # Owner creates an artifact; collaborator can read, search, and update it by default.
     created = client.post(
@@ -103,6 +131,11 @@ def test_owner_and_collaborator_share_and_edit_artifacts(collab_api) -> None:
     )
     assert created.status_code == 201
     artifact_id = created.json()["artifact"]["artifact_id"]
+
+    # artifact_updated SSE event omits decrypted plaintext content.
+    created_events = [p for _, et, p in published if et == "artifact_updated" and p.get("action") == "created"]
+    assert created_events
+    assert "content" not in created_events[-1]["artifact"]
 
     search = client.get(
         f"/api/v1/chats/{chat1_id}/artifacts/search",
@@ -121,6 +154,14 @@ def test_owner_and_collaborator_share_and_edit_artifacts(collab_api) -> None:
     assert patched.json()["artifact"]["version"] == 2
     assert patched.json()["artifact"]["updated_by_name"] == "Alice"
 
+    # Empty patch payload is rejected with 422.
+    empty_patch = client.patch(
+        f"/api/v1/chats/{chat1_id}/artifacts/{artifact_id}",
+        headers=alice_headers,
+        json={"expected_version": 2},
+    )
+    assert empty_patch.status_code == 422
+
     # Stale version returns 409 Conflict.
     stale = client.patch(
         f"/api/v1/chats/{chat1_id}/artifacts/{artifact_id}",
@@ -132,6 +173,17 @@ def test_owner_and_collaborator_share_and_edit_artifacts(collab_api) -> None:
     assert (
         client.get(f"/api/v1/chats/{chat2_id}/artifacts", headers=alice_headers).status_code == 403
     )
+
+    # Revoking a participant disconnects their live SSE streams.
+    disconnected: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        chat_event_broker,
+        "disconnect_participant",
+        lambda cid, sub: disconnected.append((cid, sub)) or 1,
+    )
+    revoked = client.delete(f"/api/v1/chats/{chat1_id}/participants/pb_alice")
+    assert revoked.status_code == 200
+    assert disconnected == [(chat1_id, "pb_alice")]
 
 
 def test_any_turn_endpoint_steers_active_run_with_author(collab_api, monkeypatch) -> None:
@@ -163,3 +215,132 @@ def test_any_turn_endpoint_steers_active_run_with_author(collab_api, monkeypatch
     assert body["mode"] == "steered"
     assert body["run_id"] == "run_active_1"
     assert body["instruction"]["author"]["display_name"] == "Alice"
+
+
+def test_any_turn_endpoint_starts_detached_run_and_guards_concurrent_start(
+    collab_api, monkeypatch
+) -> None:
+    client, chat1_id, _chat2_id = collab_api
+    invite = client.post(
+        f"/api/v1/chats/{chat1_id}/participants",
+        json={"pitchblend_sub": "pb_alice", "display_name": "Alice"},
+    )
+    alice_headers = {"Authorization": f"{SHARE_TOKEN_SCHEME} {invite.json()['share_token']}"}
+
+    from app import main as main_module
+
+    controls = RunControlRegistry()
+    monkeypatch.setattr(main_module, "run_controls", controls)
+
+    observed_kwargs: list[dict] = []
+
+    def fake_stream(params, *, chat_id=None, author=None, shared_chat=None, run_id=None):
+        observed_kwargs.append(
+            {
+                "chat_id": chat_id,
+                "author": author,
+                "shared_chat": shared_chat,
+                "run_id": run_id,
+            }
+        )
+        controls.start(run_id, workspace_id=1, cancellation=threading.Event(), chat_id=chat_id)
+        try:
+            yield ChatStreamEvent("run_started", {"run_id": run_id, "chat_id": chat_id})
+            yield ChatStreamEvent("delta", {"text": "ok"})
+            yield ChatStreamEvent("final", {"message": ["ok"], "run_id": run_id})
+        finally:
+            controls.finish(run_id)
+
+    monkeypatch.setattr(main_module, "stream_chat_events", fake_stream)
+
+    started = client.post(
+        f"/api/v1/chats/{chat1_id}/turns",
+        headers=alice_headers,
+        json={"prompt": "Draft a release plan"},
+    )
+    assert started.status_code == 200
+    body = started.json()
+    assert body["mode"] == "started"
+    assert body["status"] == "running"
+    assert body["shared"] is True
+    assert observed_kwargs and body["run_id"] == observed_kwargs[0]["run_id"]
+
+    # If a turn is already reserved/starting, a second concurrent start gets 409 Conflict.
+    reserved_id, was_reserved = controls.reserve_or_get_active(chat1_id, workspace_id=1)
+    assert was_reserved is True
+    try:
+        conflict = client.post(
+            f"/api/v1/chats/{chat1_id}/turns",
+            headers=alice_headers,
+            json={"prompt": "Second simultaneous turn"},
+        )
+        assert conflict.status_code == 409
+    finally:
+        controls.release_reservation(chat1_id, workspace_id=1, run_id=reserved_id)
+
+
+def test_run_instruction_authorization_for_chat_scoped_and_limited_operators(
+    collab_api, monkeypatch
+) -> None:
+    client, chat1_id, chat2_id = collab_api
+    invite = client.post(
+        f"/api/v1/chats/{chat1_id}/participants",
+        json={"pitchblend_sub": "pb_alice", "display_name": "Alice"},
+    )
+    alice_headers = {"Authorization": f"{SHARE_TOKEN_SCHEME} {invite.json()['share_token']}"}
+
+    from app import main as main_module
+
+    controls = RunControlRegistry()
+    controls.start("run_chat_1", workspace_id=1, cancellation=threading.Event(), chat_id=chat1_id)
+    controls.start("run_chat_2", workspace_id=1, cancellation=threading.Event(), chat_id=chat2_id)
+    monkeypatch.setattr(main_module, "run_controls", controls)
+
+    full_app = main_module.create_app()
+    full_client = TestClient(full_app)
+
+    # Chat-scoped collaborator can steer an active run in their own chat.
+    own_run = full_client.post(
+        "/agent/runs/run_chat_1/instructions",
+        headers=alice_headers,
+        json={"instruction_id": "i1", "text": "Stay focused on chat 1"},
+    )
+    assert own_run.status_code == 200
+    assert own_run.json()["instruction"]["author"]["display_name"] == "Alice"
+
+    # Chat-scoped collaborator gets 403 for runs in another chat or nonexistent runs.
+    other_run = full_client.post(
+        "/agent/runs/run_chat_2/instructions",
+        headers=alice_headers,
+        json={"instruction_id": "i2", "text": "Cross-chat steer attempt"},
+    )
+    assert other_run.status_code == 403
+
+    missing_run = full_client.post(
+        "/agent/runs/run_does_not_exist/instructions",
+        headers=alice_headers,
+        json={"instruction_id": "i3", "text": "Missing run"},
+    )
+    assert missing_run.status_code == 403
+
+    # Non-scoped operator lacking TOOLS_EXECUTE is still rejected with 403.
+    limited_principal = OperatorPrincipal(
+        subject="limited-op",
+        authentication_method="wrapper-token",
+        workspace_id=1,
+        is_loopback=False,
+        capabilities=frozenset({OperatorCapability.WORKSPACE_READ}),
+    )
+    full_app.dependency_overrides[main_module.get_operator_principal] = lambda: limited_principal
+    monkeypatch.setattr(
+        "app.security.middleware.authenticate_operator",
+        lambda _conn: limited_principal,
+    )
+    try:
+        denied = full_client.post(
+            "/agent/runs/run_chat_1/instructions",
+            json={"instruction_id": "i4", "text": "No tool capability"},
+        )
+        assert denied.status_code == 403
+    finally:
+        full_app.dependency_overrides.clear()

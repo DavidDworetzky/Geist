@@ -6,11 +6,11 @@ import json
 import logging
 import threading
 import uuid
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from agents.agent_type import AgentType
 from app.models.completion import CompleteTextParams
@@ -36,6 +36,7 @@ from app.services.chat_collaboration import (
     share_chat_with_participant,
 )
 from app.services.chat_events import chat_event_broker
+from app.services.chat_orchestrator import RunAlreadyActiveError
 
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,7 @@ router = APIRouter()
 class ShareParticipantRequest(BaseModel):
     pitchblend_sub: str = Field(min_length=1, max_length=255)
     display_name: str = Field(min_length=1, max_length=255)
-    role: str = Field(default="collaborator", min_length=1, max_length=32)
+    role: Literal["collaborator"] = "collaborator"
     ttl_seconds: int = Field(default=DEFAULT_SHARE_TOKEN_TTL_SECONDS, ge=60, le=30 * 24 * 3600)
 
 
@@ -78,9 +79,20 @@ class UpdateArtifactRequest(BaseModel):
     mime_type: str | None = Field(default=None, max_length=128)
     expected_version: int | None = Field(default=None, ge=1)
 
+    @model_validator(mode="after")
+    def _require_mutable_field(self) -> UpdateArtifactRequest:
+        if (
+            self.title is None
+            and self.content is None
+            and self.kind is None
+            and self.mime_type is None
+        ):
+            raise ValueError("Provide at least one of title, content, kind, or mime_type")
+        return self
+
 
 def _require_owner(principal: OperatorPrincipal) -> None:
-    if not principal.is_chat_owner:
+    if principal.is_chat_scoped or not principal.is_chat_owner:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the chat owner can manage shared participants",
@@ -102,14 +114,23 @@ def _serialize_event_payload(value: Any) -> Any:
 def _launch_detached_collaborative_run(
     *,
     chat_id: int,
+    workspace_id: int,
+    reserved_run_id: str,
     params: CompleteTextParams,
     author: dict[str, str],
     shared_chat: bool,
-) -> str:
-    """Run a chat turn on a detached daemon thread and publish events to chat_event_broker."""
+) -> tuple[str, str]:
+    """Run a chat turn on a detached daemon thread and publish events to chat_event_broker.
+
+    Uses ``reserved_run_id`` generated and reserved up front in ``run_controls`` so
+    concurrent requests cannot race and clients always receive the real run ID.
+    Returns ``(run_id, status)`` where ``status`` is ``"running"`` once ``run_started``
+    is observed or ``"starting"`` if the model is still warming up past the wait window.
+    """
     from app import main as main_module
 
     started_event = threading.Event()
+    finished_event = threading.Event()
     started_run_id: list[str] = []
     start_error: list[Exception] = []
 
@@ -120,12 +141,13 @@ def _launch_detached_collaborative_run(
                 chat_id=chat_id,
                 author=author,
                 shared_chat=shared_chat,
+                run_id=reserved_run_id,
             ):
                 payload = _serialize_event_payload(stream_event.payload)
                 if not isinstance(payload, dict):
                     payload = {"value": payload}
                 if stream_event.event == "run_started":
-                    run_id = str(payload.get("run_id") or "")
+                    run_id = str(payload.get("run_id") or reserved_run_id)
                     if run_id and not started_run_id:
                         started_run_id.append(run_id)
                         started_event.set()
@@ -166,6 +188,12 @@ def _launch_detached_collaborative_run(
                 {"chat_id": chat_id, "message": "Collaborative turn failed"},
             )
         finally:
+            main_module.run_controls.release_reservation(
+                chat_id,
+                workspace_id=workspace_id,
+                run_id=reserved_run_id,
+            )
+            finished_event.set()
             if not started_event.is_set():
                 started_event.set()
 
@@ -174,11 +202,27 @@ def _launch_detached_collaborative_run(
         name=f"geist-collab-chat-{chat_id}",
         daemon=True,
     )
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        main_module.run_controls.release_reservation(
+            chat_id,
+            workspace_id=workspace_id,
+            run_id=reserved_run_id,
+        )
+        raise
+
     started_event.wait(timeout=5.0)
     if start_error:
         raise start_error[0]
-    return started_run_id[0] if started_run_id else f"run_{uuid.uuid4().hex}"
+    if started_run_id:
+        return started_run_id[0], "running"
+    if finished_event.is_set():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Collaborative turn exited before starting a run",
+        )
+    return reserved_run_id, "starting"
 
 
 @router.get("/{chat_id}/participants")
@@ -197,7 +241,7 @@ def get_participants(
     )
     return {
         "chat_id": chat_id,
-        "shared": any(p.role == "collaborator" and p.revoked_at is None for p in participants),
+        "shared": any(p.revoked_at is None for p in participants),
         "participants": [participant.to_dict() for participant in participants],
         "presence": presence,
         "active_run_id": active_run_id,
@@ -255,6 +299,7 @@ def remove_participant(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Active participant not found for this chat",
         )
+    chat_event_broker.disconnect_participant(chat_id, pitchblend_sub)
     chat_event_broker.publish(
         chat_id,
         "participant_changed",
@@ -267,10 +312,19 @@ def remove_participant(
 async def stream_chat_collab_events(
     chat_id: int,
     after_seq: int = Query(default=0, ge=0),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     principal: OperatorPrincipal = Depends(get_operator_principal),
 ) -> StreamingResponse:
     require_chat_access(chat_id, principal)
     author = principal.author_metadata()
+    resolved_after_seq = after_seq
+    if resolved_after_seq == 0 and last_event_id:
+        try:
+            parsed_id = int(last_event_id.strip())
+            if parsed_id > 0:
+                resolved_after_seq = parsed_id
+        except ValueError:
+            pass
 
     async def event_generator():
         async for event in chat_event_broker.subscribe(
@@ -278,7 +332,7 @@ async def stream_chat_collab_events(
             participant_sub=author["sub"],
             display_name=author["display_name"],
             role=author["role"],
-            after_seq=after_seq,
+            after_seq=resolved_after_seq,
         ):
             if event is None:
                 yield ": keep-alive\n\n"
@@ -326,14 +380,21 @@ def submit_collaborative_turn(
     from app import main as main_module
 
     author = principal.author_metadata()
-    active_run_id = main_module.run_controls.active_run_id(
-        chat_id, workspace_id=principal.workspace_id
-    )
-    if active_run_id is not None:
+    try:
+        target_run_id, reserved = main_module.run_controls.reserve_or_get_active(
+            chat_id, workspace_id=principal.workspace_id
+        )
+    except RunAlreadyActiveError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(error),
+        ) from error
+
+    if not reserved:
         instruction_id = payload.instruction_id or f"inst_{uuid.uuid4().hex[:12]}"
         try:
             instruction = main_module.run_controls.enqueue(
-                active_run_id,
+                target_run_id,
                 principal.workspace_id,
                 instruction_id,
                 payload.prompt,
@@ -347,14 +408,29 @@ def submit_collaborative_turn(
             chat_event_broker.publish(
                 chat_id,
                 "instruction_queued",
-                {"run_id": active_run_id, "instruction": instruction, "author": author},
+                {"run_id": target_run_id, "instruction": instruction, "author": author},
             )
             return {
                 "mode": "steered",
                 "chat_id": chat_id,
-                "run_id": active_run_id,
+                "run_id": target_run_id,
                 "instruction": instruction,
             }
+        # The active run sealed between lookup and enqueue; atomically reserve a fresh turn.
+        try:
+            target_run_id, reserved = main_module.run_controls.reserve_or_get_active(
+                chat_id, workspace_id=principal.workspace_id
+            )
+        except RunAlreadyActiveError as error:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(error),
+            ) from error
+        if not reserved:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This chat already has an active run; please retry your turn.",
+            )
 
     completion_params = CompleteTextParams(
         prompt=payload.prompt,
@@ -365,14 +441,17 @@ def submit_collaborative_turn(
         enable_tools=payload.enable_tools,
     )
     shared = principal.is_chat_scoped or is_chat_shared(chat_id)
-    run_id = _launch_detached_collaborative_run(
+    run_id, run_status = _launch_detached_collaborative_run(
         chat_id=chat_id,
+        workspace_id=principal.workspace_id,
+        reserved_run_id=target_run_id,
         params=completion_params,
         author=author,
         shared_chat=shared,
     )
     return {
         "mode": "started",
+        "status": run_status,
         "chat_id": chat_id,
         "run_id": run_id,
         "author": author,
@@ -433,7 +512,11 @@ def create_artifact_endpoint(
     chat_event_broker.publish(
         chat_id,
         "artifact_updated",
-        {"action": "created", "artifact": artifact.to_dict(), "author": author},
+        {
+            "action": "created",
+            "artifact": artifact.to_dict(include_content=False),
+            "author": author,
+        },
     )
     return {"artifact": artifact.to_dict()}
 
@@ -491,7 +574,11 @@ def update_artifact_endpoint(
     chat_event_broker.publish(
         chat_id,
         "artifact_updated",
-        {"action": "updated", "artifact": artifact.to_dict(), "author": author},
+        {
+            "action": "updated",
+            "artifact": artifact.to_dict(include_content=False),
+            "author": author,
+        },
     )
     return {"artifact": artifact.to_dict()}
 

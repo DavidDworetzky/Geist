@@ -155,11 +155,57 @@ class RunControlRegistry:
     def __init__(self, *, max_concurrent_runs: int | None = None) -> None:
         self._lock = threading.Lock()
         self._runs: dict[str, _RunControl] = {}
+        self._pending_chat_runs: dict[tuple[int, int], str] = {}
         self._max_concurrent_runs = (
             max(1, max_concurrent_runs)
             if max_concurrent_runs is not None
             else _default_max_concurrent_chat_runs()
         )
+
+    def reserve_or_get_active(
+        self,
+        chat_id: int,
+        *,
+        workspace_id: int,
+        run_id: str | None = None,
+    ) -> tuple[str, bool]:
+        """Atomically return an active run_id to steer, or reserve a new starting run_id.
+
+        Returns ``(run_id, reserved)`` where ``reserved`` is ``False`` if an active
+        run already exists for ``(workspace_id, chat_id)`` and ``True`` if a new
+        starting reservation was acquired. Raises ``RunAlreadyActiveError`` if
+        another turn is already in the process of starting for this chat.
+        """
+        key = (workspace_id, chat_id)
+        with self._lock:
+            for existing_id, control in self._runs.items():
+                if (
+                    control.chat_id == chat_id
+                    and control.workspace_id == workspace_id
+                    and control.accepting_input
+                    and not control.cancellation.is_set()
+                ):
+                    return existing_id, False
+            if key in self._pending_chat_runs:
+                raise RunAlreadyActiveError(
+                    "A turn is already starting for this chat; please retry shortly."
+                )
+            reserved_id = run_id or f"run_{uuid.uuid4().hex}"
+            self._pending_chat_runs[key] = reserved_id
+            return reserved_id, True
+
+    def release_reservation(
+        self,
+        chat_id: int,
+        *,
+        workspace_id: int,
+        run_id: str,
+    ) -> None:
+        """Release a starting reservation if it still belongs to ``run_id``."""
+        key = (workspace_id, chat_id)
+        with self._lock:
+            if self._pending_chat_runs.get(key) == run_id:
+                self._pending_chat_runs.pop(key, None)
 
     def start(
         self,
@@ -174,18 +220,28 @@ class RunControlRegistry:
     ) -> threading.Event:
         cancellation = cancellation or threading.Event()
         with self._lock:
-            if chat_id is not None and any(
-                c.chat_id == chat_id and c.workspace_id == workspace_id for c in self._runs.values()
-            ):
-                raise RunAlreadyActiveError(
-                    "This chat already has an active run; send instructions to that run."
-                )
+            if chat_id is not None:
+                key = (workspace_id, chat_id)
+                pending = self._pending_chat_runs.get(key)
+                if pending is not None and pending != run_id:
+                    raise RunAlreadyActiveError(
+                        "This chat already has a turn starting; please retry shortly."
+                    )
+                if any(
+                    c.chat_id == chat_id and c.workspace_id == workspace_id
+                    for c in self._runs.values()
+                ):
+                    raise RunAlreadyActiveError(
+                        "This chat already has an active run; send instructions to that run."
+                    )
             if count_toward_capacity:
                 counted = sum(1 for c in self._runs.values() if c.count_toward_capacity)
                 if counted >= self._max_concurrent_runs:
                     raise RunCapacityError(
                         "Maximum concurrent chat runs reached; wait for an active run to finish."
                     )
+            if chat_id is not None and self._pending_chat_runs.get((workspace_id, chat_id)) == run_id:
+                self._pending_chat_runs.pop((workspace_id, chat_id), None)
             self._runs[run_id] = _RunControl(
                 workspace_id=workspace_id,
                 cancellation=cancellation,
@@ -770,6 +826,7 @@ class ChatOrchestrator:
         cancellation: threading.Event | None = None,
         author: dict[str, str] | None = None,
         shared_chat: bool = False,
+        run_id: str | None = None,
     ) -> Iterator[ChatStreamEvent]:
         if shared_chat:
             memory_enabled = False
@@ -780,7 +837,7 @@ class ChatOrchestrator:
                 conversation.hydrate(self._history_messages(self.history_loader(chat_id)))
             except Exception as error:
                 logger.warning("Could not hydrate chat %s: %s", chat_id, error)
-        run = conversation.begin_run(prompt)
+        run = conversation.begin_run(prompt, run_id=run_id)
         user_id = workspace_id
         cancellation = cancellation or threading.Event()
         denied_tools: set[str] = set()
