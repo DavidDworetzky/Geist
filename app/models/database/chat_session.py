@@ -1,5 +1,9 @@
 import json
 import logging
+import threading
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -12,8 +16,35 @@ from app.models.database.database import Base, SessionLocal
 from app.models.database.encrypted_types import EncryptedString
 
 
+class _ChatWriteLock:
+    """Weak-referenceable lock wrapper so per-chat locks are garbage collected when idle."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
 # Create logger for this module
 logger = logging.getLogger(__name__)
+_CHAT_WRITE_LOCKS_GUARD = threading.Lock()
+_CHAT_WRITE_LOCKS: weakref.WeakValueDictionary[int, _ChatWriteLock] = weakref.WeakValueDictionary()
+
+
+@contextmanager
+def _chat_write_lock(session_id: int | None) -> Iterator[None]:
+    """Serialize in-process history writes for an existing chat without leaking locks."""
+    if session_id is None:
+        yield
+        return
+    key = int(session_id)
+    with _CHAT_WRITE_LOCKS_GUARD:
+        entry = _CHAT_WRITE_LOCKS.get(key)
+        if entry is None:
+            entry = _ChatWriteLock()
+            _CHAT_WRITE_LOCKS[key] = entry
+    with entry.lock:
+        yield
 
 
 class ChatSession(Base):
@@ -135,12 +166,13 @@ def update_chat_history(
     memory_mode: str | None = None,
     folder_id: int | None = None,
     local_only_taint: bool | None = None,
+    author: dict[str, str] | None = None,
 ) -> ChatSession:
     """
     Method to update chat history by ID
     Adds a new user-AI message pair to the conversation
     """
-    with SessionLocal() as session:
+    with _chat_write_lock(session_id), SessionLocal() as session:
         chat_session = None
         if session_id:
             chat_session = lock_chat_for_append(session, session_id)
@@ -195,6 +227,8 @@ def update_chat_history(
             history_entry["status"] = status
         if orchestration:
             history_entry["orchestration"] = _serialize_chat_extension(orchestration)
+        if author:
+            history_entry["author"] = _serialize_chat_extension(author)
         current_history.append(history_entry)
 
         chat_session.chat_history = json.dumps(current_history)

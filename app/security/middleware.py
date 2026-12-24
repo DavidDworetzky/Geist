@@ -2,13 +2,24 @@ from __future__ import annotations
 
 from collections.abc import Collection
 
-from fastapi import HTTPException
+from fastapi import HTTPException, status
 from starlette.datastructures import MutableHeaders
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.security.operator import authenticate_operator
+
+
+def _is_path_allowed_for_chat_scoped_principal(path: str, scoped_chat_id: int) -> bool:
+    """Enforce the fail-closed route ceiling for chat-scoped collaborator tokens."""
+    chat_prefix = f"/api/v1/chats/{scoped_chat_id}"
+    if path == chat_prefix or path.startswith(f"{chat_prefix}/"):
+        return True
+    return path in {
+        f"/agent/chat_history/{scoped_chat_id}",
+        f"/agent/chat_history/{scoped_chat_id}/paginated",
+    }
 
 
 DEFAULT_OPERATOR_AUTH_EXEMPT_PATHS = frozenset(
@@ -49,7 +60,16 @@ class OperatorAuthenticationMiddleware:
             send = _no_store(send)
 
         try:
-            authenticate_operator(HTTPConnection(scope))
+            principal = authenticate_operator(HTTPConnection(scope))
+            if principal.is_chat_scoped and principal.scoped_chat_id is not None:
+                path = str(scope.get("path") or "")
+                if not _is_path_allowed_for_chat_scoped_principal(
+                    path, principal.scoped_chat_id
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Chat-scoped collaborator token cannot access this resource",
+                    )
         except HTTPException as error:
             if scope["type"] == "http":
                 response = JSONResponse(

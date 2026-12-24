@@ -23,6 +23,9 @@ from app.models.database.database import (
 from app.models.database.database_config import DatabaseConfig
 
 
+EXPECTED_HEAD_REVISION = "f4a7c0d3e6b9"
+
+
 def test_sqlite_backup_is_consistent_and_replaced_atomically(tmp_path):
     database_path = tmp_path / "geist.sqlite3"
     engine = create_engine(f"sqlite:///{database_path}")
@@ -248,7 +251,7 @@ def test_upgrade_adopts_pre_mcp_schema(tmp_path, missing_permissions, missing_mc
 
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "c9f42a1e80bd"
+                EXPECTED_HEAD_REVISION
             }
             assert connection.execute(text("SELECT COUNT(*) FROM mcp_server")).scalar_one() == 0
     finally:
@@ -279,7 +282,7 @@ def test_versioned_compute_parent_upgrade_adds_permissions(tmp_path):
         upgrade_database()
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "c9f42a1e80bd"
+                EXPECTED_HEAD_REVISION
             }
             connection.execute(text("SELECT agent_permissions FROM user_settings"))
     finally:
@@ -328,7 +331,7 @@ def test_upgrade_adopts_combined_unversioned_legacy_schema(tmp_path):
 
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "c9f42a1e80bd"
+                EXPECTED_HEAD_REVISION
             }
             assert connection.execute(text("SELECT COUNT(*) FROM mcp_server")).scalar_one() == 0
             assert connection.execute(text("SELECT COUNT(*) FROM media_job")).scalar_one() == 0
@@ -379,7 +382,7 @@ def test_one_off_migration_preserves_existing_disabled_routine(tmp_path):
                 )
             ).one() == ("Existing", "Keep this prompt", 0, "2026-01-01 00:00:00", 0)
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "c9f42a1e80bd"
+                EXPECTED_HEAD_REVISION
             }
     finally:
         Session.remove()
@@ -458,7 +461,7 @@ def test_bare_alembic_upgrade_seeds_default_workspace(tmp_path):
             ).one()
             assert row == ("default", None, "Local Workspace", None, None)
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "c9f42a1e80bd"
+                EXPECTED_HEAD_REVISION
             }
             assert connection.execute(text("SELECT COUNT(*) FROM mcp_server")).scalar_one() == 0
     finally:
@@ -490,7 +493,7 @@ def test_upgrade_adopts_workspace_schema_missing_only_local_artifact(tmp_path):
 
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "c9f42a1e80bd"
+                EXPECTED_HEAD_REVISION
             }
             columns = {
                 row[1] for row in connection.execute(text("PRAGMA table_info(user_settings)"))
@@ -584,7 +587,9 @@ def test_legacy_adoption_preserves_data_and_backup(
 
     _validate_legacy_schema(Base.metadata, engine)
     with engine.connect() as connection:
-        assert MigrationContext.configure(connection).get_current_heads() == ("c9f42a1e80bd",)
+        assert MigrationContext.configure(connection).get_current_heads() == (
+            EXPECTED_HEAD_REVISION,
+        )
         assert connection.execute(text("SELECT user_id, workspace_key FROM geist_user")).one() == (
             52,
             "default",
@@ -634,16 +639,36 @@ def test_adopts_complete_unversioned_pre_media_database(legacy_database):
         connection.execute(text("SELECT id FROM media_job"))
         connection.execute(text("SELECT image_model, video_model FROM user_settings"))
         connection.execute(text("SELECT source_message_id, user_edited FROM memory_record"))
+        connection.execute(text("SELECT participant_id FROM chat_participant"))
+        connection.execute(text("SELECT chat_artifact_id FROM chat_artifact"))
 
 
-@pytest.mark.parametrize("unsupported_gap", ["llama_backend", "agent_goal", "media_job"])
+def test_adopts_complete_unversioned_pre_collaboration_database(legacy_database):
+    _, engine = legacy_database
+    Base.metadata.create_all(engine)
+    config = _alembic_config()
+    command.stamp(config, "head")
+    command.downgrade(config, "c9f42a1e80bd")
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE alembic_version"))
+    assert _classify_legacy_schema(Base.metadata, engine) == "current"
+    upgrade_database()
+    with engine.connect() as connection:
+        assert MigrationContext.configure(connection).get_current_heads() == (
+            EXPECTED_HEAD_REVISION,
+        )
+        connection.execute(text("SELECT participant_id FROM chat_participant"))
+        connection.execute(text("SELECT chat_artifact_id FROM chat_artifact"))
+
+
+@pytest.mark.parametrize("unsupported_gap", ["llama_backend", "agent_goal", "media_job", "chat_artifact"])
 def test_legacy_adoption_rejects_unrecognized_gaps_without_mutating(
     legacy_database, unsupported_gap
 ):
     path, engine = legacy_database
     with engine.begin() as connection:
         connection.execute(text("ALTER TABLE user_settings DROP COLUMN default_local_artifact_id"))
-        if unsupported_gap in {"agent_goal", "media_job"}:
+        if unsupported_gap in {"agent_goal", "media_job", "chat_artifact"}:
             connection.execute(text(f"DROP TABLE {unsupported_gap}"))
         else:
             connection.execute(text(f"ALTER TABLE user_settings DROP COLUMN {unsupported_gap}"))
@@ -771,7 +796,9 @@ def test_upgrade_preserves_existing_oauth_connection(legacy_database, versioned)
 
     _validate_legacy_schema(Base.metadata, engine)
     with engine.connect() as connection:
-        assert MigrationContext.configure(connection).get_current_heads() == ("c9f42a1e80bd",)
+        assert MigrationContext.configure(connection).get_current_heads() == (
+            EXPECTED_HEAD_REVISION,
+        )
         assert connection.execute(
             text("SELECT provider, client_id, credential_id FROM mcp_oauth_connection")
         ).one() == ("google", "test-client", "a" * 32)
