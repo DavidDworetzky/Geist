@@ -216,7 +216,7 @@ def update_chat_artifact(
     if content is None and title is None and kind is None and mime_type is None:
         raise ValueError("At least one field (title, content, kind, mime_type) must be provided")
 
-    values: dict[str, Any] = {
+    values: dict[Any, Any] = {
         "version": ChatArtifact.version + 1,
         "updated_by_sub": actor_sub,
         "updated_by_name": actor_name,
