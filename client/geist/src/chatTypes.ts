@@ -91,6 +91,22 @@ export interface OrchestrationState {
   instructions?: Array<{ id: string; text: string; status: string }>;
 }
 
+export interface GenerationStats {
+  backend: string;
+  model_id: string | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  cached_prompt_tokens?: number | null;
+  prompt_seconds?: number | null;
+  generation_seconds?: number | null;
+  total_seconds?: number | null;
+  time_to_first_token?: number | null;
+  prompt_tps?: number | null;
+  generation_tps?: number | null;
+  completion_tps?: number | null;
+  peak_memory_gb?: number | null;
+}
+
 export interface CompleteTextResponse {
   instructions?: UserInstruction[];
   message: string | string[];
@@ -99,6 +115,7 @@ export interface CompleteTextResponse {
   tool_calls?: ToolCallResult[];
   artifacts?: WorkArtifact[];
   orchestration?: OrchestrationState | null;
+  generation_stats?: GenerationStats[];
 }
 
 export interface ChatTurnResult {
@@ -111,6 +128,7 @@ export interface ChatTurnResult {
   tool_calls: ToolCallResult[];
   artifacts: WorkArtifact[];
   orchestration?: OrchestrationState | null;
+  generation_stats?: GenerationStats[];
 }
 
 export type ModelLoadState = 'unloaded' | 'loading' | 'ready' | 'failed';
@@ -152,6 +170,7 @@ export interface ChatPair {
   tool_calls?: ToolCallResult[];
   artifacts?: WorkArtifact[];
   orchestration?: OrchestrationState | null;
+  generation_stats?: GenerationStats[];
 }
 
 export interface ChatHistory {

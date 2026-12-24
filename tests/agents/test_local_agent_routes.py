@@ -11,11 +11,13 @@ from unittest.mock import patch
 
 from agents.model_load_errors import ModelMemoryError
 from agents.models.agent_completion import AgentCompletion
+from agents.models.tool_calling import GenerationStats
 from app.main import (
     AgentType,
     agent_cache,
     intent_router_enabled,
     run_chat_completion,
+    sse_event,
     stream_chat_completion,
 )
 from app.models.completion import CompleteTextParams
@@ -31,6 +33,44 @@ agent_completion = {
     "id": "EXISTS",
     "chat_id": "EXISTS",
 }
+
+
+def test_generation_stats_are_serialized_in_final_sse_response():
+    completion = AgentCompletion(
+        message=["hello"],
+        id="completion",
+        chat_id=7,
+        generation_stats=[
+            GenerationStats(
+                backend="transformers",
+                model_id="test/model",
+                prompt_tokens=8,
+                completion_tokens=4,
+                completion_tps=10.0,
+            )
+        ],
+    )
+
+    event = sse_event("final", completion)
+    payload = json.loads(event.split("data: ", maxsplit=1)[1])
+
+    assert payload["generation_stats"] == [
+        {
+            "backend": "transformers",
+            "model_id": "test/model",
+            "prompt_tokens": 8,
+            "completion_tokens": 4,
+            "cached_prompt_tokens": None,
+            "prompt_seconds": None,
+            "generation_seconds": None,
+            "total_seconds": None,
+            "time_to_first_token": None,
+            "prompt_tps": None,
+            "generation_tps": None,
+            "completion_tps": 10.0,
+            "peak_memory_gb": None,
+        }
+    ]
 
 
 def test_intent_router_setting_defaults_off_and_respects_explicit_preferences():

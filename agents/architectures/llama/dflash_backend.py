@@ -142,6 +142,7 @@ class DFlashDecoder:
             raise ValueError("Temperature and top_k must be nonnegative; top_p must be in [0, 1]")
         if self.copy_window and temperature:
             raise ValueError("Experimental copy proposals currently require greedy decoding")
+        self.last_stats = {}
         cached_count = len(self._cached_tokens)
         hit = (
             self._cached_state is not None

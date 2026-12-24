@@ -409,6 +409,50 @@ def test_complete_messages_adapts_openai_response(tmp_path):
     assert payload["stream"] is False
 
 
+def test_complete_messages_captures_native_llama_timings(tmp_path):
+    runner, client, _model_manager, _server_manager = _loaded_runner(tmp_path)
+    response = MagicMock()
+    response.json.return_value = {
+        "choices": [{"message": {"role": "assistant", "content": "hello"}}],
+        "usage": {
+            "prompt_tokens": 44,
+            "completion_tokens": 12,
+            "total_tokens": 56,
+            "prompt_tokens_details": {"cached_tokens": 20},
+        },
+        "timings": {
+            "cache_n": 20,
+            "prompt_n": 24,
+            "prompt_ms": 120.0,
+            "prompt_per_second": 200.0,
+            "predicted_n": 12,
+            "predicted_ms": 600.0,
+            "predicted_per_second": 20.0,
+        },
+    }
+    client.post.return_value = response
+
+    with patch(
+        "agents.architectures.llama_server_runner.time.perf_counter",
+        side_effect=[5.0, 5.8],
+    ):
+        result = runner.complete_messages_with_stats(
+            [{"role": "user", "content": "hi"}],
+            GenerationConfig(max_tokens=20),
+        )
+
+    assert result.generation_stats is not None
+    assert result.generation_stats.backend == "llama.cpp"
+    assert result.generation_stats.prompt_tokens == 44
+    assert result.generation_stats.cached_prompt_tokens == 20
+    assert result.generation_stats.completion_tokens == 12
+    assert result.generation_stats.prompt_seconds == 0.12
+    assert result.generation_stats.generation_seconds == 0.6
+    assert result.generation_stats.prompt_tps == 200.0
+    assert result.generation_stats.generation_tps == 20.0
+    assert result.generation_stats.completion_tps == pytest.approx(15.0)
+
+
 def test_stream_normalizes_text_and_tool_call_deltas(tmp_path):
     runner, client, _model_manager, _server_manager = _loaded_runner(tmp_path)
     chunks = [
@@ -455,6 +499,95 @@ def test_stream_normalizes_text_and_tool_call_deltas(tmp_path):
     assert turn is not None
     assert turn.tool_calls[0].name == "lookup"
     assert turn.tool_calls[0].arguments == {"id": 7}
+
+
+def _fake_clock(start: float, step: float = 0.25):
+    calls = 0
+
+    def tick() -> float:
+        nonlocal calls
+        value = start + calls * step
+        calls += 1
+        return value
+
+    return tick
+
+
+def test_stream_captures_terminal_usage_and_timings(tmp_path):
+    runner, client, _model_manager, _server_manager = _loaded_runner(tmp_path)
+    chunks = [
+        {"choices": [{"delta": {"content": "Hello"}, "finish_reason": None}]},
+        {
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 4},
+            "timings": {
+                "cache_n": 0,
+                "prompt_n": 8,
+                "prompt_ms": 40.0,
+                "prompt_per_second": 200.0,
+                "predicted_n": 4,
+                "predicted_ms": 200.0,
+                "predicted_per_second": 20.0,
+            },
+        },
+    ]
+    lines = [f"data: {json.dumps(chunk)}" for chunk in chunks] + ["data: [DONE]"]
+    client.stream.return_value = StreamResponse(lines)
+
+    with patch(
+        "agents.architectures.llama_server_runner.time.perf_counter",
+        side_effect=_fake_clock(10.0, 0.25),
+    ):
+        events = list(
+            runner.stream_model_turn(
+                [ChatMessage(role="user", content="hi")],
+                [],
+                ModelRequestConfig(max_tokens=4),
+            )
+        )
+
+    payload = client.stream.call_args.kwargs["json"]
+    assert payload["stream_options"] == {"include_usage": True}
+    assert payload["timings_per_token"] is True
+    assert events[-1].turn is not None
+    stats = events[-1].turn.generation_stats
+    assert stats is not None
+    assert stats.prompt_tokens == 8
+    assert stats.completion_tokens == 4
+    assert stats.time_to_first_token == pytest.approx(0.25)
+    assert stats.total_seconds == pytest.approx(0.5)
+
+
+def test_stream_falls_back_to_client_side_timings_when_server_omits_metrics(tmp_path):
+    runner, client, _model_manager, _server_manager = _loaded_runner(tmp_path)
+    chunks = [
+        {"choices": [{"delta": {"content": "Hello"}, "finish_reason": None}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+    lines = [f"data: {json.dumps(chunk)}" for chunk in chunks] + ["data: [DONE]"]
+    client.stream.return_value = StreamResponse(lines)
+
+    with patch(
+        "agents.architectures.llama_server_runner.time.perf_counter",
+        side_effect=_fake_clock(20.0, 0.2),
+    ):
+        events = list(
+            runner.stream_model_turn(
+                [ChatMessage(role="user", content="hi")],
+                [],
+                ModelRequestConfig(max_tokens=4),
+            )
+        )
+
+    assert events[-1].turn is not None
+    stats = events[-1].turn.generation_stats
+    assert stats is not None
+    assert stats.backend == "llama.cpp"
+    assert stats.prompt_tokens is None
+    assert stats.completion_tokens is None
+    assert stats.time_to_first_token == pytest.approx(0.2)
+    assert stats.total_seconds == pytest.approx(0.4)
+    assert stats.completion_tps is None
 
 
 @pytest.mark.parametrize(

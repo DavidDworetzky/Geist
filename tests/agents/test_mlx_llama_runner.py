@@ -327,6 +327,212 @@ def test_structured_messages_reach_mlx_backend_unchanged():
     runner.llama.complete_messages.assert_called_once_with(messages)
 
 
+def test_structured_completion_exposes_existing_mlx_metrics():
+    runner = MLXLlamaRunner()
+    runner.model_id = "test/model"
+    runner.implementation = "mlx_lm"
+    runner.llama = MagicMock()
+    runner.llama.complete_messages.return_value = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+    ]
+    runner.llama.last_stats = {
+        "prompt_tokens": 40,
+        "prompt_tps": 200.0,
+        "generation_tokens": 10,
+        "generation_tps": 20.0,
+        "peak_memory_gb": 4.5,
+    }
+
+    with patch(
+        "agents.architectures.mlx_llama_runner.time.perf_counter",
+        side_effect=[10.0, 11.0],
+    ):
+        result = runner.complete_messages_with_stats(
+            [{"role": "user", "content": "hello"}],
+            GenerationConfig(max_tokens=10),
+        )
+
+    assert result.generation_stats is not None
+    assert result.generation_stats.backend == "mlx-lm"
+    assert result.generation_stats.prompt_tokens == 40
+    assert result.generation_stats.completion_tokens == 10
+    assert result.generation_stats.prompt_seconds == pytest.approx(0.2)
+    assert result.generation_stats.generation_seconds == pytest.approx(0.5)
+    assert result.generation_stats.completion_tps == pytest.approx(10.0)
+    assert result.generation_stats.peak_memory_gb == pytest.approx(4.5)
+
+
+def test_stream_model_turn_exposes_mlx_metrics_and_ttft():
+    runner = MLXLlamaRunner()
+    runner.model_id = "test/model"
+    runner.implementation = "mlx_lm"
+    runner.llama = MagicMock()
+    runner.llama.last_stats = {
+        "prompt_tokens": 40,
+        "cached_prompt_tokens": 20,
+        "prompt_tps": 200.0,
+        "generation_tokens": 10,
+        "generation_tps": 20.0,
+        "peak_memory_gb": 4.5,
+    }
+
+    def responses(*_args):
+        yield ModelEvent.text_delta("hi")
+        yield ModelEvent.turn_complete(ModelTurn(text="hi", finish_reason="stop"))
+
+    runner.llama.stream_model_turn = responses
+
+    with patch(
+        "agents.architectures.mlx_llama_runner.time.perf_counter",
+        side_effect=[10.0, 10.2, 11.0],
+    ):
+        events = list(
+            runner.stream_model_turn(
+                [ChatMessage(role="user", content="hello")],
+                [],
+                ModelRequestConfig(max_tokens=10),
+            )
+        )
+
+    assert events[-1].turn is not None
+    stats = events[-1].turn.generation_stats
+    assert stats is not None
+    assert stats.backend == "mlx-lm"
+    assert stats.prompt_tokens == 40
+    assert stats.cached_prompt_tokens == 20
+    assert stats.completion_tokens == 10
+    assert stats.prompt_seconds == pytest.approx(0.1)
+    assert stats.generation_seconds == pytest.approx(0.5)
+    assert stats.time_to_first_token == pytest.approx(0.2)
+    assert stats.total_seconds == pytest.approx(1.0)
+    assert stats.completion_tps == pytest.approx(10.0)
+    assert stats.peak_memory_gb == pytest.approx(4.5)
+
+
+def test_mlx_runner_returns_none_when_backend_reports_no_stats():
+    runner = MLXLlamaRunner()
+    runner.model_id = "test/model"
+    runner.implementation = "mlx_lm"
+    runner.llama = MagicMock()
+    runner.llama.last_stats = {}
+    runner.llama.complete_messages.return_value = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+    ]
+
+    result = runner.complete_messages_with_stats(
+        [{"role": "user", "content": "hello"}],
+        GenerationConfig(max_tokens=10),
+    )
+    assert result.generation_stats is None
+
+    def responses(*_args):
+        yield ModelEvent.text_delta("hi")
+        yield ModelEvent.turn_complete(ModelTurn(text="hi", finish_reason="stop"))
+
+    runner.llama.stream_model_turn = responses
+    events = list(
+        runner.stream_model_turn(
+            [ChatMessage(role="user", content="hello")],
+            [],
+            ModelRequestConfig(max_tokens=10),
+        )
+    )
+    assert events[-1].turn is not None
+    assert events[-1].turn.generation_stats is None
+
+
+def test_mlx_lm_backend_emits_request_local_stats_and_clears_stale_state(monkeypatch):
+    monkeypatch.setenv("GEIST_MLX_DFLASH", "off")
+    backend = MLXLMBackend.__new__(MLXLMBackend)
+    backend.model = MagicMock()
+    backend.model_id = "test/model"
+    backend.tokenizer = MagicMock()
+    backend.tokenizer.bos_token = None
+    backend.tokenizer.apply_chat_template.return_value = "prompt"
+    backend.tokenizer.encode.return_value = [1, 2, 3, 4]
+    backend.max_new_tokens = 8
+    backend.temperature = 0.0
+    backend.top_p = 1.0
+    backend.chat_template_kwargs = {}
+    backend.frequency_penalty = 0.0
+    backend.presence_penalty = 0.0
+    backend.stop = None
+    backend.prefill_step_size = 2048
+    backend._generation_lock = threading.Lock()
+    backend._prompt_cache = None
+    backend._cached_tokens = ()
+    backend.supports_native_tool_calling = False
+    backend.last_stats = {"prompt_tokens": 999, "generation_tokens": 999}
+
+    streams = iter(
+        [
+            [
+                SimpleNamespace(
+                    text="hello STOP ignored",
+                    token=5,
+                    prompt_tps=100.0,
+                    generation_tokens=3,
+                    generation_tps=30.0,
+                    peak_memory=2.5,
+                )
+            ],
+            [],
+        ]
+    )
+
+    mlx_core = ModuleType("mlx.core")
+    mlx_core.array = MagicMock(side_effect=lambda tokens: tuple(tokens))
+    mlx_module = ModuleType("mlx")
+    mlx_module.core = mlx_core
+    mlx_lm_module = ModuleType("mlx_lm")
+    mlx_lm_module.stream_generate = MagicMock(side_effect=lambda *_a, **_kw: iter(next(streams)))
+    cache_module = ModuleType("mlx_lm.models.cache")
+    cache_module.make_prompt_cache = MagicMock(return_value=[SimpleNamespace(offset=0)])
+    sampler_module = ModuleType("mlx_lm.sample_utils")
+    sampler_module.make_sampler = MagicMock(return_value="sampler")
+    sampler_module.make_logits_processors = MagicMock(return_value=[])
+
+    modules = {
+        "mlx": mlx_module,
+        "mlx.core": mlx_core,
+        "mlx_lm": mlx_lm_module,
+        "mlx_lm.models.cache": cache_module,
+        "mlx_lm.sample_utils": sampler_module,
+    }
+
+    with patch.dict(sys.modules, modules):
+        backend.stop = "STOP"
+        first_events = list(
+            backend.stream_model_turn(
+                [ChatMessage(role="user", content="hi")],
+                [],
+                ModelRequestConfig(max_tokens=8),
+            )
+        )
+        assert first_events[-1].turn is not None
+        first_stats = first_events[-1].turn.generation_stats
+        assert first_stats is not None
+        assert first_stats.backend == "mlx-lm"
+        assert first_stats.prompt_tokens == 4
+        assert first_stats.completion_tokens == 3
+        assert first_stats.generation_tps == pytest.approx(30.0)
+
+        # An empty subsequent stream must clear last_stats and emit None rather than stale metrics.
+        backend.stop = None
+        second_events = list(
+            backend.stream_model_turn(
+                [ChatMessage(role="user", content="hi again")],
+                [],
+                ModelRequestConfig(max_tokens=8),
+            )
+        )
+        assert second_events[-1].turn is not None
+        assert second_events[-1].turn.generation_stats is None
+        assert backend.last_stats == {}
+
+
 def test_mlx_runner_streams_backend_segments_without_buffering():
     runner = MLXLlamaRunner()
     runner.llama = MagicMock()
