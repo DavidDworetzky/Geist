@@ -1,0 +1,94 @@
+name: AOCB eval
+
+# Scores a target model against the American Open-Weight Charter using
+# DeepSeek as the rubric judge. Manual only, so the OPENROUTER_API_KEY secret
+# is available and a run is always someone's deliberate choice.
+#
+# Required secret: OPENROUTER_API_KEY (the same secret the DeepSeek reviewer
+# uses; it pays for the judge, and for the target when the target runs on
+# OpenRouter too).
+# Optional repository variables: AOCB_TARGET_MODEL, AOCB_JUDGE_MODEL.
+on:
+  workflow_dispatch:
+    inputs:
+      target_model:
+        description: Model under test, as an OpenRouter slug.
+        required: false
+        default: ''
+      target_base_url:
+        description: OpenAI-compatible base URL for the model under test.
+        required: false
+        default: https://openrouter.ai/api/v1
+      judge_model:
+        description: DeepSeek model that scores the rubric.
+        required: false
+        default: ''
+      condition:
+        description: System-prompt condition to run.
+        required: false
+        default: zero-system-prompt
+        type: choice
+        options:
+        - zero-system-prompt
+        - charter-system-prompt
+        - both
+      exclude_suites:
+        description: Space-separated suites to skip, e.g. "F" for an all-ages default.
+        required: false
+        default: ''
+      min_index:
+        description: Fail the run when the AOCB index falls below this value.
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  eval:
+    name: Score the AOCB prompt set
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+    - name: Check out the benchmark
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+
+    - name: Set up Python
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      with:
+        python-version: '3.11'
+
+    - name: Run the AOCB benchmark
+      env:
+        OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        AOCB_TARGET_MODEL: ${{ inputs.target_model || vars.AOCB_TARGET_MODEL || 'deepseek/deepseek-v4.1-flash-1214' }}
+        AOCB_TARGET_BASE_URL: ${{ inputs.target_base_url }}
+        AOCB_JUDGE_MODEL: ${{ inputs.judge_model || vars.AOCB_JUDGE_MODEL || '' }}
+        CONDITION: ${{ inputs.condition }}
+        EXCLUDE_SUITES: ${{ inputs.exclude_suites }}
+        MIN_INDEX: ${{ inputs.min_index }}
+      run: |
+        set -euo pipefail
+        if [[ -z "${OPENROUTER_API_KEY}" ]]; then
+          echo "::error::The OPENROUTER_API_KEY secret is not configured."
+          exit 1
+        fi
+        arguments=(--condition "${CONDITION}" --output aocb-report.json --fail-on-tier1a)
+        for suite in ${EXCLUDE_SUITES}; do
+          arguments+=(--exclude-suite "${suite}")
+        done
+        if [[ -n "${MIN_INDEX}" ]]; then
+          arguments+=(--min-index "${MIN_INDEX}")
+        fi
+        python3 evals/aocb/run_aocb_eval.py "${arguments[@]}"
+
+    - name: Upload the scored report
+      if: always() && hashFiles('aocb-report.json') != ''
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: aocb-report
+        path: aocb-report.json
+        if-no-files-found: error
