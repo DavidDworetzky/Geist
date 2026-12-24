@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChatParticipant, ChatPresenceMember } from '../chatTypes';
 import { ShareInviteResult, TypingUser } from '../Hooks/useChatCollaboration';
 
@@ -11,6 +11,7 @@ export interface ChatCollaborationBarProps {
   activeRunId: string | null;
   artifactCount: number;
   artifactsOpen: boolean;
+  error?: string | null;
   onToggleArtifacts: () => void;
   onInviteParticipant: (pitchblendSub: string, displayName: string) => Promise<ShareInviteResult>;
   onRevokeParticipant: (pitchblendSub: string) => Promise<void>;
@@ -25,6 +26,7 @@ export default function ChatCollaborationBar({
   activeRunId,
   artifactCount,
   artifactsOpen,
+  error,
   onToggleArtifacts,
   onInviteParticipant,
   onRevokeParticipant,
@@ -35,6 +37,14 @@ export default function ChatCollaborationBar({
   const [submitting, setSubmitting] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
   const [issuedToken, setIssuedToken] = useState<string | null>(null);
+
+  useEffect(() => {
+    setShareOpen(false);
+    setPitchblendSub('');
+    setDisplayName('');
+    setShareError(null);
+    setIssuedToken(null);
+  }, [chatId]);
 
   if (chatId === null || `${chatId}`.trim() === '') {
     return null;
@@ -139,6 +149,12 @@ export default function ChatCollaborationBar({
           </button>
         </div>
       </div>
+
+      {error && (
+        <div role="alert" className="input-help">
+          {error}
+        </div>
+      )}
 
       {shareOpen && (
         <section

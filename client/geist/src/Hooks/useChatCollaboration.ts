@@ -40,16 +40,64 @@ export interface UseChatCollaborationResult {
   searchArtifacts: (query: string) => Promise<ChatArtifactSearchMatch[]>;
 }
 
+export function extractApiErrorDetail(body: unknown, fallback: string): string {
+  if (!body || typeof body !== 'object') {
+    return fallback;
+  }
+  const detail = (body as { detail?: unknown }).detail;
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail;
+  }
+  if (Array.isArray(detail) && detail.length > 0) {
+    const first = detail[0];
+    if (typeof first === 'string' && first.trim()) {
+      return first;
+    }
+    if (
+      first &&
+      typeof first === 'object' &&
+      typeof (first as { msg?: unknown }).msg === 'string' &&
+      (first as { msg: string }).msg.trim()
+    ) {
+      return (first as { msg: string }).msg;
+    }
+  }
+  if (
+    detail &&
+    typeof detail === 'object' &&
+    typeof (detail as { message?: unknown }).message === 'string' &&
+    (detail as { message: string }).message.trim()
+  ) {
+    return (detail as { message: string }).message;
+  }
+  return fallback;
+}
+
+function upsertArtifactItem(
+  items: ChatArtifactItem[],
+  incoming: ChatArtifactItem
+): ChatArtifactItem[] {
+  const exists = items.some((item) => item.artifact_id === incoming.artifact_id);
+  if (!exists) {
+    return [incoming, ...items];
+  }
+  return items.map((item) =>
+    item.artifact_id === incoming.artifact_id ? incoming : item
+  );
+}
+
 export default function useChatCollaboration(
   chatId: string | number | null | undefined,
   onRemoteTurnCompleted?: () => void
 ): UseChatCollaborationResult {
-  const numericChatId = chatId !== null && chatId !== undefined && `${chatId}`.trim() !== ''
-    ? Number(chatId)
-    : null;
-  const validChatId = numericChatId !== null && Number.isFinite(numericChatId) && numericChatId > 0
-    ? numericChatId
-    : null;
+  const numericChatId =
+    chatId !== null && chatId !== undefined && `${chatId}`.trim() !== ''
+      ? Number(chatId)
+      : null;
+  const validChatId =
+    numericChatId !== null && Number.isFinite(numericChatId) && numericChatId > 0
+      ? numericChatId
+      : null;
 
   const [shared, setShared] = useState(false);
   const [participants, setParticipants] = useState<ChatParticipant[]>([]);
@@ -59,67 +107,241 @@ export default function useChatCollaboration(
   const [artifacts, setArtifacts] = useState<ChatArtifactItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
   const lastSeqRef = useRef(0);
+  const currentChatIdRef = useRef<number | null>(validChatId);
+  currentChatIdRef.current = validChatId;
+  const refreshRequestIdRef = useRef(0);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const artifactMutationGenRef = useRef(0);
+  const deletedArtifactIdsRef = useRef<Set<string>>(new Set());
   const onRemoteTurnCompletedRef = useRef(onRemoteTurnCompleted);
   onRemoteTurnCompletedRef.current = onRemoteTurnCompleted;
 
   const refresh = useCallback(async () => {
+    refreshAbortRef.current?.abort();
+    const requestId = refreshRequestIdRef.current + 1;
+    refreshRequestIdRef.current = requestId;
+
     if (validChatId === null) {
+      refreshAbortRef.current = null;
       setShared(false);
       setParticipants([]);
       setPresence([]);
       setTypingUsers([]);
       setActiveRunId(null);
       setArtifacts([]);
+      setLoading(false);
+      setError(null);
       return;
     }
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    refreshAbortRef.current = controller;
+    const startedArtifactGen = artifactMutationGenRef.current;
+    const targetChatId = validChatId;
 
     setLoading(true);
     setError(null);
     try {
+      const fetchInit = controller ? { signal: controller.signal } : undefined;
       const [partRes, artRes] = await Promise.all([
-        fetch(`/api/v1/chats/${validChatId}/participants`),
-        fetch(`/api/v1/chats/${validChatId}/artifacts`),
+        fetch(`/api/v1/chats/${targetChatId}/participants`, fetchInit),
+        fetch(`/api/v1/chats/${targetChatId}/artifacts`, fetchInit),
       ]);
+      if (
+        requestId !== refreshRequestIdRef.current ||
+        currentChatIdRef.current !== targetChatId
+      ) {
+        return;
+      }
+
+      const loadErrors: string[] = [];
       if (partRes.ok) {
         const partJson = await partRes.json();
+        if (
+          requestId !== refreshRequestIdRef.current ||
+          currentChatIdRef.current !== targetChatId
+        ) {
+          return;
+        }
         setShared(Boolean(partJson.shared));
         setParticipants(Array.isArray(partJson.participants) ? partJson.participants : []);
         setPresence(Array.isArray(partJson.presence) ? partJson.presence : []);
         setActiveRunId(partJson.active_run_id ?? null);
+      } else {
+        const partErrBody = await partRes.json().catch(() => ({}));
+        loadErrors.push(
+          extractApiErrorDetail(partErrBody, `Failed to load participants (${partRes.status})`)
+        );
       }
+
       if (artRes.ok) {
         const artJson = await artRes.json();
-        setArtifacts(Array.isArray(artJson.artifacts) ? artJson.artifacts : []);
+        if (
+          requestId !== refreshRequestIdRef.current ||
+          currentChatIdRef.current !== targetChatId
+        ) {
+          return;
+        }
+        const fetchedArtifacts: ChatArtifactItem[] = Array.isArray(artJson.artifacts)
+          ? artJson.artifacts
+          : [];
+        if (artifactMutationGenRef.current === startedArtifactGen) {
+          deletedArtifactIdsRef.current.clear();
+          setArtifacts(fetchedArtifacts);
+        } else {
+          setArtifacts((prev) => {
+            const byId = new Map<string, ChatArtifactItem>();
+            prev.forEach((item) => {
+              if (!deletedArtifactIdsRef.current.has(item.artifact_id)) {
+                byId.set(item.artifact_id, item);
+              }
+            });
+            const merged: ChatArtifactItem[] = [];
+            const seen = new Set<string>();
+            fetchedArtifacts.forEach((fetched) => {
+              if (deletedArtifactIdsRef.current.has(fetched.artifact_id)) {
+                return;
+              }
+              seen.add(fetched.artifact_id);
+              const existing = byId.get(fetched.artifact_id);
+              if (existing && existing.version >= fetched.version) {
+                merged.push(existing);
+              } else {
+                merged.push(fetched);
+              }
+            });
+            prev.forEach((item) => {
+              if (
+                !seen.has(item.artifact_id) &&
+                !deletedArtifactIdsRef.current.has(item.artifact_id)
+              ) {
+                merged.unshift(item);
+              }
+            });
+            return merged;
+          });
+        }
+      } else {
+        const artErrBody = await artRes.json().catch(() => ({}));
+        loadErrors.push(
+          extractApiErrorDetail(artErrBody, `Failed to load artifacts (${artRes.status})`)
+        );
+      }
+
+      if (
+        requestId === refreshRequestIdRef.current &&
+        currentChatIdRef.current === targetChatId
+      ) {
+        setError(loadErrors.length > 0 ? loadErrors.join('; ') : null);
       }
     } catch (err) {
+      if (
+        (err instanceof Error && err.name === 'AbortError') ||
+        requestId !== refreshRequestIdRef.current ||
+        currentChatIdRef.current !== targetChatId
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load collaboration state');
     } finally {
-      setLoading(false);
+      if (
+        requestId === refreshRequestIdRef.current &&
+        currentChatIdRef.current === targetChatId
+      ) {
+        setLoading(false);
+      }
     }
   }, [validChatId]);
 
   useEffect(() => {
     lastSeqRef.current = 0;
+    artifactMutationGenRef.current = 0;
+    deletedArtifactIdsRef.current.clear();
+    setShared(false);
+    setParticipants([]);
+    setPresence([]);
+    setTypingUsers([]);
+    setActiveRunId(null);
+    setArtifacts([]);
+    setError(null);
     void refresh();
-  }, [refresh]);
+
+    return () => {
+      refreshAbortRef.current?.abort();
+    };
+  }, [validChatId, refresh]);
 
   useEffect(() => {
     if (validChatId === null || typeof EventSource === 'undefined') {
       return;
     }
-    const source = new EventSource(
-      `/api/v1/chats/${validChatId}/events?after_seq=${lastSeqRef.current}`
-    );
+    const targetChatId = validChatId;
+    let disposed = false;
+    let source: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
+
+    const eventNames = [
+      'presence',
+      'typing',
+      'turn_started',
+      'turn_completed',
+      'turn_failed',
+      'turn_cancelled',
+      'participant_changed',
+      'artifact_updated',
+      'stream_reset',
+    ];
+
+    const hydrateArtifact = async (artifactId: string) => {
+      try {
+        const res = await fetch(
+          `/api/v1/chats/${targetChatId}/artifacts/${encodeURIComponent(artifactId)}`
+        );
+        if (!res.ok || disposed || currentChatIdRef.current !== targetChatId) {
+          return;
+        }
+        const data = await res.json();
+        const full: ChatArtifactItem | undefined = data?.artifact;
+        if (!full || typeof full.artifact_id !== 'string') {
+          return;
+        }
+        if (disposed || currentChatIdRef.current !== targetChatId) {
+          return;
+        }
+        artifactMutationGenRef.current += 1;
+        deletedArtifactIdsRef.current.delete(full.artifact_id);
+        setArtifacts((prev) => {
+          const existing = prev.find((item) => item.artifact_id === full.artifact_id);
+          if (existing && existing.version > full.version) {
+            return prev;
+          }
+          return upsertArtifactItem(prev, full);
+        });
+      } catch {
+        // Ignore transient hydration failures; Refresh can re-sync.
+      }
+    };
 
     const handleCollabMessage = (rawEvent: MessageEvent) => {
       try {
         const parsed = JSON.parse(rawEvent.data);
-        if (typeof parsed.seq === 'number' && parsed.seq > lastSeqRef.current) {
+        const eventName = parsed.event ?? rawEvent.type;
+        if (eventName === 'stream_reset') {
+          lastSeqRef.current = 0;
+          void refresh();
+          return;
+        }
+        if (typeof parsed.seq === 'number') {
+          if (parsed.seq <= lastSeqRef.current) {
+            return;
+          }
           lastSeqRef.current = parsed.seq;
         }
         const payload = parsed.payload ?? {};
-        switch (parsed.event) {
+        switch (eventName) {
           case 'presence':
             if (Array.isArray(payload.participants)) {
               setPresence(payload.participants);
@@ -146,18 +368,42 @@ export default function useChatCollaboration(
             break;
           case 'artifact_updated':
             if (payload.action === 'deleted' && typeof payload.artifact_id === 'string') {
+              artifactMutationGenRef.current += 1;
+              deletedArtifactIdsRef.current.add(payload.artifact_id);
               setArtifacts((prev) =>
                 prev.filter((item) => item.artifact_id !== payload.artifact_id)
               );
             } else if (payload.artifact && typeof payload.artifact.artifact_id === 'string') {
-              const incoming: ChatArtifactItem = payload.artifact;
+              artifactMutationGenRef.current += 1;
+              deletedArtifactIdsRef.current.delete(payload.artifact.artifact_id);
+              const rawArtifact = payload.artifact as Partial<ChatArtifactItem> & {
+                artifact_id: string;
+              };
+              const hasContent = typeof rawArtifact.content === 'string';
               setArtifacts((prev) => {
-                const exists = prev.some((item) => item.artifact_id === incoming.artifact_id);
-                if (!exists) return [incoming, ...prev];
-                return prev.map((item) =>
-                  item.artifact_id === incoming.artifact_id ? incoming : item
+                const existing = prev.find(
+                  (item) => item.artifact_id === rawArtifact.artifact_id
                 );
+                const merged: ChatArtifactItem = {
+                  ...(existing ?? {
+                    artifact_id: rawArtifact.artifact_id,
+                    chat_session_id: targetChatId,
+                    title: '',
+                    kind: 'markdown',
+                    mime_type: 'text/markdown',
+                    content: '',
+                    version: 1,
+                    created_at: '',
+                    updated_at: '',
+                  }),
+                  ...rawArtifact,
+                  content: hasContent ? (rawArtifact.content as string) : (existing?.content ?? ''),
+                };
+                return upsertArtifactItem(prev, merged);
               });
+              if (!hasContent) {
+                void hydrateArtifact(rawArtifact.artifact_id);
+              }
             }
             break;
           default:
@@ -168,23 +414,52 @@ export default function useChatCollaboration(
       }
     };
 
-    const eventNames = [
-      'presence',
-      'typing',
-      'turn_started',
-      'turn_completed',
-      'turn_failed',
-      'turn_cancelled',
-      'participant_changed',
-      'artifact_updated',
-    ];
-    eventNames.forEach((name) => source.addEventListener(name, handleCollabMessage as EventListener));
+    const cleanupSource = (target: EventSource | null) => {
+      if (!target) return;
+      eventNames.forEach((name) =>
+        target.removeEventListener(name, handleCollabMessage as EventListener)
+      );
+      target.onopen = null;
+      target.onerror = null;
+      target.close();
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      const nextSource = new EventSource(
+        `/api/v1/chats/${targetChatId}/events?after_seq=${lastSeqRef.current}`
+      );
+      source = nextSource;
+
+      nextSource.onopen = () => {
+        reconnectAttempt = 0;
+      };
+      eventNames.forEach((name) =>
+        nextSource.addEventListener(name, handleCollabMessage as EventListener)
+      );
+      nextSource.onerror = () => {
+        if (disposed || source !== nextSource) return;
+        cleanupSource(nextSource);
+        source = null;
+        const delayMs = Math.min(1000 * Math.pow(2, reconnectAttempt), 15000);
+        reconnectAttempt += 1;
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connect();
+        }, delayMs);
+      };
+    };
+
+    connect();
 
     return () => {
-      eventNames.forEach((name) =>
-        source.removeEventListener(name, handleCollabMessage as EventListener)
-      );
-      source.close();
+      disposed = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      cleanupSource(source);
+      source = null;
     };
   }, [validChatId, refresh]);
 
@@ -204,7 +479,7 @@ export default function useChatCollaboration(
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || 'Failed to share chat');
+        throw new Error(extractApiErrorDetail(body, 'Failed to share chat'));
       }
       const data: ShareInviteResult = await res.json();
       await refresh();
@@ -222,7 +497,7 @@ export default function useChatCollaboration(
       );
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || 'Failed to revoke participant');
+        throw new Error(extractApiErrorDetail(body, 'Failed to revoke participant'));
       }
       await refresh();
     },
@@ -253,11 +528,13 @@ export default function useChatCollaboration(
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || 'Failed to create artifact');
+        throw new Error(extractApiErrorDetail(body, 'Failed to create artifact'));
       }
       const data = await res.json();
       const created: ChatArtifactItem = data.artifact;
-      setArtifacts((prev) => [created, ...prev.filter((i) => i.artifact_id !== created.artifact_id)]);
+      artifactMutationGenRef.current += 1;
+      deletedArtifactIdsRef.current.delete(created.artifact_id);
+      setArtifacts((prev) => upsertArtifactItem(prev, created));
       return created;
     },
     [validChatId]
@@ -281,21 +558,22 @@ export default function useChatCollaboration(
       );
       if (res.status === 409) {
         const body = await res.json().catch(() => ({}));
-        const message =
-          typeof body.detail === 'object' && body.detail?.message
-            ? body.detail.message
-            : 'Artifact was updated by another participant. Reload to see the latest version.';
-        throw new Error(message);
+        throw new Error(
+          extractApiErrorDetail(
+            body,
+            'Artifact was updated by another participant. Reload to see the latest version.'
+          )
+        );
       }
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || 'Failed to update artifact');
+        throw new Error(extractApiErrorDetail(body, 'Failed to update artifact'));
       }
       const data = await res.json();
       const updated: ChatArtifactItem = data.artifact;
-      setArtifacts((prev) =>
-        prev.map((item) => (item.artifact_id === updated.artifact_id ? updated : item))
-      );
+      artifactMutationGenRef.current += 1;
+      deletedArtifactIdsRef.current.delete(updated.artifact_id);
+      setArtifacts((prev) => upsertArtifactItem(prev, updated));
       return updated;
     },
     [validChatId]
@@ -310,8 +588,10 @@ export default function useChatCollaboration(
       );
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || 'Failed to delete artifact');
+        throw new Error(extractApiErrorDetail(body, 'Failed to delete artifact'));
       }
+      artifactMutationGenRef.current += 1;
+      deletedArtifactIdsRef.current.add(artifactId);
       setArtifacts((prev) => prev.filter((item) => item.artifact_id !== artifactId));
     },
     [validChatId]
@@ -323,7 +603,10 @@ export default function useChatCollaboration(
       const res = await fetch(
         `/api/v1/chats/${validChatId}/artifacts/search?q=${encodeURIComponent(query)}`
       );
-      if (!res.ok) return [];
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(extractApiErrorDetail(body, 'Failed to search artifacts'));
+      }
       const data = await res.json();
       return Array.isArray(data.matches) ? data.matches : [];
     },

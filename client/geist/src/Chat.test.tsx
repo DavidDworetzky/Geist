@@ -25,6 +25,8 @@ let mockCompletedTurn: {
 } | null = null;
 let mockActiveTurn: any = null;
 let mockUseRealTranscript = false;
+const mockSendTyping = jest.fn(async () => undefined);
+let mockOnRemoteTurnCompleted: (() => void) | undefined;
 
 jest.mock('./Hooks/useGetChatSessions', () => ({
   __esModule: true,
@@ -160,24 +162,27 @@ jest.mock('./Hooks/useChatMemory', () => ({
 
 jest.mock('./Hooks/useChatCollaboration', () => ({
   __esModule: true,
-  default: () => ({
-    shared: false,
-    participants: [],
-    presence: [],
-    typingUsers: [],
-    activeRunId: null,
-    artifacts: [],
-    loading: false,
-    error: null,
-    refresh: jest.fn(),
-    inviteParticipant: jest.fn(),
-    revokeParticipant: jest.fn(),
-    sendTyping: jest.fn(),
-    createArtifact: jest.fn(),
-    updateArtifact: jest.fn(),
-    deleteArtifact: jest.fn(),
-    searchArtifacts: jest.fn(),
-  }),
+  default: (_chatId: unknown, onRemoteTurnCompleted?: () => void) => {
+    mockOnRemoteTurnCompleted = onRemoteTurnCompleted;
+    return {
+      shared: false,
+      participants: [],
+      presence: [],
+      typingUsers: [],
+      activeRunId: null,
+      artifacts: [],
+      loading: false,
+      error: null,
+      refresh: jest.fn(),
+      inviteParticipant: jest.fn(),
+      revokeParticipant: jest.fn(),
+      sendTyping: mockSendTyping,
+      createArtifact: jest.fn(),
+      updateArtifact: jest.fn(),
+      deleteArtifact: jest.fn(),
+      searchArtifacts: jest.fn(),
+    };
+  },
 }));
 
 jest.mock('./Components/ChatTextArea', () => {
@@ -200,9 +205,10 @@ jest.mock('./Components/ChatTextArea', () => {
 
 jest.mock('./Components/EnhancedChatInput', () => ({
   __esModule: true,
-  default: ({ value, onChange, disabled, placeholder, agentType, modelLoading, onShowModelError, handleKeyDown }: {
+  default: ({ value, onChange, onBlur, disabled, placeholder, agentType, modelLoading, onShowModelError, handleKeyDown }: {
     value: string;
     onChange: (value: string) => void;
+    onBlur?: () => void;
     disabled?: boolean;
     placeholder?: string;
     agentType?: string;
@@ -216,6 +222,7 @@ jest.mock('./Components/EnhancedChatInput', () => ({
       data-agent-type={agentType}
       value={value}
       onChange={(event) => onChange(event.target.value)}
+      onBlur={onBlur}
       onKeyDown={handleKeyDown}
       disabled={disabled}
       placeholder={modelLoading ? '' : placeholder}
@@ -1053,5 +1060,62 @@ describe('Chat history panel', () => {
       name: 'Plan Geist drawer behavior options',
     })).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
+  });
+
+  it('wires onRemoteTurnCompleted, debounced typing indicators, and resets artifacts drawer on chat switch', async () => {
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      json: async () => ({ chat_history: [{ user: 'Hi', ai: 'Hello' }], total_messages: 1 }),
+    }));
+    const originalFetch = global.fetch;
+    global.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      render(
+        <MemoryRouter initialEntries={['/chat/42']}>
+          <Routes>
+            <Route
+              path="/chat/:chatId"
+              element={
+                <>
+                  <Chat />
+                  <Link to="/chat/99">Go to chat 99</Link>
+                </>
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      );
+
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledWith(
+          '/agent/chat_history/42/paginated?page=1&page_size=20'
+        );
+      });
+
+      const initialCalls = fetchMock.mock.calls.length;
+      act(() => {
+        mockOnRemoteTurnCompleted?.();
+      });
+      await waitFor(() => {
+        expect(fetchMock.mock.calls.length).toBeGreaterThan(initialCalls);
+      });
+
+      const messageBox = screen.getByLabelText('Message');
+      fireEvent.change(messageBox, { target: { value: 'Drafting...' } });
+      expect(mockSendTyping).toHaveBeenCalledWith(true);
+
+      fireEvent.blur(messageBox);
+      expect(mockSendTyping).toHaveBeenCalledWith(false);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Artifacts (0)' }));
+      expect(screen.getByLabelText('Chat artifacts')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('link', { name: 'Go to chat 99' }));
+      await waitFor(() => {
+        expect(screen.queryByLabelText('Chat artifacts')).not.toBeInTheDocument();
+      });
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 });

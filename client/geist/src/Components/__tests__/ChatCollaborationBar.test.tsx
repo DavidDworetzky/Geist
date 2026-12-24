@@ -44,7 +44,7 @@ describe('ChatCollaborationBar', () => {
     expect(screen.getByRole('button', { name: 'Artifacts (2)' })).toBeInTheDocument();
   });
 
-  it('invites a Pitchblend login and displays the issued GeistShare token', async () => {
+  it('invites a Pitchblend login, displays the GeistShare token, and clears it on chat change', async () => {
     const onInvite = jest.fn().mockResolvedValue({
       participant: {
         participant_id: 2,
@@ -58,7 +58,7 @@ describe('ChatCollaborationBar', () => {
       auth_scheme: 'GeistShare',
     });
 
-    render(
+    const { rerender } = render(
       <ChatCollaborationBar
         chatId={42}
         shared={false}
@@ -68,11 +68,14 @@ describe('ChatCollaborationBar', () => {
         activeRunId={null}
         artifactCount={0}
         artifactsOpen={false}
+        error="Failed to load participants (500)"
         onToggleArtifacts={jest.fn()}
         onInviteParticipant={onInvite}
         onRevokeParticipant={jest.fn()}
       />
     );
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Failed to load participants (500)');
 
     fireEvent.click(screen.getByRole('button', { name: 'Share' }));
     fireEvent.change(screen.getByLabelText('Pitchblend login ID'), {
@@ -87,5 +90,25 @@ describe('ChatCollaborationBar', () => {
       expect(onInvite).toHaveBeenCalledWith('pb_bob', 'Bob');
     });
     expect(await screen.findByText('v1.sample.token')).toBeInTheDocument();
+
+    // Switching chats must close the share panel and clear the previous chat's token.
+    rerender(
+      <ChatCollaborationBar
+        chatId={99}
+        shared={false}
+        participants={[]}
+        presence={[]}
+        typingUsers={[]}
+        activeRunId={null}
+        artifactCount={0}
+        artifactsOpen={false}
+        onToggleArtifacts={jest.fn()}
+        onInviteParticipant={onInvite}
+        onRevokeParticipant={jest.fn()}
+      />
+    );
+
+    expect(screen.queryByText('v1.sample.token')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Pitchblend login ID')).not.toBeInTheDocument();
   });
 });

@@ -4,6 +4,7 @@ import { ChatArtifactItem, ChatArtifactSearchMatch } from '../chatTypes';
 export interface ChatArtifactsDrawerProps {
   open: boolean;
   artifacts: ChatArtifactItem[];
+  collaborationError?: string | null;
   onClose: () => void;
   onCreateArtifact: (input: { title: string; content: string; kind?: string }) => Promise<ChatArtifactItem>;
   onUpdateArtifact: (
@@ -18,6 +19,7 @@ export interface ChatArtifactsDrawerProps {
 export default function ChatArtifactsDrawer({
   open,
   artifacts,
+  collaborationError,
   onClose,
   onCreateArtifact,
   onUpdateArtifact,
@@ -30,6 +32,8 @@ export default function ChatArtifactsDrawer({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editContent, setEditContent] = useState('');
+  const [baseVersion, setBaseVersion] = useState<number | null>(null);
+  const [dirty, setDirty] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newKind, setNewKind] = useState('markdown');
   const [newContent, setNewContent] = useState('');
@@ -40,25 +44,58 @@ export default function ChatArtifactsDrawer({
   const selectedArtifact = artifacts.find((item) => item.artifact_id === selectedId) ?? null;
 
   useEffect(() => {
-    if (selectedArtifact) {
+    if (!selectedArtifact) {
+      setBaseVersion(null);
+      setDirty(false);
+      return;
+    }
+    if (!dirty) {
       setEditTitle(selectedArtifact.title);
       setEditContent(selectedArtifact.content);
+      setBaseVersion(selectedArtifact.version);
     }
-  }, [selectedArtifact]);
+  }, [selectedArtifact, dirty]);
 
   if (!open) {
     return null;
   }
+
+  const selectArtifact = (artifactId: string) => {
+    setSelectedId(artifactId);
+    setDirty(false);
+    setStatusError(null);
+    const target = artifacts.find((item) => item.artifact_id === artifactId);
+    if (target) {
+      setEditTitle(target.title);
+      setEditContent(target.content);
+      setBaseVersion(target.version);
+    }
+  };
+
+  const handleReloadSelected = () => {
+    if (!selectedArtifact) return;
+    setEditTitle(selectedArtifact.title);
+    setEditContent(selectedArtifact.content);
+    setBaseVersion(selectedArtifact.version);
+    setDirty(false);
+    setStatusError(null);
+  };
 
   const handleSearch = async (event: React.FormEvent) => {
     event.preventDefault();
     const trimmed = searchQuery.trim();
     if (!trimmed) {
       setSearchMatches(null);
+      setStatusError(null);
       return;
     }
-    const matches = await onSearchArtifacts(trimmed);
-    setSearchMatches(matches);
+    setStatusError(null);
+    try {
+      const matches = await onSearchArtifacts(trimmed);
+      setSearchMatches(matches);
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : 'Unable to search artifacts');
+    }
   };
 
   const handleCreate = async (event: React.FormEvent) => {
@@ -78,6 +115,10 @@ export default function ChatArtifactsDrawer({
       setNewTitle('');
       setNewContent('');
       setSelectedId(created.artifact_id);
+      setEditTitle(created.title);
+      setEditContent(created.content);
+      setBaseVersion(created.version);
+      setDirty(false);
       setSearchMatches(null);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Unable to create artifact');
@@ -91,11 +132,15 @@ export default function ChatArtifactsDrawer({
     setSaving(true);
     setStatusError(null);
     try {
-      await onUpdateArtifact(selectedArtifact.artifact_id, {
+      const updated = await onUpdateArtifact(selectedArtifact.artifact_id, {
         title: editTitle.trim() || selectedArtifact.title,
         content: editContent,
-        expected_version: selectedArtifact.version,
+        expected_version: baseVersion ?? selectedArtifact.version,
       });
+      setEditTitle(updated.title);
+      setEditContent(updated.content);
+      setBaseVersion(updated.version);
+      setDirty(false);
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Unable to save artifact');
     } finally {
@@ -109,16 +154,47 @@ export default function ChatArtifactsDrawer({
       await onDeleteArtifact(artifactId);
       if (selectedId === artifactId) {
         setSelectedId(null);
+        setBaseVersion(null);
+        setDirty(false);
       }
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Unable to delete artifact');
     }
   };
 
-  const displayedList: Array<{ artifact_id: string; title: string; kind: string; version: number; snippet?: string; updated_by_name?: string | null }> =
+  const displayedList: Array<{
+    artifact_id: string;
+    title: string;
+    kind: string;
+    version: number;
+    snippet?: string;
+    updated_by_name?: string | null;
+  }> =
     searchMatches !== null
       ? searchMatches
+          .map((match) => {
+            const live = artifacts.find((item) => item.artifact_id === match.artifact_id);
+            if (!live) {
+              return null;
+            }
+            return {
+              ...live,
+              snippet: match.snippet,
+            };
+          })
+          .filter(
+            (item): item is ChatArtifactItem & { snippet: string } => item !== null
+          )
       : artifacts;
+
+  const hasRemoteConflict = Boolean(
+    dirty &&
+      selectedArtifact &&
+      baseVersion !== null &&
+      selectedArtifact.version !== baseVersion
+  );
+
+  const visibleError = statusError || collaborationError;
 
   return (
     <aside
@@ -160,9 +236,9 @@ export default function ChatArtifactsDrawer({
         </button>
       </form>
 
-      {statusError && (
+      {visibleError && (
         <div role="alert" className="input-help">
-          {statusError}
+          {visibleError}
         </div>
       )}
 
@@ -191,7 +267,7 @@ export default function ChatArtifactsDrawer({
                 <button
                   type="button"
                   className="button"
-                  onClick={() => setSelectedId(item.artifact_id)}
+                  onClick={() => selectArtifact(item.artifact_id)}
                 >
                   {item.title}
                 </button>{' '}
@@ -231,7 +307,7 @@ export default function ChatArtifactsDrawer({
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span>
-              Editing <strong>{selectedArtifact.title}</strong> (v{selectedArtifact.version})
+              Editing <strong>{selectedArtifact.title}</strong> (v{baseVersion ?? selectedArtifact.version})
             </span>
             <button
               type="button"
@@ -242,17 +318,45 @@ export default function ChatArtifactsDrawer({
               {saving ? 'Saving...' : 'Save changes'}
             </button>
           </div>
+          {hasRemoteConflict && (
+            <div
+              role="status"
+              className="input-help"
+              style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
+            >
+              <span>
+                Changed to v{selectedArtifact.version}
+                {selectedArtifact.updated_by_name
+                  ? ` by ${selectedArtifact.updated_by_name}`
+                  : ''}{' '}
+                while you were editing.
+              </span>
+              <button
+                type="button"
+                className="button"
+                onClick={handleReloadSelected}
+              >
+                Reload latest
+              </button>
+            </div>
+          )}
           <input
             type="text"
             aria-label="Edit artifact title"
             value={editTitle}
-            onChange={(e) => setEditTitle(e.target.value)}
+            onChange={(e) => {
+              setEditTitle(e.target.value);
+              setDirty(true);
+            }}
           />
           <textarea
             aria-label="Edit artifact content"
             rows={6}
             value={editContent}
-            onChange={(e) => setEditContent(e.target.value)}
+            onChange={(e) => {
+              setEditContent(e.target.value);
+              setDirty(true);
+            }}
           />
         </div>
       )}
