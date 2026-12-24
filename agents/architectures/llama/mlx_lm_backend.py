@@ -436,9 +436,13 @@ class MLXLMBackend:
         *,
         stats_out: dict[str, Any] | None = None,
     ) -> Iterator[str]:
-        # Only pass stats_out to the unpatched implementation; tests may
-        # monkeypatch backend.stream_messages with a 2-argument stub.
-        if "stream_messages" not in self.__dict__:
+        # Only pass stats_out to the unpatched implementation; subclasses and
+        # tests may override stream_messages with a 2-argument signature.
+        if (
+            stats_out is not None
+            and type(self).stream_messages is MLXLMBackend.stream_messages
+            and "stream_messages" not in self.__dict__
+        ):
             return self._stream_messages(messages, tools, stats_out=stats_out)
         return self.stream_messages(messages, tools)
 
@@ -472,12 +476,19 @@ class MLXLMBackend:
         pending_text = ""
         stopped = False
         inkling_filter = _InklingStreamFilter() if (self._is_inkling2() and not tools) else None
-        response_stream = self._stream_prompt(
-            prompt,
-            sampler,
-            logits_processors or None,
-            stats_out=stats_out,
-        )
+        if (
+            stats_out is not None
+            and type(self)._stream_prompt is MLXLMBackend._stream_prompt
+            and "_stream_prompt" not in self.__dict__
+        ):
+            response_stream = self._stream_prompt(
+                prompt,
+                sampler,
+                logits_processors or None,
+                stats_out=stats_out,
+            )
+        else:
+            response_stream = self._stream_prompt(prompt, sampler, logits_processors or None)
         try:
             for segment in response_stream:
                 chunk = inkling_filter.feed(segment) if inkling_filter is not None else segment
@@ -545,7 +556,14 @@ class MLXLMBackend:
             for wrapper in getattr(self, "_small_m_wrappers", []):
                 wrapper.enabled = use_dflash
             if use_dflash:
-                yield from self._stream_dflash(prompt_tokens, stats_out=stats_out)
+                if (
+                    stats_out is not None
+                    and type(self)._stream_dflash is MLXLMBackend._stream_dflash
+                    and "_stream_dflash" not in self.__dict__
+                ):
+                    yield from self._stream_dflash(prompt_tokens, stats_out=stats_out)
+                else:
+                    yield from self._stream_dflash(prompt_tokens)
                 return
             cached_count = len(self._cached_tokens)
             cache_hit = (
