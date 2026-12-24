@@ -209,7 +209,7 @@ def _validate_model_selection(
         return
 
     from agents.architectures.registry import get_model_by_id, provider_to_string
-    from agents.model_catalog import DEFAULT_LOCAL_MODEL
+    from agents.model_catalog import default_local_model_id
     from agents.model_ids import canonicalize_local_model_id
     from app.models.database.user_settings import get_user_settings
 
@@ -219,7 +219,7 @@ def _validate_model_selection(
         if settings is not None
         else ""
     )
-    active_local = canonicalize_local_model_id(raw_default_local or DEFAULT_LOCAL_MODEL)
+    active_local = canonicalize_local_model_id(raw_default_local or default_local_model_id())
 
     spec = get_model_by_id(model)
     if spec is None:

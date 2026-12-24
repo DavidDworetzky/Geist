@@ -231,7 +231,7 @@ def test_run_history_records_trigger_chat_id_unique_occurrence_and_cascades_dele
 def test_rename_preserves_next_run_at_and_model_and_disabled_cron_are_validated(
     sqlite_database, monkeypatch
 ):
-    from agents.model_catalog import DEFAULT_LOCAL_MODEL
+    from agents.model_catalog import default_local_model_id
 
     routine = create_routine(
         user_id=41,
@@ -275,7 +275,7 @@ def test_rename_preserves_next_run_at_and_model_and_disabled_cron_are_validated(
     # Incompatible agent_type/model and unknown/non-active local models are rejected.
     for bad_kwargs in (
         {"agent_type": "local", "model": "gpt-4o-mini"},
-        {"agent_type": "online", "model": DEFAULT_LOCAL_MODEL},
+        {"agent_type": "online", "model": default_local_model_id()},
         {"agent_type": "online", "model": "unknown-online-model-xyz"},
         {"agent_type": "local", "model": "some-other-local-model"},
         {"cron_expression": "* * * * *"},

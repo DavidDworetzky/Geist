@@ -147,7 +147,7 @@ class RoutineScheduler:
                         if isinstance(error_chat_id, int) and not isinstance(error_chat_id, bool)
                         else None
                     )
-                    if isinstance(error, (PrivacyPolicyError, RoutineExecutionError)):
+                    if isinstance(error, PrivacyPolicyError | RoutineExecutionError):
                         raw_message = str(error).strip()
                         message = (
                             raw_message[:MAX_ROUTINE_ERROR_LENGTH]
