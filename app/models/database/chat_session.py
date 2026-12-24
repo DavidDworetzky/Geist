@@ -1,6 +1,9 @@
 import json
 import logging
 import threading
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -13,21 +16,35 @@ from app.models.database.database import Base, SessionLocal
 from app.models.database.encrypted_types import EncryptedString
 
 
+class _ChatWriteLock:
+    """Weak-referenceable lock wrapper so per-chat locks are garbage collected when idle."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
 # Create logger for this module
 logger = logging.getLogger(__name__)
 _CHAT_WRITE_LOCKS_GUARD = threading.Lock()
-_CHAT_WRITE_LOCKS: dict[int, threading.Lock] = {}
+_CHAT_WRITE_LOCKS: weakref.WeakValueDictionary[int, _ChatWriteLock] = weakref.WeakValueDictionary()
 
 
-def _chat_write_lock(session_id: int | None) -> threading.Lock:
-    """Return a per-chat lock so concurrent turns serialize history writes safely."""
-    key = int(session_id) if session_id is not None else -1
+@contextmanager
+def _chat_write_lock(session_id: int | None) -> Iterator[None]:
+    """Serialize in-process history writes for an existing chat without leaking locks."""
+    if session_id is None:
+        yield
+        return
+    key = int(session_id)
     with _CHAT_WRITE_LOCKS_GUARD:
-        lock = _CHAT_WRITE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _CHAT_WRITE_LOCKS[key] = lock
-        return lock
+        entry = _CHAT_WRITE_LOCKS.get(key)
+        if entry is None:
+            entry = _ChatWriteLock()
+            _CHAT_WRITE_LOCKS[key] = entry
+    with entry.lock:
+        yield
 
 
 class ChatSession(Base):

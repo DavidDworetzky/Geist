@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Collection
 
 from fastapi import HTTPException, status
@@ -12,21 +11,15 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.security.operator import authenticate_operator
 
 
-_RUN_INSTRUCTIONS_PATH_PATTERN = re.compile(r"^/agent/runs/[^/]+/instructions$")
-
-
 def _is_path_allowed_for_chat_scoped_principal(path: str, scoped_chat_id: int) -> bool:
     """Enforce the fail-closed route ceiling for chat-scoped collaborator tokens."""
     chat_prefix = f"/api/v1/chats/{scoped_chat_id}"
     if path == chat_prefix or path.startswith(f"{chat_prefix}/"):
         return True
-    if path in {
+    return path in {
         f"/agent/chat_history/{scoped_chat_id}",
         f"/agent/chat_history/{scoped_chat_id}/paginated",
-        f"/agent/complete_text_stream/{scoped_chat_id}",
-    }:
-        return True
-    return bool(_RUN_INSTRUCTIONS_PATH_PATTERN.match(path))
+    }
 
 
 DEFAULT_OPERATOR_AUTH_EXEMPT_PATHS = frozenset(

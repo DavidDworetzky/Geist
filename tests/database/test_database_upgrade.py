@@ -639,16 +639,36 @@ def test_adopts_complete_unversioned_pre_media_database(legacy_database):
         connection.execute(text("SELECT id FROM media_job"))
         connection.execute(text("SELECT image_model, video_model FROM user_settings"))
         connection.execute(text("SELECT source_message_id, user_edited FROM memory_record"))
+        connection.execute(text("SELECT participant_id FROM chat_participant"))
+        connection.execute(text("SELECT chat_artifact_id FROM chat_artifact"))
 
 
-@pytest.mark.parametrize("unsupported_gap", ["llama_backend", "agent_goal", "media_job"])
+def test_adopts_complete_unversioned_pre_collaboration_database(legacy_database):
+    _, engine = legacy_database
+    Base.metadata.create_all(engine)
+    config = _alembic_config()
+    command.stamp(config, "head")
+    command.downgrade(config, "c9f42a1e80bd")
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE alembic_version"))
+    assert _classify_legacy_schema(Base.metadata, engine) == "current"
+    upgrade_database()
+    with engine.connect() as connection:
+        assert MigrationContext.configure(connection).get_current_heads() == (
+            EXPECTED_HEAD_REVISION,
+        )
+        connection.execute(text("SELECT participant_id FROM chat_participant"))
+        connection.execute(text("SELECT chat_artifact_id FROM chat_artifact"))
+
+
+@pytest.mark.parametrize("unsupported_gap", ["llama_backend", "agent_goal", "media_job", "chat_artifact"])
 def test_legacy_adoption_rejects_unrecognized_gaps_without_mutating(
     legacy_database, unsupported_gap
 ):
     path, engine = legacy_database
     with engine.begin() as connection:
         connection.execute(text("ALTER TABLE user_settings DROP COLUMN default_local_artifact_id"))
-        if unsupported_gap in {"agent_goal", "media_job"}:
+        if unsupported_gap in {"agent_goal", "media_job", "chat_artifact"}:
             connection.execute(text(f"DROP TABLE {unsupported_gap}"))
         else:
             connection.execute(text(f"ALTER TABLE user_settings DROP COLUMN {unsupported_gap}"))
