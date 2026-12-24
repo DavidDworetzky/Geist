@@ -544,14 +544,24 @@ def test_adapter_storage_errors(client, monkeypatch, error, status, message):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("declared", [None, 16, 9999999])
 async def test_adapter_request_limit_before_multipart_spooling(client, monkeypatch, declared):
+    from contextlib import AsyncExitStack
+
     from fastapi import HTTPException
     from starlette import formparsers
     from starlette.requests import Request
 
     from app.api.v1.endpoints.media import _AdapterUploadRoute
 
+    def _iter_routes(routes):
+        for candidate in routes:
+            nested = getattr(candidate, "original_router", None)
+            if nested is not None:
+                yield from _iter_routes(nested.routes)
+            else:
+                yield candidate
+
     monkeypatch.setattr(video_loras, "MAX_FILE", 4096)
-    route = next(r for r in client.app.routes if isinstance(r, _AdapterUploadRoute))
+    route = next(r for r in _iter_routes(client.app.routes) if isinstance(r, _AdapterUploadRoute))
     headers = [(b"content-type", b"multipart/form-data; boundary=test")]
     if declared is not None:
         headers.append((b"content-length", str(declared).encode()))
@@ -566,10 +576,17 @@ async def test_adapter_request_limit_before_multipart_spooling(client, monkeypat
     async def receive():
         return {"type": "http.request", "body": chunks.pop(0), "more_body": True}
 
-    scope = {"type": "http", "method": "POST", "headers": headers, "app": client.app}
     try:
-        with pytest.raises(HTTPException) as exc:
-            await route.get_route_handler()(Request(scope, receive))
+        async with AsyncExitStack() as stack:
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "headers": headers,
+                "app": client.app,
+                "fastapi_middleware_astack": stack,
+            }
+            with pytest.raises(HTTPException) as exc:
+                await route.get_route_handler()(Request(scope, receive))
         assert exc.value.status_code == 413
         if declared == 9999999:
             assert len(chunks) == 3

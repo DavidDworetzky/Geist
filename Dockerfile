@@ -1,4 +1,4 @@
-FROM ghcr.io/astral-sh/uv:0.9.5@sha256:f459f6f73a8c4ef5d69f4e6fbbdb8af751d6fa40ec34b39a1ab469acd6e289b7 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.6@sha256:af22a52f5eafef3d78e551599d405c02df61919d18028f0cea8eda93bc9986d0 AS uv
 FROM python:3.11
 
 ARG TARGETARCH
@@ -60,7 +60,8 @@ COPY --from=uv /uv /uvx /bin/
 # Copy only the files needed to build the Python environment, so source code
 # changes do not invalidate this expensive layer
 COPY pyproject.toml uv.lock uv-install.sh ./
-RUN chmod +x uv-install.sh && ./uv-install.sh
+RUN chmod +x uv-install.sh && ./uv-install.sh && \
+    /opt/venv/bin/python -c "import importlib.metadata as m, certifi, fastapi, aiohttp, requests, setuptools, torch, torch.utils.cpp_extension, torch._inductor, transformers, accelerate, sentencepiece; assert int(m.version('setuptools').split('.', 1)[0]) >= 84; assert certifi.where()"
 
 # Keep the environment outside /opt/geist because Docker Compose bind-mounts
 # the source tree over that path during development.
