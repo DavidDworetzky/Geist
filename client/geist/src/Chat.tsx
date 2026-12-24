@@ -312,6 +312,7 @@ const Chat = () => {
     loadedHistoryChat.current = undefined;
     setHistoryPrivacy(undefined);
     setMissingSearchMessage(false);
+    setSearchTarget(prev => (prev && String(prev.chat_id) === chatId ? prev : null));
     historyRequestPending.current = false;
     setIsLoadingHistory(false);
     setHistoryLoadFailed(false);
@@ -824,8 +825,8 @@ const Chat = () => {
   }, [chatContainerRef, displayedHistory, isLoading]);
 
   useEffect(() => {
-    if (!searchTarget) return;
-    if (String(searchTarget.chat_id) !== chatId || historyLoadFailed) {
+    if (!searchTarget || String(searchTarget.chat_id) !== chatId) return;
+    if (historyLoadFailed) {
       setSearchTarget(null);
       return;
     }
