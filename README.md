@@ -1,5 +1,24 @@
 # Geist
 
+## Side conversations
+
+Choose **Side chat** to keep your main draft intact, or type `/btw How does
+that work?` in the message box. `/side` also works. Ask follow-ups in the
+panel while the main task continues. **Stop side reply** affects only the
+side question. Press Escape in the panel or choose **Close and discard** to
+clear it. Switching chats or reloading clears it too.
+
+The configured model receives recent text from the current chat and side
+replies, up to eight exchanges in total. Online providers receive this text
+when you use an online model. Geist keeps the side thread out of saved chat
+history, recall and memory. Side questions cannot invoke tools or steer the
+main task.
+
+Side replies share the configured interactive chat limit. If all slots are
+busy, wait for a reply to finish or stop one before starting another.
+Stopping a reply is cooperative. A model load or provider call already in
+progress can hold its slot until it returns or yields another event.
+
 ## Local model memory
 
 On Windows and Linux, Settings > Models and Providers includes **Allow system
@@ -28,6 +47,7 @@ The **See more…** badge beside **Model unavailable** in the composer reopens t
 dialog without changing the chat layout. Draft messages are retained.
 
 Geist is a local first, privacy first, voice enabled harness for AI agents.
+Geist progressively adapts to the user's machine and puts convenience first.
 
 # Roadmap
 1. Create core OODA architecture for AI Assistants using various LLM transformer architectures.
@@ -218,3 +238,7 @@ To run against PostgreSQL natively instead:
 ## Scripts 
 1. scripts/download_models.py - download models from huggingface.
 2. scripts/copy_weights.py - copy weights from desktop to /app/models/weights/. Used for weights that are not hosted on huggingface. 
+
+## Inference server mode
+
+Use a second machine's installed model from Geist, with LAN discovery and certificate pairing. See the [two-machine setup guide](docs/inference-server.md) for desktop and headless hosting.

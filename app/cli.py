@@ -11,6 +11,7 @@ import socket
 import sys
 import threading
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 from app.runtime_config import (
@@ -53,6 +54,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.set_defaults(handler=_serve_command)
 
+    inference = commands.add_parser(
+        "inference-server", help="host one installed model without a Geist database"
+    )
+    inference.add_argument("--model", required=True)
+    inference.add_argument("--host", required=True, help="specific local interface address")
+    inference.add_argument(
+        "--tailscale",
+        action="store_true",
+        help="require the local Tailscale IPv4 and allow only tailnet peers",
+    )
+    inference.add_argument("--port", type=_port_number, default=8443)
+    inference.add_argument("--llama-backend", choices=("auto", "cpu", "gpu"), default="auto")
+    inference.add_argument("--llama-device", action="append", default=[])
+    inference.add_argument("--allow-system-ram", action="store_true")
+    inference.set_defaults(handler=_inference_command)
+
     doctor = commands.add_parser("doctor", help="inspect the native runtime")
     doctor.add_argument("--json", action="store_true", dest="as_json")
     doctor.add_argument("--data-dir")
@@ -68,6 +85,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     upgrade.set_defaults(handler=_upgrade_database_command)
 
+    index = commands.add_parser("history-index", help="maintain the optional local recall cache")
+    index.add_argument("action", choices=("build", "clear"))
+    index.add_argument("--data-dir", required=True, help="directory containing geist.sqlite3")
+    index.add_argument("--semantic", action="store_true", help="target the separate local E5 index")
+    index.set_defaults(handler=_history_index_command)
+
+    encoder = commands.add_parser("history-encoder", help="manage the optional local E5 encoder")
+    encoder.add_argument(
+        "action",
+        choices=("status", "download", "check", "remove"),
+        help="only download contacts Hugging Face (about 488 MB)",
+    )
+    encoder.set_defaults(handler=_history_encoder_command)
+
     return parser
 
 
@@ -76,9 +107,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.handler(args))
-    except (argparse.ArgumentTypeError, FileNotFoundError, OSError, RuntimeError, ValueError) as error:
+    except (
+        argparse.ArgumentTypeError,
+        FileNotFoundError,
+        OSError,
+        RuntimeError,
+        ValueError,
+    ) as error:
         print(f"geist: {error}", file=sys.stderr, flush=True)
         return 2
+
+
+def _inference_command(args: argparse.Namespace) -> int:
+    from app.inference_console import run_host
+
+    return run_host(args)
 
 
 def _serve_command(args: argparse.Namespace) -> int:
@@ -144,6 +187,138 @@ def _doctor_command(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def _history_encoder_command(args: argparse.Namespace) -> int:
+    from app.services.history_encoder import (
+        EncoderUnavailableError,
+        HistoryEncoder,
+        InvalidEncoderFilesError,
+        verify_files,
+    )
+
+    try:
+        from app.services.local_models import (
+            HISTORY_ENCODER,
+            InsufficientStorageError,
+            history_encoder_store,
+        )
+    except ImportError:
+        print("History encoder requires Geist's model management dependencies.", file=sys.stderr)
+        return 1
+
+    store = None
+    try:
+        store = history_encoder_store()
+        if args.action == "download":
+            store.download_artifact(HISTORY_ENCODER.id)
+        elif args.action == "remove":
+            store.remove_artifact(HISTORY_ENCODER.id)
+        state = store.status(HISTORY_ENCODER.id)
+        report = {
+            "model": HISTORY_ENCODER.model_id,
+            "revision": HISTORY_ENCODER.revision,
+            "bytes": HISTORY_ENCODER.size_bytes,
+            "status": state["status"],
+            "runtime_available": state["runtime_ready"],
+        }
+        if args.action == "download" and state["status"] != "installed":
+            raise ValueError("Encoder verification failed")
+        if args.action == "check":
+            if state["status"] != "installed" or not state["runtime_ready"]:
+                if state["status"] == "installed":
+                    # Without a runtime there is no first load to check the digests.
+                    verify_files(Path(state["path"]))
+                print(json.dumps(report))
+                return 1
+            encoder = HistoryEncoder(Path(state["path"]))
+            try:
+                vector = encoder.encode(["Local encoder check"], "query")[0]
+                report["dimensions"] = len(vector)
+            finally:
+                encoder.close()
+        print(json.dumps(report))
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except InsufficientStorageError:
+        message = "Insufficient storage for the history encoder. Free disk space and retry."
+    except (ValueError, InvalidEncoderFilesError):
+        message = "Invalid encoder files or metadata. Check the model inventory."
+        if store is not None and args.action in {"check", "download"}:
+            message += " To reinstall, run 'geist history-encoder remove' and download again."
+    except EncoderUnavailableError as error:
+        # Only the provider's fixed diagnostics are safe to expose.
+        message = str(error)
+    except (KeyError, TypeError):
+        message = "Could not read encoder state. Check the model inventory and runtime."
+    except ImportError:
+        message = "Missing encoder dependencies. Check the local-transformers installation."
+    except Exception:
+        # Hub and filesystem exceptions may contain private URLs or paths.
+        message = (
+            "Encoder download failed. Check connectivity and storage, then retry."
+            if args.action == "download"
+            else "Encoder operation failed. Check model storage and permissions."
+        )
+    finally:
+        if store is not None:
+            store.shutdown()
+    print(message, file=sys.stderr)
+    return 1
+
+
+def _history_index_command(args: argparse.Namespace) -> int:
+    from sqlalchemy import URL, select
+    from sqlalchemy.exc import SQLAlchemyError
+
+    engine = None
+    try:
+        path = RuntimePaths.resolve(data_dir=args.data_dir).database_path
+        if not path.is_file():
+            raise FileNotFoundError("Expected an existing local Geist database")
+
+        from app.models.database.database_config import DatabaseConfig, create_database_engine
+        from app.models.database.geist_user import DEFAULT_WORKSPACE_KEY, GeistUser
+        from app.services.history_index import Cache, build_index, clear_index
+
+        url = URL.create("sqlite", database=str(path))
+        engine = create_database_engine(DatabaseConfig("sqlite", str(url)))
+        if args.action == "clear":
+            clear_index(engine, Cache.SEMANTIC if args.semantic else Cache.FILTER)
+            print("Local history index removed")
+            return 0
+        with engine.connect() as conn:
+            workspace = conn.scalar(
+                select(GeistUser.user_id).where(GeistUser.workspace_key == DEFAULT_WORKSPACE_KEY)
+            )
+        if workspace is None:
+            raise RuntimeError("Default workspace unavailable")
+        built = current = deferred = 0
+        if args.semantic:
+            from app.services.semantic_history_index import build_managed_index
+
+            batches = build_managed_index(engine, workspace)
+        else:
+            batches = build_index(engine, workspace)
+        for batch in batches:
+            built += batch.built
+            current += batch.current
+            deferred += batch.deferred
+        print(json.dumps({"built": built, "current": current, "deferred": deferred}))
+        return 1 if deferred else 0
+    except KeyboardInterrupt:
+        print("History indexing interrupted. Run again to resume.", file=sys.stderr)
+        return 130
+    except SQLAlchemyError:
+        message = "History index unavailable. Check the local database and retry."
+    except (FileNotFoundError, RuntimeError) as exc:
+        message = str(exc)
+    finally:
+        if engine is not None:
+            engine.dispose()
+    print(message, file=sys.stderr)
+    return 1
+
+
 def _upgrade_database_command(args: argparse.Namespace) -> int:
     paths = RuntimePaths.resolve(data_dir=args.data_dir)
     paths.apply()
@@ -188,7 +363,7 @@ def _run_server(
     )
     server = uvicorn.Server(config)
 
-    if managed_stdio:
+    if managed_stdio and not _is_loopback(host):
         _start_stdin_eof_watcher(server)
 
     def announce_ready() -> None:
@@ -200,7 +375,14 @@ def _run_server(
         print(json.dumps(event, separators=(",", ":")), flush=True)
 
     try:
-        started = asyncio.run(_serve_until_exit(server, bound_socket, announce_ready))
+        if _is_loopback(host):
+            from app.inference_desktop import DesktopModes
+
+            started = asyncio.run(
+                DesktopModes(app, bound_socket, config, managed_stdio).run(announce_ready)
+            )
+        else:
+            started = asyncio.run(_serve_until_exit(server, bound_socket, announce_ready))
     finally:
         bound_socket.close()
     return 0 if started else 1

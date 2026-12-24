@@ -48,6 +48,7 @@ def _definition(
 
 
 def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.delenv("GEIST_ENABLED_CHAT_TOOLS", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -59,7 +60,10 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
     assert set(catalog) == {
         "web.search",
         "documents.search",
+        "history.search",
         "image.generate",
+        "image.generate_local",
+        "video.generate_local",
         "workspace.list_markdown",
         "workspace.read_markdown",
         "workspace.list_files",
@@ -67,6 +71,8 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
         "workspace.search",
         "workspace.write_file",
         "workspace.edit_file",
+        "workspace.git_status",
+        "workspace.git_diff",
         "adapter.JobStatusAdapter.check_async_tool",
     }
     assert catalog["web.search"].enabled_by_default is True
@@ -87,6 +93,7 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
     assert available_names == {
         "web.search",
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
         "workspace.list_files",
@@ -94,6 +101,8 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
         "workspace.search",
         "workspace.write_file",
         "workspace.edit_file",
+        "workspace.git_status",
+        "workspace.git_diff",
     }
 
 
@@ -149,6 +158,7 @@ def test_markdown_list_paths_can_be_passed_directly_to_read(monkeypatch, tmp_pat
 
 
 def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv(
         "GEIST_ENABLED_CHAT_TOOLS",
@@ -165,6 +175,7 @@ def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
     assert available_names == {
         "web.search",
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
         "adapter.JobStatusAdapter.check_async_tool",
@@ -173,11 +184,14 @@ def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
         "workspace.search",
         "workspace.write_file",
         "workspace.edit_file",
+        "workspace.git_status",
+        "workspace.git_diff",
     }
 
 
 def test_intent_filtering_uses_retrieval_scope_and_keeps_answer_as_superset(monkeypatch, tmp_path):
     monkeypatch.delenv("GEIST_ENABLED_CHAT_TOOLS", raising=False)
+    monkeypatch.setattr("app.services.media.selected", lambda workspace, kind: "online")
     monkeypatch.setenv("OPENAI_API_KEY", "configured-for-catalog-only")
     monkeypatch.setenv("GEIST_MARKDOWN_ROOT", str(tmp_path))
     registry = build_default_tool_registry()
@@ -200,11 +214,13 @@ def test_intent_filtering_uses_retrieval_scope_and_keeps_answer_as_superset(monk
     assert answer == {
         "web.search",
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
     }
     assert sensitive == {
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
     }
@@ -232,6 +248,7 @@ def test_unfinished_side_effect_mappings_are_not_registered(monkeypatch, tmp_pat
 
 
 def test_workspace_write_and_edit_tools_use_existing_approval_flow(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_WORKSPACE_ROOT", str(tmp_path))
     registry = build_default_tool_registry()
 
