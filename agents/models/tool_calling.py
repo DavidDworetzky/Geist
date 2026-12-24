@@ -24,7 +24,7 @@ ToolCallStatus = Literal[
     "failed",
     "cancelled",
 ]
-ToolSideEffect = Literal["read", "external_write", "filesystem_write", "process"]
+ToolSideEffect = Literal["read", "write", "external_write", "filesystem_write", "process"]
 ToolIntent = Literal[
     "answer",
     "sensitive_answer",
@@ -186,6 +186,9 @@ class ToolContext:
     current_call_id: str | None = None
     cancellation: threading.Event | None = None
     invocation_approval: InvocationApproval | None = None
+    actor_sub: str | None = None
+    actor_name: str | None = None
+    shared_chat: bool = False
     disabled_tools: frozenset[str] = frozenset()
     local_operator: bool = False
     local_video_library: bool = False

@@ -73,6 +73,10 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
         "workspace.edit_file",
         "workspace.git_status",
         "workspace.git_diff",
+        "artifacts.create",
+        "artifacts.update",
+        "artifacts.read",
+        "artifacts.search",
         "adapter.JobStatusAdapter.check_async_tool",
     }
     assert catalog["web.search"].enabled_by_default is True
@@ -103,6 +107,10 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
         "workspace.edit_file",
         "workspace.git_status",
         "workspace.git_diff",
+        "artifacts.create",
+        "artifacts.update",
+        "artifacts.read",
+        "artifacts.search",
     }
 
 
@@ -186,6 +194,10 @@ def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
         "workspace.edit_file",
         "workspace.git_status",
         "workspace.git_diff",
+        "artifacts.create",
+        "artifacts.update",
+        "artifacts.read",
+        "artifacts.search",
     }
 
 
@@ -217,12 +229,18 @@ def test_intent_filtering_uses_retrieval_scope_and_keeps_answer_as_superset(monk
         "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
+        "artifacts.create",
+        "artifacts.read",
+        "artifacts.search",
     }
     assert sensitive == {
         "documents.search",
         "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
+        "artifacts.create",
+        "artifacts.read",
+        "artifacts.search",
     }
     assert sensitive < answer
     assert image == {"image.generate"}
