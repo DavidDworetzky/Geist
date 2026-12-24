@@ -30,6 +30,89 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
+def _non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+        return None
+    return int(value)
+
+
+def _positive_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        return None
+    return float(value)
+
+
+def _rate(token_count: int | None, seconds: float | None) -> float | None:
+    if token_count is None or token_count <= 0 or seconds is None or seconds <= 0:
+        return None
+    return token_count / seconds
+
+
+def _duration(token_count: int | None, rate: float | None) -> float | None:
+    if token_count is None or token_count <= 0 or rate is None:
+        return None
+    return token_count / rate
+
+
+def build_mlx_generation_stats(
+    raw_stats: Any,
+    *,
+    model_id: str | None,
+    implementation: str | None,
+    total_seconds: float,
+    time_to_first_token: float | None = None,
+) -> GenerationStats | None:
+    """Adapt an MLX backend stats dictionary into the shared GenerationStats contract."""
+    if not isinstance(raw_stats, dict) or not raw_stats:
+        return None
+    stats = dict(raw_stats)
+    prompt_tokens = _non_negative_int(stats.get("prompt_tokens"))
+    completion_tokens = _non_negative_int(stats.get("generation_tokens"))
+    cached_prompt_tokens = _non_negative_int(stats.get("cached_prompt_tokens"))
+    prompt_tps = _positive_float(stats.get("prompt_tps"))
+    generation_tps = _positive_float(stats.get("generation_tps"))
+    peak_memory_gb = _positive_float(stats.get("peak_memory_gb"))
+    if (
+        prompt_tokens is None
+        and completion_tokens is None
+        and prompt_tps is None
+        and generation_tps is None
+        and peak_memory_gb is None
+    ):
+        return None
+    uncached_prompt_tokens = (
+        max(0, prompt_tokens - cached_prompt_tokens)
+        if prompt_tokens is not None and cached_prompt_tokens is not None
+        else prompt_tokens
+    )
+    prompt_seconds = _positive_float(stats.get("prefill_seconds")) or _duration(
+        uncached_prompt_tokens, prompt_tps
+    )
+    generation_seconds = _positive_float(stats.get("decode_seconds")) or _duration(
+        completion_tokens, generation_tps
+    )
+    backend_name = (
+        "mlx-dflash"
+        if stats.get("implementation") == "mlx_dflash"
+        else ("mlx-lm" if implementation == "mlx_lm" else "mlx-manual")
+    )
+    return GenerationStats(
+        backend=backend_name,
+        model_id=model_id,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cached_prompt_tokens=cached_prompt_tokens,
+        prompt_seconds=prompt_seconds,
+        generation_seconds=generation_seconds,
+        total_seconds=total_seconds,
+        time_to_first_token=time_to_first_token,
+        prompt_tps=prompt_tps,
+        generation_tps=generation_tps,
+        completion_tps=_rate(completion_tokens, total_seconds),
+        peak_memory_gb=peak_memory_gb,
+    )
+
+
 class _MLXBackend(Protocol):
     """Shared runtime contract implemented by both MLX backends."""
 
@@ -305,12 +388,15 @@ class MLXLlamaRunner(BaseRunner):
                 generation_config,
             )
 
-    def _complete_messages_with_stats(
+    def _complete_backend_with_stats(
         self,
+        backend: _MLXBackend,
         messages: list[dict[str, str | None]],
-        generation_config: GenerationConfig,
     ) -> RunnerCompletion:
-        backend = self._apply_generation_config(generation_config)
+        if callable(getattr(type(backend), "complete_messages_with_stats", None)):
+            raw_result = cast(Any, backend).complete_messages_with_stats(messages)
+            if isinstance(raw_result, RunnerCompletion):
+                return raw_result
         started = time.perf_counter()
         completed_messages = backend.complete_messages(messages)
         total_seconds = time.perf_counter() - started
@@ -319,75 +405,28 @@ class MLXLlamaRunner(BaseRunner):
             self._build_generation_stats(backend, total_seconds=total_seconds),
         )
 
+    def _complete_messages_with_stats(
+        self,
+        messages: list[dict[str, str | None]],
+        generation_config: GenerationConfig,
+    ) -> RunnerCompletion:
+        backend = self._apply_generation_config(generation_config)
+        return self._complete_backend_with_stats(backend, messages)
+
     def _build_generation_stats(
         self,
         backend: _MLXBackend,
         *,
         total_seconds: float,
         time_to_first_token: float | None = None,
-    ) -> GenerationStats:
-        raw_stats = getattr(backend, "last_stats", {})
-        stats = dict(raw_stats) if isinstance(raw_stats, dict) else {}
-        prompt_tokens = self._non_negative_int(stats.get("prompt_tokens")) or 0
-        completion_tokens = self._non_negative_int(stats.get("generation_tokens")) or 0
-        cached_prompt_tokens = self._non_negative_int(stats.get("cached_prompt_tokens"))
-        prompt_tps = self._positive_float(stats.get("prompt_tps"))
-        generation_tps = self._positive_float(stats.get("generation_tps"))
-        uncached_prompt_tokens = (
-            max(0, prompt_tokens - cached_prompt_tokens)
-            if cached_prompt_tokens is not None
-            else prompt_tokens
-        )
-        prompt_seconds = self._positive_float(stats.get("prefill_seconds")) or self._duration(
-            uncached_prompt_tokens, prompt_tps
-        )
-        generation_seconds = self._positive_float(stats.get("decode_seconds")) or self._duration(
-            completion_tokens, generation_tps
-        )
-        backend_name = (
-            "mlx-dflash"
-            if stats.get("implementation") == "mlx_dflash"
-            else ("mlx-lm" if self.implementation == "mlx_lm" else "mlx-manual")
-        )
-        return GenerationStats(
-            backend=backend_name,
+    ) -> GenerationStats | None:
+        return build_mlx_generation_stats(
+            getattr(backend, "last_stats", None),
             model_id=self.model_id,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cached_prompt_tokens=cached_prompt_tokens,
-            prompt_seconds=prompt_seconds,
-            generation_seconds=generation_seconds,
+            implementation=self.implementation,
             total_seconds=total_seconds,
             time_to_first_token=time_to_first_token,
-            prompt_tps=prompt_tps,
-            generation_tps=generation_tps,
-            completion_tps=self._rate(completion_tokens, total_seconds),
-            peak_memory_gb=self._positive_float(stats.get("peak_memory_gb")),
         )
-
-    @staticmethod
-    def _non_negative_int(value: Any) -> int | None:
-        if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
-            return None
-        return int(value)
-
-    @staticmethod
-    def _positive_float(value: Any) -> float | None:
-        if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
-            return None
-        return float(value)
-
-    @staticmethod
-    def _rate(token_count: int, seconds: float | None) -> float | None:
-        if token_count <= 0 or seconds is None or seconds <= 0:
-            return None
-        return token_count / seconds
-
-    @classmethod
-    def _duration(cls, token_count: int, rate: float | None) -> float | None:
-        if token_count <= 0 or rate is None:
-            return None
-        return token_count / rate
 
     def stream_model_turn(
         self,
@@ -449,18 +488,14 @@ class MLXLlamaRunner(BaseRunner):
                         and event.turn is not None
                         and event.turn.generation_stats is None
                     ):
-                        raw_stats = getattr(backend, "last_stats", None)
-                        if isinstance(raw_stats, dict) and raw_stats:
-                            total_seconds = time.perf_counter() - started
+                        stats = self._build_generation_stats(
+                            backend,
+                            total_seconds=time.perf_counter() - started,
+                            time_to_first_token=time_to_first_token,
+                        )
+                        if stats is not None:
                             yield ModelEvent.turn_complete(
-                                replace(
-                                    event.turn,
-                                    generation_stats=self._build_generation_stats(
-                                        backend,
-                                        total_seconds=total_seconds,
-                                        time_to_first_token=time_to_first_token,
-                                    ),
-                                )
+                                replace(event.turn, generation_stats=stats)
                             )
                             continue
                     yield event
@@ -473,10 +508,8 @@ class MLXLlamaRunner(BaseRunner):
         structured_messages = [
             {"role": message.role, "content": message.content} for message in messages
         ]
-        started = time.perf_counter()
-        completed_messages = backend.complete_messages(structured_messages)
-        total_seconds = time.perf_counter() - started
-        completion = LlamaCompletion.from_dict(completed_messages)
+        completion_result = self._complete_backend_with_stats(backend, structured_messages)
+        completion = LlamaCompletion.from_dict(completion_result.messages)
         text = next(
             (message.content for message in completion.messages if message.role == "assistant"),
             "",
@@ -487,10 +520,7 @@ class MLXLlamaRunner(BaseRunner):
             ModelTurn(
                 text=text,
                 finish_reason="stop",
-                generation_stats=self._build_generation_stats(
-                    backend,
-                    total_seconds=total_seconds,
-                ),
+                generation_stats=completion_result.generation_stats,
             )
         )
 

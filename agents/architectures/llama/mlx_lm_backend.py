@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from agents.architectures.base_runner import RunnerCompletion
 from agents.architectures.chat_template_tools import (
     ToolResponseStream,
     build_tool_payload,
@@ -19,6 +20,7 @@ from agents.architectures.chat_template_tools import (
     strip_inkling_response_markup,
     tokenizer_supports_tools,
 )
+from agents.architectures.mlx_llama_runner import build_mlx_generation_stats
 from agents.model_catalog import infer_model_spec
 from agents.models.llama_completion import strings_to_message_dict
 from agents.models.tool_calling import (
@@ -329,7 +331,12 @@ class MLXLMBackend:
                 logger.warning("DFlash initialization failed; using ordinary MLX: %s", error)
         self._dflash_checked = True
 
-    def _stream_dflash(self, prompt_tokens: list[int]) -> Iterator[str]:
+    def _stream_dflash(
+        self,
+        prompt_tokens: list[int],
+        *,
+        stats_out: dict[str, Any] | None = None,
+    ) -> Iterator[str]:
         detokenizer = self.tokenizer.detokenizer
         detokenizer.reset()
         generator = self._dflash.generate(
@@ -352,7 +359,16 @@ class MLXLMBackend:
             if segment:
                 yield segment
         finally:
-            self.last_stats = {"implementation": "mlx_dflash", **self._dflash.last_stats}
+            dflash_stats = getattr(self._dflash, "last_stats", None)
+            if isinstance(dflash_stats, dict) and dflash_stats:
+                stats: dict[str, int | float | str | None] = {
+                    "implementation": "mlx_dflash",
+                    **dflash_stats,
+                }
+                self.last_stats = stats
+                if stats_out is not None:
+                    stats_out.clear()
+                    stats_out.update(stats)
 
     def _is_inkling2(self) -> bool:
         model = getattr(self, "model", None)
@@ -411,6 +427,28 @@ class MLXLMBackend:
         tools: list[dict[str, Any]] | None = None,
     ) -> Iterator[str]:
         """Yield decoded text for a structured conversation."""
+        yield from self._stream_messages(messages, tools)
+
+    def _invoke_stream_messages(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        stats_out: dict[str, Any] | None = None,
+    ) -> Iterator[str]:
+        # Only pass stats_out to the unpatched implementation; tests may
+        # monkeypatch backend.stream_messages with a 2-argument stub.
+        if "stream_messages" not in self.__dict__:
+            return self._stream_messages(messages, tools, stats_out=stats_out)
+        return self.stream_messages(messages, tools)
+
+    def _stream_messages(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        stats_out: dict[str, Any] | None = None,
+    ) -> Iterator[str]:
         from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
         prompt = self._build_messages_prompt(messages, tools)
@@ -434,7 +472,12 @@ class MLXLMBackend:
         pending_text = ""
         stopped = False
         inkling_filter = _InklingStreamFilter() if (self._is_inkling2() and not tools) else None
-        response_stream = self._stream_prompt(prompt, sampler, logits_processors or None)
+        response_stream = self._stream_prompt(
+            prompt,
+            sampler,
+            logits_processors or None,
+            stats_out=stats_out,
+        )
         try:
             for segment in response_stream:
                 chunk = inkling_filter.feed(segment) if inkling_filter is not None else segment
@@ -472,7 +515,14 @@ class MLXLMBackend:
         if pending_text and not stopped:
             yield pending_text
 
-    def _stream_prompt(self, prompt: str, sampler, logits_processors=None) -> Iterator[str]:
+    def _stream_prompt(
+        self,
+        prompt: str,
+        sampler,
+        logits_processors=None,
+        *,
+        stats_out: dict[str, Any] | None = None,
+    ) -> Iterator[str]:
         import mlx.core as mx
         from mlx_lm import stream_generate
         from mlx_lm.models.cache import make_prompt_cache
@@ -482,6 +532,9 @@ class MLXLMBackend:
         )
         prompt_tokens = list(self.tokenizer.encode(prompt, add_special_tokens=add_special_tokens))
         with self._generation_lock:
+            self.last_stats = {}
+            if stats_out is not None:
+                stats_out.clear()
             if self.max_new_tokens >= DFLASH_MIN_TOKENS and not logits_processors:
                 self._prepare_dflash()
             use_dflash = (
@@ -492,7 +545,7 @@ class MLXLMBackend:
             for wrapper in getattr(self, "_small_m_wrappers", []):
                 wrapper.enabled = use_dflash
             if use_dflash:
-                yield from self._stream_dflash(prompt_tokens)
+                yield from self._stream_dflash(prompt_tokens, stats_out=stats_out)
                 return
             cached_count = len(self._cached_tokens)
             cache_hit = (
@@ -536,8 +589,22 @@ class MLXLMBackend:
                 close = getattr(responses, "close", None)
                 if callable(close):
                     close()
+                if final_response is not None:
+                    stats: dict[str, int | float | str | None] = {
+                        "implementation": "mlx_lm",
+                        "prompt_tokens": len(prompt_tokens),
+                        "cached_prompt_tokens": cached_count,
+                        "prompt_tps": float(final_response.prompt_tps),
+                        "generation_tokens": int(final_response.generation_tokens),
+                        "generation_tps": float(final_response.generation_tps),
+                        "peak_memory_gb": float(final_response.peak_memory),
+                        "elapsed_seconds": time.perf_counter() - started,
+                    }
+                    self.last_stats = stats
+                    if stats_out is not None:
+                        stats_out.clear()
+                        stats_out.update(stats)
 
-            elapsed = time.perf_counter() - started
             cached_tokens = tuple(prompt_tokens + output_tokens)
             # In mlx-lm 0.31.3 the lookahead step consumes the token before it
             # is yielded. Check actual KV offsets rather than assuming this
@@ -550,17 +617,6 @@ class MLXLMBackend:
             else:
                 self._prompt_cache = None
                 self._cached_tokens = ()
-            if final_response is not None:
-                self.last_stats = {
-                    "implementation": "mlx_lm",
-                    "prompt_tokens": len(prompt_tokens),
-                    "cached_prompt_tokens": cached_count,
-                    "prompt_tps": float(final_response.prompt_tps),
-                    "generation_tokens": int(final_response.generation_tokens),
-                    "generation_tps": float(final_response.generation_tps),
-                    "peak_memory_gb": float(final_response.peak_memory),
-                    "elapsed_seconds": elapsed,
-                }
 
     def complete(self, system_prompt: str, user_prompt: str) -> list[dict[str, str]]:
         messages = []
@@ -586,7 +642,16 @@ class MLXLMBackend:
         self,
         messages: list[dict[str, str | None]],
     ) -> list[dict[str, str]]:
-        response = "".join(self.stream_messages(messages)).strip()
+        return self.complete_messages_with_stats(messages).messages
+
+    def complete_messages_with_stats(
+        self,
+        messages: list[dict[str, str | None]],
+    ) -> RunnerCompletion:
+        turn_stats: dict[str, Any] = {}
+        started = time.perf_counter()
+        response = "".join(self._invoke_stream_messages(messages, stats_out=turn_stats)).strip()
+        total_seconds = time.perf_counter() - started
         if self._is_inkling2():
             response = strip_inkling_response_markup(response)
         user_prompt = next(
@@ -597,7 +662,15 @@ class MLXLMBackend:
             ),
             "",
         )
-        return strings_to_message_dict(user_prompt, response)
+        return RunnerCompletion(
+            strings_to_message_dict(user_prompt, response),
+            build_mlx_generation_stats(
+                turn_stats,
+                model_id=getattr(self, "model_id", None),
+                implementation="mlx_lm",
+                total_seconds=total_seconds,
+            ),
+        )
 
     def stream_model_turn(
         self,
@@ -611,7 +684,14 @@ class MLXLMBackend:
         if tools and not self.supports_native_tool_calling:
             raise ValueError(f"Model {self.model_id} does not support native tool calling")
         payload = build_tool_payload(messages, tools)
-        responses = self.stream_messages(payload.messages, payload.tools)
+        turn_stats: dict[str, Any] = {}
+        started = time.perf_counter()
+        time_to_first_token: float | None = None
+        responses = self._invoke_stream_messages(
+            payload.messages,
+            payload.tools,
+            stats_out=turn_stats,
+        )
         if self._is_inkling2():
             stream_filter = _InklingStreamFilter() if payload.tools else None
             raw_parts: list[str] = []
@@ -620,20 +700,32 @@ class MLXLMBackend:
                     raw_parts.append(segment)
                     text = stream_filter.feed(segment) if stream_filter is not None else segment
                     if text:
+                        if time_to_first_token is None:
+                            time_to_first_token = time.perf_counter() - started
                         yield ModelEvent.text_delta(text)
                 if stream_filter is not None:
                     tail = stream_filter.flush()
                     if tail:
+                        if time_to_first_token is None:
+                            time_to_first_token = time.perf_counter() - started
                         yield ModelEvent.text_delta(tail)
             finally:
                 close = getattr(responses, "close", None)
                 if callable(close):
                     close()
+            total_seconds = time.perf_counter() - started
             raw_response = "".join(raw_parts).strip()
             turn = parse_tool_response(
                 raw_response,
                 provider_to_internal=payload.provider_to_internal,
                 tools=payload.tools,
+            )
+            turn.generation_stats = build_mlx_generation_stats(
+                turn_stats,
+                model_id=getattr(self, "model_id", None),
+                implementation="mlx_lm",
+                total_seconds=total_seconds,
+                time_to_first_token=time_to_first_token,
             )
             yield ModelEvent.turn_complete(turn)
             return
@@ -642,12 +734,24 @@ class MLXLMBackend:
             for segment in responses:
                 text = parser.feed(segment)
                 if text:
+                    if time_to_first_token is None:
+                        time_to_first_token = time.perf_counter() - started
                     yield ModelEvent.text_delta(text)
-            tail, turn = parser.finish()
-            if tail:
-                yield ModelEvent.text_delta(tail)
-            yield ModelEvent.turn_complete(turn)
         finally:
             close = getattr(responses, "close", None)
             if callable(close):
                 close()
+        total_seconds = time.perf_counter() - started
+        tail, turn = parser.finish()
+        if tail:
+            if time_to_first_token is None:
+                time_to_first_token = time.perf_counter() - started
+            yield ModelEvent.text_delta(tail)
+        turn.generation_stats = build_mlx_generation_stats(
+            turn_stats,
+            model_id=getattr(self, "model_id", None),
+            implementation="mlx_lm",
+            total_seconds=total_seconds,
+            time_to_first_token=time_to_first_token,
+        )
+        yield ModelEvent.turn_complete(turn)

@@ -94,8 +94,8 @@ export interface OrchestrationState {
 export interface GenerationStats {
   backend: string;
   model_id: string | null;
-  prompt_tokens: number;
-  completion_tokens: number;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
   cached_prompt_tokens?: number | null;
   prompt_seconds?: number | null;
   generation_seconds?: number | null;

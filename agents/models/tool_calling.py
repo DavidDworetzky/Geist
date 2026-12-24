@@ -77,8 +77,8 @@ class GenerationStats:
 
     backend: str
     model_id: str | None
-    prompt_tokens: int
-    completion_tokens: int
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
     cached_prompt_tokens: int | None = None
     prompt_seconds: float | None = None
     generation_seconds: float | None = None

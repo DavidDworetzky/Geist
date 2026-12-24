@@ -207,6 +207,29 @@ def test_cuda_generation_timing_synchronizes_accelerator():
     sync.assert_called_once_with(torch.device("cuda"))
 
 
+def test_cuda_generation_timing_synchronizes_model_device_and_sharded_device_map():
+    runner = TransformersRunner()
+    runner.device = torch.device("cuda", 0)
+    runner.model = MagicMock(device=torch.device("cuda", 1), hf_device_map=None)
+
+    with patch("agents.architectures.transformers_runner.torch.cuda.synchronize") as sync:
+        runner._synchronize_device()
+
+    sync.assert_called_once_with(torch.device("cuda", 1))
+
+    runner.model = MagicMock(
+        device=torch.device("cpu"),
+        hf_device_map={"embed": 0, "layers.0": "cuda:1", "lm_head": "cpu"},
+    )
+    with patch("agents.architectures.transformers_runner.torch.cuda.synchronize") as sync:
+        runner._synchronize_device()
+
+    assert [call.args[0] for call in sync.call_args_list] == [
+        torch.device("cuda", 0),
+        torch.device("cuda", 1),
+    ]
+
+
 @pytest.mark.parametrize("tool_format", ["json", "xml"])
 def test_native_tool_turn_injects_catalog_and_returns_structured_call(tool_format):
     runner = TransformersRunner()

@@ -501,6 +501,18 @@ def test_stream_normalizes_text_and_tool_call_deltas(tmp_path):
     assert turn.tool_calls[0].arguments == {"id": 7}
 
 
+def _fake_clock(start: float, step: float = 0.25):
+    calls = 0
+
+    def tick() -> float:
+        nonlocal calls
+        value = start + calls * step
+        calls += 1
+        return value
+
+    return tick
+
+
 def test_stream_captures_terminal_usage_and_timings(tmp_path):
     runner, client, _model_manager, _server_manager = _loaded_runner(tmp_path)
     chunks = [
@@ -524,7 +536,40 @@ def test_stream_captures_terminal_usage_and_timings(tmp_path):
 
     with patch(
         "agents.architectures.llama_server_runner.time.perf_counter",
-        side_effect=[10.0, 10.1, 10.5],
+        side_effect=_fake_clock(10.0, 0.25),
+    ):
+        events = list(
+            runner.stream_model_turn(
+                [ChatMessage(role="user", content="hi")],
+                [],
+                ModelRequestConfig(max_tokens=4),
+            )
+        )
+
+    payload = client.stream.call_args.kwargs["json"]
+    assert payload["stream_options"] == {"include_usage": True}
+    assert payload["timings_per_token"] is True
+    assert events[-1].turn is not None
+    stats = events[-1].turn.generation_stats
+    assert stats is not None
+    assert stats.prompt_tokens == 8
+    assert stats.completion_tokens == 4
+    assert stats.time_to_first_token == pytest.approx(0.25)
+    assert stats.total_seconds == pytest.approx(0.5)
+
+
+def test_stream_falls_back_to_client_side_timings_when_server_omits_metrics(tmp_path):
+    runner, client, _model_manager, _server_manager = _loaded_runner(tmp_path)
+    chunks = [
+        {"choices": [{"delta": {"content": "Hello"}, "finish_reason": None}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    ]
+    lines = [f"data: {json.dumps(chunk)}" for chunk in chunks] + ["data: [DONE]"]
+    client.stream.return_value = StreamResponse(lines)
+
+    with patch(
+        "agents.architectures.llama_server_runner.time.perf_counter",
+        side_effect=_fake_clock(20.0, 0.2),
     ):
         events = list(
             runner.stream_model_turn(
@@ -537,10 +582,12 @@ def test_stream_captures_terminal_usage_and_timings(tmp_path):
     assert events[-1].turn is not None
     stats = events[-1].turn.generation_stats
     assert stats is not None
-    assert stats.prompt_tokens == 8
-    assert stats.completion_tokens == 4
-    assert stats.time_to_first_token == pytest.approx(0.1)
-    assert stats.total_seconds == pytest.approx(0.5)
+    assert stats.backend == "llama.cpp"
+    assert stats.prompt_tokens is None
+    assert stats.completion_tokens is None
+    assert stats.time_to_first_token == pytest.approx(0.2)
+    assert stats.total_seconds == pytest.approx(0.4)
+    assert stats.completion_tps is None
 
 
 @pytest.mark.parametrize(

@@ -746,3 +746,26 @@ def test_local_runner_forwards_all_stop_sequences():
     )
 
     assert agent.runner.generation_config.stop == ["STOP", "END"]
+
+
+def test_local_runner_normalizes_plain_list_from_complete_messages_with_stats():
+    class PlainListStatsRunner(LocalRunner):
+        def complete_messages_with_stats(self, messages, generation_config):
+            return self.complete_messages(messages, generation_config)
+
+    agent = LocalAgent.__new__(LocalAgent)
+    agent.runner_type = "test"
+    agent.runner = PlainListStatsRunner()
+
+    events = list(
+        agent.stream_model_turn(
+            [ChatMessage(role="user", content="hello")],
+            [],
+            ModelRequestConfig(),
+        )
+    )
+
+    assert events[0].text == "local answer"
+    assert events[-1].turn is not None
+    assert events[-1].turn.text == "local answer"
+    assert events[-1].turn.generation_stats is None

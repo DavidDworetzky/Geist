@@ -19,24 +19,36 @@ persisting prompt contents.
   final completion response. Tool-using chats may contain more than one model
   round, so the response retains a list rather than pretending all rounds share
   one timing sample.
-- Keep all fields optional except identifying/count fields that a backend can
-  establish reliably. Do not log or return prompts as part of instrumentation.
+- Keep all fields optional except backend/model identity; token counts are
+  optional (`None`) when a backend only has client-side wall-clock timing. Do
+  not log or return prompts as part of instrumentation.
+- `generation_stats` is ephemeral per-response telemetry and is intentionally
+  not persisted to chat history or rehydrated across page reloads (unlike
+  `tool_calls` and `artifacts`).
+- Frontend changes in this slice wire types and stream/chat state only; UI
+  rendering of generation metrics is a separate follow-up.
 
 ## Implementation
 
 1. Define `GenerationStats` in the shared model contract and add optional
    metrics to `ModelTurn` and `AgentCompletion`.
-2. Adapt both MLX implementations' existing `last_stats` dictionaries into the
-   shared contract at turn completion.
+2. Emit request-local metrics directly from both MLX backends (`MLXLMBackend`
+   and `LlamaMLX`) at turn completion, clearing legacy `last_stats` at the start
+   of each generation and returning `None` when no stats were reported.
 3. Instrument Transformers generation with exact input/output token counts,
-   monotonic wall timing, and CUDA/MPS synchronization around asynchronous
-   accelerator work. Label this as end-to-end generation throughput because
-   `transformers.generate()` combines prefill and decode.
-4. Parse llama.cpp's native `usage` and `timings` response objects for
-   non-streaming and streaming requests. Prefer its native prompt and predicted
-   throughput over client-side estimates.
+   monotonic wall timing, and CUDA/MPS synchronization targeting the model's
+   actual device(s) around asynchronous accelerator work. Label this as
+   end-to-end generation throughput because `transformers.generate()` combines
+   prefill and decode.
+4. Request llama.cpp's native `usage` and `timings` response objects for
+   streaming requests (`stream_options.include_usage` and `timings_per_token`)
+   and parse them for both non-streaming and streaming turns. Prefer native
+   prompt and predicted throughput over client-side estimates, and fall back to
+   client-side `total_seconds` / `time_to_first_token` (with `None` token
+   counts) when a server omits both `usage` and `timings`.
 5. Instrument the backward-compatible `vllm`/Qwen Transformers pipeline shim
-   with tokenized prompt/output counts and synchronized end-to-end throughput.
+   with re-tokenization prompt/output estimates (because `transformers.pipeline`
+   returns decoded text only) and synchronized end-to-end throughput.
 6. Carry per-round metrics through the chat orchestrator's final SSE and JSON
    response, update client response types, and preserve compatibility for
    online and uninstrumented runners by defaulting to an empty list.

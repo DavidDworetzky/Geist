@@ -362,11 +362,11 @@ class TransformersRunner(BaseRunner):
             generation_kwargs["temperature"] = generation_config.temperature
             generation_kwargs["top_p"] = generation_config.top_p
 
-        self._synchronize_device()
+        self._synchronize_device(target_device)
         generation_started = time.perf_counter()
         with torch.inference_mode():
             generated = self.model.generate(**inputs, **generation_kwargs)
-        self._synchronize_device()
+        self._synchronize_device(target_device)
         total_seconds = time.perf_counter() - generation_started
         completion_tokens = max(0, int(generated.shape[-1]) - int(input_length))
         response = self.tokenizer.decode(
@@ -408,14 +408,44 @@ class TransformersRunner(BaseRunner):
         )
         return RunnerCompletion(strings_to_message_dict(user_prompt, response), stats)
 
-    def _synchronize_device(self) -> None:
+    @staticmethod
+    def _coerce_torch_device(value: Any) -> torch.device | None:
+        if isinstance(value, torch.device):
+            return value
+        if isinstance(value, int) and not isinstance(value, bool):
+            return torch.device("cuda", value)
+        if isinstance(value, str) and value not in {"cpu", "disk", "meta"}:
+            try:
+                return torch.device(value)
+            except (RuntimeError, ValueError):
+                return None
+        return None
+
+    def _synchronize_device(self, device: Any | None = None) -> None:
         """Wait for queued accelerator work before reading the wall clock."""
-        if self.device is None:
-            return
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        elif self.device.type == "mps" and hasattr(torch.mps, "synchronize"):
-            torch.mps.synchronize()
+        targets: list[torch.device] = []
+        device_map = getattr(self.model, "hf_device_map", None)
+        if isinstance(device_map, dict) and device_map:
+            for mapped in device_map.values():
+                resolved = self._coerce_torch_device(mapped)
+                if resolved is not None and resolved not in targets:
+                    targets.append(resolved)
+        if not targets:
+            resolved = (
+                self._coerce_torch_device(device)
+                or self._coerce_torch_device(getattr(self.model, "device", None))
+                or self._coerce_torch_device(self.device)
+            )
+            if resolved is not None:
+                targets.append(resolved)
+
+        synced_mps = False
+        for target in targets:
+            if target.type == "cuda":
+                torch.cuda.synchronize(target)
+            elif target.type == "mps" and not synced_mps and hasattr(torch.mps, "synchronize"):
+                torch.mps.synchronize()
+                synced_mps = True
 
     def _apply_chat_template(self, messages: list[dict[str, str]]) -> Any:
         if self.tokenizer is None:
@@ -488,11 +518,11 @@ class TransformersRunner(BaseRunner):
         if do_sample:
             generation_kwargs["temperature"] = config.temperature
             generation_kwargs["top_p"] = config.top_p
-        self._synchronize_device()
+        self._synchronize_device(target_device)
         generation_started = time.perf_counter()
         with torch.inference_mode():
             generated = self.model.generate(**inputs, **generation_kwargs)
-        self._synchronize_device()
+        self._synchronize_device(target_device)
         total_seconds = time.perf_counter() - generation_started
         completion_tokens = max(0, int(generated.shape[-1]) - int(input_length))
         response = str(

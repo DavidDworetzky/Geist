@@ -220,21 +220,10 @@ class VLLMRunner(BaseRunner):
         messages: list[dict[str, str | None]],
         generation_config: GenerationConfig,
     ) -> RunnerCompletion:
-        system_prompt = "\n\n".join(
-            message.get("content") or "" for message in messages if message.get("role") == "system"
-        )
-        conversation = []
-        for message in messages:
-            role = message.get("role")
-            if role == "system":
-                continue
-            label = "Assistant" if role == "assistant" else "User"
-            if role == "tool":
-                label = "Tool"
-            conversation.append(f"{label}: {message.get('content') or ''}")
+        system_prompt, user_prompt = self._flatten_messages(messages)
         return self._complete_with_stats(
             system_prompt,
-            "\n".join(conversation),
+            user_prompt,
             generation_config,
         )
 
@@ -303,8 +292,8 @@ class VLLMRunner(BaseRunner):
             if idx != -1:
                 response_text = response_text[:idx]
 
-        response_text = response_text.strip()
         completion_tokens = self._count_tokens(response_text)
+        response_text = response_text.strip()
 
         logger.info("Completion successful")
         logger.info(f"Output: {response_text}")
@@ -326,6 +315,8 @@ class VLLMRunner(BaseRunner):
         )
 
     def _count_tokens(self, text: str) -> int:
+        # transformers.pipeline("text-generation") returns decoded text rather than
+        # output token IDs, so these counts are re-tokenization estimates.
         encode = getattr(self.tokenizer, "encode", None)
         if not callable(encode):
             return 0
@@ -335,9 +326,15 @@ class VLLMRunner(BaseRunner):
             return len(encode(text))
 
     def _synchronize_device(self) -> None:
-        device_type = getattr(self.device, "type", str(self.device))
+        model_device = getattr(self.model, "device", None)
+        target = (
+            model_device
+            if isinstance(model_device, torch.device | str)
+            else self.device
+        )
+        device_type = getattr(target, "type", str(target))
         if device_type == "cuda":
-            torch.cuda.synchronize(self.device)
+            torch.cuda.synchronize(target)
         elif device_type == "mps" and hasattr(torch.mps, "synchronize"):
             torch.mps.synchronize()
 

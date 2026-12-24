@@ -262,7 +262,12 @@ class LlamaServerRunner(BaseRunner):
         usage: dict[str, Any] = usage_value if isinstance(usage_value, dict) else {}
         timings: dict[str, Any] = timings_value if isinstance(timings_value, dict) else {}
         if not usage and not timings:
-            return None
+            return GenerationStats(
+                backend="llama.cpp",
+                model_id=self.model_id,
+                total_seconds=total_seconds,
+                time_to_first_token=time_to_first_token,
+            )
 
         prompt_tokens = self._token_count(usage.get("prompt_tokens"))
         cached_prompt_tokens = None
@@ -272,12 +277,13 @@ class LlamaServerRunner(BaseRunner):
         if cached_prompt_tokens is None:
             cached_prompt_tokens = self._token_count(timings.get("cache_n"))
         if prompt_tokens is None:
-            processed = self._token_count(timings.get("prompt_n")) or 0
-            prompt_tokens = processed + (cached_prompt_tokens or 0)
+            processed = self._token_count(timings.get("prompt_n"))
+            if processed is not None:
+                prompt_tokens = processed + (cached_prompt_tokens or 0)
 
         completion_tokens = self._token_count(usage.get("completion_tokens"))
         if completion_tokens is None:
-            completion_tokens = self._token_count(timings.get("predicted_n")) or 0
+            completion_tokens = self._token_count(timings.get("predicted_n"))
 
         prompt_ms = self._positive_number(timings.get("prompt_ms"))
         generation_ms = self._positive_number(timings.get("predicted_ms"))
@@ -295,7 +301,7 @@ class LlamaServerRunner(BaseRunner):
             generation_tps=self._positive_number(timings.get("predicted_per_second")),
             completion_tps=(
                 completion_tokens / total_seconds
-                if completion_tokens > 0 and total_seconds > 0
+                if completion_tokens is not None and completion_tokens > 0 and total_seconds > 0
                 else None
             ),
         )
@@ -358,6 +364,8 @@ class LlamaServerRunner(BaseRunner):
             "frequency_penalty": config.frequency_penalty,
             "presence_penalty": config.presence_penalty,
             "stream": True,
+            "stream_options": {"include_usage": True},
+            "timings_per_token": True,
         }
         if config.stop:
             payload["stop"] = config.stop

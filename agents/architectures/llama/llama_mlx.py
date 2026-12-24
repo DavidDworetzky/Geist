@@ -5,6 +5,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 # MLX imports
 import mlx.core as mx
@@ -14,6 +15,8 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 from transformers import AutoTokenizer
 
+from agents.architectures.base_runner import RunnerCompletion
+from agents.architectures.mlx_llama_runner import build_mlx_generation_stats
 from agents.models.llama_completion import strings_to_message_dict
 
 
@@ -289,8 +292,20 @@ class Llama(nn.Module):
         x = self.norm(x)
         return self.output(x)
 
-    def generate(self, x: mx.array, temp=1.0, top_p=1.0, max_new_tokens=100, eos_token_id=None):
+    def generate(
+        self,
+        x: mx.array,
+        temp=1.0,
+        top_p=1.0,
+        max_new_tokens=100,
+        eos_token_id=None,
+        *,
+        stats_out: dict[str, Any] | None = None,
+    ):
         """Yield generated token IDs using an in-place K/V cache."""
+        self.last_stats = {}
+        if stats_out is not None:
+            stats_out.clear()
         if max_new_tokens <= 0:
             return
 
@@ -325,13 +340,17 @@ class Llama(nn.Module):
             token_id = int(token.item())
             generated_count = tokens_generated
             generation_elapsed = time.perf_counter() - generation_started
-            self.last_stats = {
+            stats = {
                 "prompt_tokens": prompt_token_count,
                 "prompt_tps": prompt_token_count / prompt_elapsed,
                 "generation_tokens": generated_count,
                 "generation_tps": generated_count / generation_elapsed,
                 "peak_memory_gb": mx.get_peak_memory() / 1e9,
             }
+            self.last_stats = stats
+            if stats_out is not None:
+                stats_out.clear()
+                stats_out.update(stats)
             yield token_id
 
             if eos_ids is not None and token_id in eos_ids:
@@ -633,7 +652,12 @@ class LlamaMLX:
                 metadata={"format": "mlx"},
             )
 
-    def generate_text(self, prompt: str) -> mx.array:
+    def generate_text(
+        self,
+        prompt: str,
+        *,
+        stats_out: dict[str, Any] | None = None,
+    ) -> mx.array:
         """
         Generate text using the LLaMA model's `generate` method (token-by-token).
         Returns the final token array (including prompt + generation).
@@ -654,13 +678,19 @@ class LlamaMLX:
         generated_tokens = prompt_ids[:]  # start with the prompt
 
         # The model's generator yields tokens one by one
-        token_iter = self.model.generate(
-            x,
-            temp=self.temperature,
-            top_p=self.top_p,
-            max_new_tokens=self.max_new_tokens,
-            eos_token_id=self.eos_token_ids or self.tokenizer.eos_token_id,
-        )
+        generate_kwargs: dict[str, Any] = {
+            "temp": self.temperature,
+            "top_p": self.top_p,
+            "max_new_tokens": self.max_new_tokens,
+            "eos_token_id": self.eos_token_ids or self.tokenizer.eos_token_id,
+        }
+        if stats_out is not None:
+            try:
+                token_iter = self.model.generate(x, stats_out=stats_out, **generate_kwargs)
+            except TypeError:
+                token_iter = self.model.generate(x, **generate_kwargs)
+        else:
+            token_iter = self.model.generate(x, **generate_kwargs)
 
         for new_tok in token_iter:
             generated_tokens.append(new_tok)
@@ -704,7 +734,15 @@ class LlamaMLX:
         messages: list[dict[str, str | None]],
     ) -> list[dict[str, str]]:
         """Complete a structured conversation using native chat-template roles."""
+        return self.complete_messages_with_stats(messages).messages
+
+    def complete_messages_with_stats(
+        self,
+        messages: list[dict[str, str | None]],
+    ) -> RunnerCompletion:
+        """Complete a structured conversation and return request-local generation metrics."""
         logger.info("Beginning completion call...")
+        self.last_stats = {}
         prompt = self._build_messages_prompt(messages)
         user_prompt = next(
             (
@@ -722,25 +760,40 @@ class LlamaMLX:
 
         try:
             # Generate
-            output_tokens = self.generate_text(prompt)
+            turn_stats: dict[str, Any] = {}
+            started = time.perf_counter()
+            output_tokens = self.generate_text(prompt, stats_out=turn_stats)
+            total_seconds = time.perf_counter() - started
             # Decode only newly generated IDs so prompt text cannot leak into the response.
             output_list = output_tokens.tolist()[self._last_prompt_token_count :]
             output_text = self.tokenizer.decode(
                 output_list,
                 skip_special_tokens=True,
             ).strip()
-            self.last_stats = dict(getattr(self.model, "last_stats", {}))
-            self.last_stats.update(
+            if not turn_stats:
+                model_stats = getattr(self.model, "last_stats", None)
+                if isinstance(model_stats, dict):
+                    turn_stats.update(model_stats)
+            turn_stats.update(
                 {
                     "prompt_tokens": self._last_prompt_token_count,
                     "generation_tokens": len(output_list),
                 }
             )
+            self.last_stats = dict(turn_stats)
 
             logger.info("Text generation completed successfully.")
             logger.info(f"Output: {output_text}")
-            messages = strings_to_message_dict(user_prompt, output_text)
-            return messages
+            completed_messages = strings_to_message_dict(user_prompt, output_text)
+            return RunnerCompletion(
+                completed_messages,
+                build_mlx_generation_stats(
+                    turn_stats,
+                    model_id=getattr(self, "model_id", None),
+                    implementation="manual",
+                    total_seconds=total_seconds,
+                ),
+            )
 
         except Exception as e:
             logger.error(f"Error during text generation: {str(e)}")

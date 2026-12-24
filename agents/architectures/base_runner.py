@@ -76,12 +76,9 @@ class BaseRunner(ABC):
         """
         pass
 
-    def complete_messages(
-        self,
-        messages: list[dict[str, str | None]],
-        generation_config: GenerationConfig,
-    ) -> list[dict[str, str]]:
-        """Complete structured chat messages with a text-only compatibility fallback."""
+    @staticmethod
+    def _flatten_messages(messages: list[dict[str, str | None]]) -> tuple[str, str]:
+        """Collapse structured chat messages into ``(system_prompt, user_prompt)``."""
         system_prompt = "\n\n".join(
             message.get("content") or "" for message in messages if message.get("role") == "system"
         )
@@ -94,9 +91,18 @@ class BaseRunner(ABC):
             if role == "tool":
                 label = "Tool"
             conversation.append(f"{label}: {message.get('content') or ''}")
+        return system_prompt, "\n".join(conversation)
+
+    def complete_messages(
+        self,
+        messages: list[dict[str, str | None]],
+        generation_config: GenerationConfig,
+    ) -> list[dict[str, str]]:
+        """Complete structured chat messages with a text-only compatibility fallback."""
+        system_prompt, user_prompt = self._flatten_messages(messages)
         return self.complete(
             system_prompt=system_prompt,
-            user_prompt="\n".join(conversation),
+            user_prompt=user_prompt,
             generation_config=generation_config,
         )
 
