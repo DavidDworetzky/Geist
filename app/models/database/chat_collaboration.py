@@ -86,5 +86,5 @@ class ChatArtifact(Base):
     updated_by_sub = Column(String(255), nullable=True)
     updated_by_name = Column(String(255), nullable=True)
     created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
-    updated_at = Column(DateTime, nullable=False, default=_utcnow_naive)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
     deleted_at = Column(DateTime, nullable=True, index=True)

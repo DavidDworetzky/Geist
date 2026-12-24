@@ -6,7 +6,7 @@ import secrets
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 
@@ -65,7 +65,7 @@ class OperatorPrincipal:
 
     @property
     def is_chat_owner(self) -> bool:
-        return not self.is_chat_scoped or self.chat_role == "owner"
+        return not self.is_chat_scoped
 
     def can_access_chat(self, chat_session_id: int) -> bool:
         if self.scoped_chat_id is None:
@@ -191,6 +191,16 @@ class CollaboratorShareTokenAuthenticator(OperatorAuthenticator):
         )
         if participant is None or participant.participant_id != verified.participant_id:
             raise _not_authenticated()
+
+        if participant.added_at:
+            try:
+                added_at = datetime.fromisoformat(participant.added_at)
+            except ValueError:
+                raise _not_authenticated() from None
+            if added_at.tzinfo is None:
+                added_at = added_at.replace(tzinfo=UTC)
+            if verified.issued_at < added_at:
+                raise _not_authenticated()
 
         return OperatorAuthentication(
             subject=f"pitchblend:{participant.pitchblend_sub}",

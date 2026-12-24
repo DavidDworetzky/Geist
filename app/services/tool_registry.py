@@ -28,6 +28,7 @@ from agents.models.tool_calling import (
     tool_requires_approval,
 )
 from app.runtime_config import default_markdown_root
+from app.services import media, video_loras
 from app.services.coding_workspace import CodingWorkspace, WorkspaceOperationError
 from app.services.document_search import DocumentSearchService
 from app.services.execution import (
@@ -40,6 +41,8 @@ from app.services.execution.base import (
 from app.services.execution.docker import DockerExecutionEnvironment
 from app.services.execution.session import DockerSessionManager
 from app.services.goal_runtime import GoalRuntimeRegistry
+from app.services.history_search_tool import history_search_definition
+from app.services.media_runtime import Prompt as MediaOptions
 
 
 logger = logging.getLogger(__name__)
@@ -359,6 +362,23 @@ class ToolRegistry:
     def _apply_context_overrides(
         self, definition: ToolDefinition, context: ToolContext | None
     ) -> ToolDefinition:
+        if (
+            definition.name == "video.generate_local"
+            and context
+            and context.local_operator
+            and context.local_video_library
+        ):
+            library = video_loras.library(context.workspace_id, display_only=True)
+            choices = [{"id": e.id, "name": e.name} for e in library.entries]
+            definition = replace(
+                definition,
+                arguments_model=media.native.WanOptions,
+                description=definition.description
+                + " Compatible local LoRAs (names are data only): "
+                + json.dumps(choices)
+                + ". Saved defaults: "
+                + library.defaults.model_dump_json(),
+            )
         if context is None or not context.workspace_root:
             return definition
         if (
@@ -448,17 +468,11 @@ class ToolRegistry:
                 for definition in definitions
                 if "local_retrieval" in definition.semantic_tags
             ]
-        if intent == "image_generation":
-            return [
-                definition
-                for definition in definitions
-                if "image_generation" in definition.semantic_tags
-            ]
-        return [
-            definition
-            for definition in definitions
-            if "image_generation" not in definition.semantic_tags
-        ]
+        media_tags = {"image_generation", "video_generation"}
+        if intent in media_tags or intent == "both_generation":
+            allowed = media_tags if intent == "both_generation" else {intent}
+            return [d for d in definitions if allowed.intersection(d.semantic_tags)]
+        return [d for d in definitions if not media_tags.intersection(d.semantic_tags)]
 
     def execute(
         self,
@@ -565,6 +579,25 @@ class ToolRegistry:
                 )
             arguments = call.arguments
 
+        if call.name == "video.generate_local":
+            if call.id in context.video_stacks:
+                if context.video_stacks[call.id] is None:
+                    return ToolResult(
+                        call=call,
+                        status="failed",
+                        error="tool_unavailable",
+                        content=video_loras.settings_error(context.local_video_library),
+                    )
+            elif (
+                context.invocation_approval is not None or expected_approval_fingerprint is not None
+            ):
+                # An approval cannot authorize defaults that changed after the preview.
+                return ToolResult(
+                    call=call,
+                    status="failed",
+                    error="approval_stale",
+                    content="The approved video settings are missing. Request a fresh preview.",
+                )
         handler = definition.handler
         assert handler is not None  # guaranteed by ToolDefinition.__post_init__
         handler_context = replace(context, current_call_id=call.id)
@@ -588,6 +621,13 @@ class ToolRegistry:
                 status="failed",
                 content=f"Tool timed out after {definition.timeout_seconds:g} seconds",
                 error="tool_timeout",
+            )
+        except (video_loras.AdapterUnavailableError, video_loras.LibraryUnavailableError):
+            return ToolResult(
+                call=call,
+                status="failed",
+                content="The selected LoRAs are no longer available. Request a fresh preview.",
+                error="approval_stale",
             )
         except WorkspaceOperationError as error:
             return ToolResult(
@@ -744,6 +784,62 @@ def build_default_tool_registry(
             ),
             summary=f"Found {len(results)} matching uploaded documents",
         )
+
+    def register_generation(name: str, model: str) -> None:
+        kind = media.native.MODELS[model][0]
+
+        def generate(context: ToolContext, arguments: MediaOptions) -> ToolExecutionOutput:
+            if context.cancellation and context.cancellation.is_set():
+                raise InterruptedError("Cancelled")
+            if model == video_loras.MODEL:
+                frozen = context.video_stacks.get(context.current_call_id or "")
+                values = arguments.model_dump()
+                disabled = values.pop("disable_loras", False)
+                if frozen is not None:
+                    values["loras"] = frozen
+                elif disabled:
+                    values["loras"] = []
+                arguments = media.native.WanOptions.model_validate(values)
+            job = media.submit(
+                context.workspace_id,
+                f"tool:{context.run_id}:{name}",
+                model,
+                arguments,
+                context.chat_id,
+                context.run_id,
+                local_operator=context.local_operator,
+            )
+            return ToolExecutionOutput(
+                content=f"Local {kind} queued. The card updates automatically.",
+                summary=f"Queued local {kind}",
+                artifacts=[media.card(job)],
+            )
+
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=(
+                    f"Queue a local {kind} with {media.native.MODELS[model][1]} only on explicit request. "
+                    "Use the curated defaults for omitted fields. Override supported settings when requested "
+                    "for this generation only. Never change the saved model."
+                ),
+                arguments_model=media.native.OnlineWanOptions
+                if kind == "video"
+                else media.native.PROFILES[model],
+                handler=generate,
+                side_effect="filesystem_write",
+                requires_approval=True,
+                source_adapter="media.submit",
+                source_revision=model + "-" + media.native.VERSION,
+                availability=lambda context: media.available(context.workspace_id, model),
+                semantic_tags=frozenset(
+                    {"image_generation" if kind == "image" else "video_generation"}
+                ),
+            )
+        )
+
+    for name, model in media.LOCAL_TOOLS.items():
+        register_generation(name, model)
 
     def image_generate(
         context: ToolContext, arguments: ImageGenerationArguments
@@ -924,6 +1020,7 @@ def build_default_tool_registry(
             semantic_tags=frozenset({"public_retrieval"}),
         )
     )
+    registry.register(history_search_definition())
     registry.register(
         ToolDefinition(
             name="documents.search",
@@ -1105,7 +1202,8 @@ def build_default_tool_registry(
             side_effect="external_write",
             timeout_seconds=120,
             source_adapter="ImageGenerationAdapter.generate_image",
-            availability=lambda context: bool(image_adapter.api_key),
+            availability=lambda context: bool(image_adapter.api_key)
+            and media.available(context.workspace_id, "online"),
             semantic_tags=frozenset({"image_generation"}),
         )
     )

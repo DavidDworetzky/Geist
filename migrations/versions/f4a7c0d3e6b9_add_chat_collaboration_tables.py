@@ -1,7 +1,7 @@
 """Add chat_participant and chat_artifact tables for collaborative sessions.
 
 Revision ID: f4a7c0d3e6b9
-Revises: b5d7f9a1c3e6
+Revises: c9f42a1e80bd
 Create Date: 2026-12-05 18:45:00.000000
 """
 
@@ -12,7 +12,7 @@ from alembic import op
 
 
 revision: str = "f4a7c0d3e6b9"
-down_revision: str | Sequence[str] | None = "b5d7f9a1c3e6"
+down_revision: str | Sequence[str] | None = "c9f42a1e80bd"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

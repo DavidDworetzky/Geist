@@ -60,7 +60,10 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
     assert set(catalog) == {
         "web.search",
         "documents.search",
+        "history.search",
         "image.generate",
+        "image.generate_local",
+        "video.generate_local",
         "workspace.list_markdown",
         "workspace.read_markdown",
         "workspace.list_files",
@@ -94,6 +97,7 @@ def test_default_catalog_and_context_definitions(monkeypatch, tmp_path):
     assert available_names == {
         "web.search",
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
         "workspace.list_files",
@@ -179,6 +183,7 @@ def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
     assert available_names == {
         "web.search",
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
         "adapter.JobStatusAdapter.check_async_tool",
@@ -198,6 +203,7 @@ def test_environment_can_explicitly_enable_catalog_tools(monkeypatch, tmp_path):
 
 def test_intent_filtering_uses_retrieval_scope_and_keeps_answer_as_superset(monkeypatch, tmp_path):
     monkeypatch.delenv("GEIST_ENABLED_CHAT_TOOLS", raising=False)
+    monkeypatch.setattr("app.services.media.selected", lambda workspace, kind: "online")
     monkeypatch.setenv("OPENAI_API_KEY", "configured-for-catalog-only")
     monkeypatch.setenv("GEIST_MARKDOWN_ROOT", str(tmp_path))
     registry = build_default_tool_registry()
@@ -220,6 +226,7 @@ def test_intent_filtering_uses_retrieval_scope_and_keeps_answer_as_superset(monk
     assert answer == {
         "web.search",
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
         "artifacts.create",
@@ -228,6 +235,7 @@ def test_intent_filtering_uses_retrieval_scope_and_keeps_answer_as_superset(monk
     }
     assert sensitive == {
         "documents.search",
+        "history.search",
         "workspace.list_markdown",
         "workspace.read_markdown",
         "artifacts.create",

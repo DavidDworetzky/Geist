@@ -3,7 +3,9 @@ import hashlib
 from typing import Any, cast
 
 from sqlalchemy import or_
+from sqlalchemy.orm import Session
 
+from app.models.database.chat_collaboration import ChatParticipant
 from app.models.database.chat_session import ChatSession
 from app.models.database.database import SessionLocal
 from app.models.database.memory import MemoryEmbedding, MemoryFolder, MemoryRecord
@@ -21,6 +23,7 @@ from app.services.memory_processor import (
     rebuild_folder_summary,
     rebuild_profile_summary,
 )
+from app.services.memory_provenance import memory_origin
 from app.services.memory_scheduler import schedule_chat_memory
 
 
@@ -44,8 +47,21 @@ def _folder_dict(
     }
 
 
-def _chat_settings(chat: ChatSession) -> dict[str, Any]:
-    if not chat.memory_enabled:
+def _chat_is_shared(session: Session, chat_session_id: int) -> bool:
+    return (
+        session.query(ChatParticipant.participant_id)
+        .filter(
+            ChatParticipant.chat_session_id == chat_session_id,
+            ChatParticipant.revoked_at.is_(None),
+        )
+        .first()
+        is not None
+    )
+
+
+def _chat_settings(chat: ChatSession, *, is_shared: bool = False) -> dict[str, Any]:
+    effective_enabled = bool(chat.memory_enabled) and not is_shared
+    if not effective_enabled:
         status = "disabled"
     elif int(chat.memory_processed_revision or 0) >= int(chat.memory_revision or 0):
         status = "ready"
@@ -55,12 +71,12 @@ def _chat_settings(chat: ChatSession) -> dict[str, Any]:
         status = "ready"
     return {
         "chat_session_id": chat.chat_session_id,
-        "memory_enabled": bool(chat.memory_enabled),
+        "memory_enabled": effective_enabled,
         "memory_mode": str(chat.memory_mode or "public"),
         "folder_id": chat.folder_id,
         "effective_scope": (
             "disabled"
-            if not chat.memory_enabled
+            if not effective_enabled
             else ("folder" if chat.folder_id is not None else str(chat.memory_mode or "public"))
         ),
         "status": status,
@@ -193,7 +209,9 @@ def get_chat_memory_settings(user_id: int, chat_session_id: int) -> dict[str, An
             )
             .first()
         )
-        return _chat_settings(chat) if chat is not None else None
+        if chat is None:
+            return None
+        return _chat_settings(chat, is_shared=_chat_is_shared(session, chat_session_id))
 
 
 def update_chat_memory_settings(
@@ -219,6 +237,11 @@ def update_chat_memory_settings(
         )
         if chat is None:
             return None
+        shared = _chat_is_shared(session, chat_session_id)
+        if shared and memory_enabled is True:
+            raise ValueError(
+                "Workspace memory cannot be enabled while a chat is shared with collaborators"
+            )
         old_folder_id = int(chat.folder_id) if chat.folder_id is not None else None
         old_mode = str(chat.memory_mode or "public")
         old_enabled = bool(chat.memory_enabled)
@@ -236,7 +259,9 @@ def update_chat_memory_settings(
             if folder is None:
                 raise ValueError("Folder not found")
 
-        if memory_enabled is not None:
+        if shared:
+            chat.memory_enabled = False
+        elif memory_enabled is not None:
             chat.memory_enabled = memory_enabled
         if clear_folder:
             chat.folder_id = None
@@ -277,7 +302,7 @@ def update_chat_memory_settings(
             chat.memory_last_activity_at = datetime.datetime.utcnow()
         session.commit()
         session.refresh(chat)
-        result = _chat_settings(chat)
+        result = _chat_settings(chat, is_shared=shared)
         if chat.memory_enabled and int(chat.memory_revision or 0) > int(
             chat.memory_processed_revision or 0
         ):
@@ -319,10 +344,7 @@ def search_memories(
             )
             query = query.filter(
                 or_(
-                    (
-                        (MemoryRecord.scope == "folder")
-                        & (MemoryRecord.folder_id == folder_id)
-                    ),
+                    ((MemoryRecord.scope == "folder") & (MemoryRecord.folder_id == folder_id)),
                     (
                         (MemoryRecord.scope == "thread")
                         & MemoryRecord.chat_session_id.in_(allowed_chat_ids)
@@ -362,6 +384,7 @@ def search_memories(
                     "memory_id": record.memory_id,
                     "scope": record.scope,
                     "record_type": record.record_type,
+                    "origin": memory_origin(record),
                     "content": record.content,
                     "folder_id": record.folder_id,
                     "chat_session_id": record.chat_session_id,
@@ -411,6 +434,7 @@ def get_profile(user_id: int) -> dict[str, Any]:
                 {
                     "memory_id": fact.memory_id,
                     "content": fact.content,
+                    "origin": memory_origin(fact),
                     "source_chat_session_id": fact.source_chat_session_id,
                 }
                 for fact in facts
@@ -441,14 +465,15 @@ def update_memory_record(
         )
         if record is None:
             return None
+        if record.content != clean_content:
+            record.user_edited = cast(Any, True)
+            record.source_message_id = None
         record.content = clean_content
         record.content_hash = hashlib.sha256(clean_content.encode("utf-8")).hexdigest()
         record.importance = cast(Any, 1.0)
         record.confidence = cast(Any, 1.0)
         embedding = (
-            session.query(MemoryEmbedding)
-            .filter(MemoryEmbedding.memory_id == memory_id)
-            .first()
+            session.query(MemoryEmbedding).filter(MemoryEmbedding.memory_id == memory_id).first()
         )
         if embedding is None:
             embedding = MemoryEmbedding(memory_id=memory_id)

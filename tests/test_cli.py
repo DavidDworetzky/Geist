@@ -1,8 +1,11 @@
+import argparse
 import asyncio
+import contextlib
 import io
 import json
 import os
 import socket
+import sqlite3
 
 from app import cli
 
@@ -108,3 +111,53 @@ def test_readiness_is_announced_after_server_startup():
 
     assert started is True
     assert events == ["ready"]
+
+
+def test_history_index_command_handles_missing_database_cleanly(tmp_path, capsys):
+    args = argparse.Namespace(action="build", data_dir=str(tmp_path), semantic=False)
+
+    assert cli._history_index_command(args) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == "Expected an existing local Geist database"
+    assert "Traceback" not in captured.err
+
+
+def test_history_index_command_handles_runtime_error_cleanly(tmp_path, capsys, monkeypatch):
+    db_path = tmp_path / "geist.sqlite3"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("CREATE TABLE geist_user (user_id INTEGER PRIMARY KEY, workspace_key TEXT)")
+        conn.commit()
+
+    args = argparse.Namespace(action="build", data_dir=str(tmp_path), semantic=False)
+    assert cli._history_index_command(args) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == "Default workspace unavailable"
+    assert "Traceback" not in captured.err
+
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("INSERT INTO geist_user (user_id, workspace_key) VALUES (1, 'default')")
+        conn.commit()
+
+    from app.security import storage_key
+
+    monkeypatch.setattr(storage_key, "get_storage_master_key", lambda: None)
+    assert cli.main(["history-index", "build", "--data-dir", str(tmp_path)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "unlocked storage key" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_history_index_command_handles_sqlalchemy_error_cleanly(tmp_path, capsys):
+    (tmp_path / "geist.sqlite3").write_bytes(b"")
+    args = argparse.Namespace(action="build", data_dir=str(tmp_path), semantic=False)
+
+    assert cli._history_index_command(args) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (
+        captured.err.strip() == "History index unavailable. Check the local database and retry."
+    )
+    assert "Traceback" not in captured.err
