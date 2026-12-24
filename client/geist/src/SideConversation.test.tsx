@@ -17,6 +17,27 @@ jest.mock('./Hooks/useUserSettings', () => () => ({
 }));
 jest.mock('./Hooks/useVoiceModels', () => () => ({ loading: false }));
 jest.mock('./Hooks/useChatWorkspace', () => () => ({ workspaceFiles: [] }));
+jest.mock('./Hooks/useChatCollaboration', () => ({
+  __esModule: true,
+  default: () => ({
+    shared: false,
+    participants: [],
+    presence: [],
+    typingUsers: [],
+    activeRunId: null,
+    artifacts: [],
+    loading: false,
+    error: null,
+    refresh: jest.fn(),
+    inviteParticipant: jest.fn(),
+    revokeParticipant: jest.fn(),
+    sendTyping: jest.fn(async () => undefined),
+    createArtifact: jest.fn(),
+    updateArtifact: jest.fn(),
+    deleteArtifact: jest.fn(),
+    searchArtifacts: jest.fn(),
+  }),
+}));
 jest.mock('./Hooks/useChatMemory', () => ({
   __esModule: true,
   ...jest.requireActual('./Hooks/useChatMemory'),

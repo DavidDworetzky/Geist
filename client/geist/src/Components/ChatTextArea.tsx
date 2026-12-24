@@ -155,7 +155,7 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOp
   return (
         <div className="chat-turn">
           <div className="chat-message chat-message-user">
-            <span className="chat-speaker">User</span>
+            <span className="chat-speaker">{element.author?.display_name || 'User'}</span>
             {element.user}
           </div>
           <div className="chat-message chat-message-ai">
@@ -219,7 +219,12 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOp
             </section>
           )}
           {(element.instructions ?? element.orchestration?.instructions)?.map((instruction) => (
-            <p key={instruction.id}>Your instruction ({instruction.status}): {instruction.text}</p>
+            <p key={instruction.id}>
+              {'author' in instruction && instruction.author?.display_name
+                ? `${instruction.author.display_name}'s instruction`
+                : 'Your instruction'}{' '}
+              ({instruction.status}): {instruction.text}
+            </p>
           ))}
 
           {element.tool_calls?.map((toolCall) => {

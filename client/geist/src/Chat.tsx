@@ -6,9 +6,12 @@ import useUserSettings, { PrivacyMode } from './Hooks/useUserSettings';
 import useLocalRuntimeReadiness from './Hooks/useLocalRuntimeReadiness';
 import useLocalArtifacts, { isArtifactInstalling } from './Hooks/useLocalArtifacts';
 import useChatMemory, { MemoryScope } from './Hooks/useChatMemory';
+import useChatCollaboration from './Hooks/useChatCollaboration';
 import useOverflowObserver from './Hooks/useOverflowObserver';
 import useChatWorkspace from './Hooks/useChatWorkspace';
 import ChatTextArea from './Components/ChatTextArea';
+import ChatCollaborationBar from './Components/ChatCollaborationBar';
+import ChatArtifactsDrawer from './Components/ChatArtifactsDrawer';
 import { useSideConversation, sideCommand } from './Components/SideConversation';
 import ChatMessageSearch, { MessageMatch } from './Components/ChatMessageSearch';
 import { MediaComposer } from './Media';
@@ -109,6 +112,7 @@ const Chat = () => {
   } = useUserSettings();
   const [isPrivacyUpdating, setIsPrivacyUpdating] = useState(false);
   const [privacyError, setPrivacyError] = useState<string | null>(null);
+  const [artifactsDrawerOpen, setArtifactsDrawerOpen] = useState(false);
   const activePrivacyMode: PrivacyMode = userSettings?.privacy_mode ?? 'standard';
 
   const handlePrivacyModeChange = async (mode: PrivacyMode) => {
@@ -340,6 +344,7 @@ const Chat = () => {
         run_id: h.run_id,
         user: h.user,
         ai: h.ai,
+        author: h.author,
         status: h.status,
         tool_calls: h.tool_calls,
         artifacts: h.artifacts,
@@ -390,6 +395,64 @@ const Chat = () => {
       }
     }
   }, [chatContainerRef]);
+
+  const handleRemoteTurnCompleted = useCallback(() => {
+    if (!chatId) return;
+    void fetchHistory(1, chatId);
+  }, [chatId, fetchHistory]);
+
+  const collaboration = useChatCollaboration(chatId, handleRemoteTurnCompleted);
+  const sendTypingRef = useRef(collaboration.sendTyping);
+  sendTypingRef.current = collaboration.sendTyping;
+  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isTypingRef = useRef(false);
+
+  const stopTyping = useCallback(() => {
+    if (typingTimeoutRef.current !== null) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (isTypingRef.current) {
+      isTypingRef.current = false;
+      void sendTypingRef.current(false);
+    }
+  }, []);
+
+  const handleUserInputChange = useCallback(
+    (nextValue: string) => {
+      setUserInput(nextValue);
+      if (!chatId) return;
+      if (!nextValue.trim()) {
+        stopTyping();
+        return;
+      }
+      if (!isTypingRef.current) {
+        isTypingRef.current = true;
+        void sendTypingRef.current(true);
+      }
+      if (typingTimeoutRef.current !== null) {
+        clearTimeout(typingTimeoutRef.current);
+      }
+      typingTimeoutRef.current = setTimeout(() => {
+        typingTimeoutRef.current = null;
+        if (isTypingRef.current) {
+          isTypingRef.current = false;
+          void sendTypingRef.current(false);
+        }
+      }, 3000);
+    },
+    [chatId, stopTyping],
+  );
+
+  useEffect(() => {
+    setArtifactsDrawerOpen(false);
+  }, [chatId]);
+
+  useEffect(() => {
+    return () => {
+      stopTyping();
+    };
+  }, [chatId, stopTyping]);
 
   useEffect(() => {
     if (chatId) {
@@ -549,6 +612,7 @@ const Chat = () => {
 
   const handleSubmit = async (message: string) => {
     if (message.trim() && !submitDisabled) {
+      stopTyping();
       const requestedSide = sideCommand(message);
       if (requestedSide) {
         if (sideDisabled || requestedSide.question.length > 20000) return;
@@ -948,6 +1012,33 @@ const Chat = () => {
       <section className="ChatContent">
         <div className="chat-stage">
           <div className="chat-transcript-layer" aria-hidden={chatDrawerState === 'expanded'}>
+            <ChatCollaborationBar
+              key={`collab-bar-${chatId ?? 'none'}`}
+              chatId={chatId ?? null}
+              shared={collaboration.shared}
+              participants={collaboration.participants}
+              presence={collaboration.presence}
+              typingUsers={collaboration.typingUsers}
+              activeRunId={collaboration.activeRunId}
+              artifactCount={collaboration.artifacts.length}
+              artifactsOpen={artifactsDrawerOpen}
+              error={collaboration.error}
+              onToggleArtifacts={() => setArtifactsDrawerOpen((prev) => !prev)}
+              onInviteParticipant={collaboration.inviteParticipant}
+              onRevokeParticipant={collaboration.revokeParticipant}
+            />
+            <ChatArtifactsDrawer
+              key={`artifacts-drawer-${chatId ?? 'none'}`}
+              open={artifactsDrawerOpen && Boolean(chatId)}
+              artifacts={collaboration.artifacts}
+              collaborationError={collaboration.error}
+              onClose={() => setArtifactsDrawerOpen(false)}
+              onCreateArtifact={collaboration.createArtifact}
+              onUpdateArtifact={collaboration.updateArtifact}
+              onDeleteArtifact={collaboration.deleteArtifact}
+              onSearchArtifacts={collaboration.searchArtifacts}
+              onReload={collaboration.refresh}
+            />
             <div className="chat-history-scroll" ref={chatContainerRef} role="region" aria-label="Conversation history">
               <ChatTextArea
                 chatHistory={displayedHistory}
@@ -1437,8 +1528,9 @@ const Chat = () => {
             <div className="ChatInputForm">
               <EnhancedChatInput
                 value={userInput}
-                onChange={setUserInput}
+                onChange={handleUserInputChange}
                 onSubmit={handleSubmit}
+                onBlur={stopTyping}
                 disabled={submitDisabled}
                 placeholder={isLoading ? 'Add instructions for the agent...' : localModelPlaceholder}
                 modelLoading={userSettings?.default_agent_type === 'local' && localRuntimeLoading}

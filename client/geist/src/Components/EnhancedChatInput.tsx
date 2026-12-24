@@ -14,6 +14,7 @@ interface EnhancedChatInputProps {
   value: string;
   onChange: (value: string) => void;
   onSubmit: (message: string) => void;
+  onBlur?: () => void;
   disabled?: boolean;
   placeholder?: string;
   rows?: number;
@@ -73,6 +74,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   value,
   onChange,
   onSubmit,
+  onBlur,
   disabled = false,
   placeholder = 'Type your message...',
   rows = 3,
@@ -439,6 +441,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
             value={hasInputStatus ? '' : value}
             onChange={(e) => handleInputChange(e.target.value)}
             onKeyDown={internalHandleKeyDown}
+            onBlur={onBlur}
             rows={rows}
             disabled={disabled}
             placeholder={hasInputStatus ? '' : placeholder}
