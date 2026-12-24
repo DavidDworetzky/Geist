@@ -30,6 +30,8 @@ dependencies = [
     "huggingface-hub==1.5.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "huggingface-hub==0.36.0; sys_platform != 'darwin' or platform_machine != 'arm64'",
     "psutil==6.1.1",
+    "zeroconf==0.154.0",
+    "cryptography==50.0.2",
     "certifi==2026.10.23",
 ]
 
@@ -62,7 +64,7 @@ local-mlx = [
     "einops==0.8.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "tiktoken==0.9.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx==0.32.2 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
-    "mlx-lm==0.31.3; platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "mlx-lm==0.32.2; platform_machine == 'arm64' and sys_platform == 'darwin'",
 ]
 local-transformers = [
     # Torch's CPU compiler imports setuptools at runtime.

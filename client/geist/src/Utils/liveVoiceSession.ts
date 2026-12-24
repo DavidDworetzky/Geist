@@ -210,6 +210,7 @@ export class LiveVoiceSession {
   }
 
   private speakResult(id: string, result: string) {
+    // UTF-8 bytes conservatively bound tokens, including non-English results.
     let chunk = '';
     let chunkBytes = 0;
     let totalBytes = 0;

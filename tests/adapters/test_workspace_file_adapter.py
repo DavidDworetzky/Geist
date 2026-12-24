@@ -33,7 +33,12 @@ def test_workspace_file_lifecycle_and_search(tmp_path):
     ]
 
     written = adapter.write_file("src/new.ts", "export const value = 1;\n")
-    assert written == {"path": "src/new.ts", "characters_written": 24}
+    assert written["path"] == "src/new.ts"
+    assert written["characters_written"] == 24
+    assert written["existed_before"] is False
+    assert written["before_sha256"] is None
+    assert len(written["after_sha256"]) == 64
+    assert "+export const value = 1;" in written["diff"]
     edited = adapter.edit_file("src/new.ts", "value = 1", "value = 2")
     assert edited["replacements"] == 1
     assert (tmp_path / "src" / "new.ts").read_text(encoding="utf-8").endswith("value = 2;\n")

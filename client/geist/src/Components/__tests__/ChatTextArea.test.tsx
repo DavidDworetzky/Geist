@@ -145,6 +145,67 @@ describe('ChatTextArea tool activity', () => {
       'https://example.com/notes.txt',
     );
   });
+
+  it('reveals blocked content through the user-only security endpoint', async () => {
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn(() => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ content: 'Original email body' }),
+    } as Response)) as typeof fetch;
+    try {
+      render(<ChatTextArea chatHistory={[{
+        run_id: 'run_blocked',
+        user: 'Read it',
+        ai: '',
+        tool_calls: [{
+          id: 'call_blocked',
+          name: 'mcp.mail.read',
+          arguments: {},
+          status: 'failed',
+          error: 'block',
+          blocked_content_id: 'blocked_123',
+        }],
+      }]} />);
+
+      fireEvent.click(screen.getByText('Reveal blocked original'));
+
+      expect(await screen.findByText('Original email body')).toBeInTheDocument();
+      expect(global.fetch).toHaveBeenCalledWith('/api/v1/security/blocked/blocked_123');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('explains when blocked content is no longer available after 404', async () => {
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn(() => Promise.resolve({
+      ok: false,
+      status: 404,
+      json: () => Promise.resolve({ detail: 'Blocked content not found' }),
+    } as Response)) as typeof fetch;
+    try {
+      render(<ChatTextArea chatHistory={[{
+        run_id: 'run_blocked_404',
+        user: 'Read it',
+        ai: '',
+        tool_calls: [{
+          id: 'call_blocked_404',
+          name: 'mcp.mail.read',
+          arguments: {},
+          status: 'failed',
+          error: 'block',
+          blocked_content_id: 'blocked_expired',
+        }],
+      }]} />);
+
+      fireEvent.click(screen.getByText('Reveal blocked original'));
+
+      expect(await screen.findByText(/no longer available/i)).toBeInTheDocument();
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });
 
 describe('ChatTextArea agentic progress', () => {
@@ -318,4 +379,101 @@ it('still shows the agentic progress card when a zero-task goal needs attention'
   const progress = screen.getByRole('region', { name: 'Agentic progress' });
   expect(progress).toHaveTextContent('waiting for user');
   expect(progress).not.toHaveTextContent('Steps 0/0');
+});
+
+describe('ChatTextArea unified diff cards and revert', () => {
+  it('renders a unified diff card instead of raw JSON for file edits and triggers revert', async () => {
+    const onRevertToolCall = jest.fn().mockResolvedValue(undefined);
+    render(
+      <ChatTextArea
+        chatHistory={[
+          {
+            run_id: 'run_diff_1',
+            user: 'Update app.py',
+            ai: 'Updated app.py',
+            tool_calls: [
+              {
+                id: 'call_edit_1',
+                name: 'workspace.edit_file',
+                arguments: { path: 'src/app.py', old_text: 'x = 1', new_text: 'x = 2' },
+                status: 'succeeded',
+                result_summary: 'Edited src/app.py (1 replacement(s))',
+                preview: {
+                  path: 'src/app.py',
+                  before_sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                  after_sha256: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                  diff: '--- a/src/app.py\n+++ b/src/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2',
+                  revertible: true,
+                },
+              },
+            ],
+          },
+        ]}
+        onRevertToolCall={onRevertToolCall}
+      />,
+    );
+
+    const diffCard = screen.getByTestId('tool-diff-call_edit_1');
+    expect(diffCard).toHaveTextContent('src/app.py');
+    expect(diffCard).toHaveTextContent('-x = 1');
+    expect(diffCard).toHaveTextContent('+x = 2');
+    expect(diffCard).toHaveTextContent('pre aaaaaaaa');
+
+    const revertButton = screen.getByRole('button', { name: 'Revert edit' });
+    fireEvent.click(revertButton);
+    expect(onRevertToolCall).toHaveBeenCalledWith('run_diff_1', 'call_edit_1', false);
+    expect(await screen.findByRole('button', { name: 'Reverted' })).toBeDisabled();
+  });
+
+  const editHistory = (preview: Record<string, unknown>) => [
+    {
+      run_id: 'run_diff_2',
+      user: 'Rewrite app.py',
+      ai: 'Done',
+      tool_calls: [
+        {
+          id: 'call_edit_2',
+          name: 'workspace.write_file',
+          arguments: { path: 'src/app.py', content: 'x = 3' },
+          status: 'succeeded' as const,
+          preview: { path: 'src/app.py', diff: '-x = 1\n+x = 3', ...preview },
+        },
+      ],
+    },
+  ];
+
+  it('flags truncated diffs and keeps the full arguments available', () => {
+    render(<ChatTextArea chatHistory={editHistory({ diff_truncated: true })} />);
+
+    expect(screen.getByRole('note')).toHaveTextContent('Diff truncated');
+    expect(screen.getByText('Arguments')).toBeInTheDocument();
+  });
+
+  it('offers a confirmed force revert after a conflict', async () => {
+    const conflict = new Error('Cannot revert src/app.py: file was modified externally (pass force=true to override)');
+    conflict.name = 'RevertConflict';
+    const onRevertToolCall = jest.fn()
+      .mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce(undefined);
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+    try {
+      render(
+        <ChatTextArea
+          chatHistory={editHistory({ revertible: true })}
+          onRevertToolCall={onRevertToolCall}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Revert edit' }));
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('modified externally');
+      expect(alert).not.toHaveTextContent('force=true');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Force revert' }));
+      expect(onRevertToolCall).toHaveBeenLastCalledWith('run_diff_2', 'call_edit_2', true);
+      expect(await screen.findByRole('button', { name: 'Reverted' })).toBeDisabled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
 });

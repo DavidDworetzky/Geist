@@ -68,9 +68,11 @@ class ToolCallResult:
     result_summary: str | None = None
     artifact_ids: list[str] = field(default_factory=list)
     error: str | None = None
+    blocked_content_id: str | None = None
     requires_approval: bool = False
     requires_per_call_approval: bool = False
     can_grant: bool = False
+    preview: dict[str, Any] | None = None
 
     @classmethod
     def create(
@@ -83,9 +85,11 @@ class ToolCallResult:
         result_summary: str | None = None,
         artifact_ids: list[str] | None = None,
         error: str | None = None,
+        blocked_content_id: str | None = None,
         requires_approval: bool = False,
         requires_per_call_approval: bool = False,
         can_grant: bool = False,
+        preview: dict[str, Any] | None = None,
     ) -> "ToolCallResult":
         return cls(
             id=id or f"toolcall_{uuid.uuid4().hex}",
@@ -95,10 +99,15 @@ class ToolCallResult:
             result_summary=result_summary,
             artifact_ids=artifact_ids or [],
             error=error,
+            blocked_content_id=blocked_content_id,
             requires_approval=requires_approval,
             requires_per_call_approval=requires_per_call_approval,
             can_grant=can_grant,
+            preview=preview,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.preview is None:
+            data.pop("preview", None)
+        return data

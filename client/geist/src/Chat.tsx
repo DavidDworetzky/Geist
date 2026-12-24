@@ -7,7 +7,11 @@ import useLocalRuntimeReadiness from './Hooks/useLocalRuntimeReadiness';
 import useLocalArtifacts, { isArtifactInstalling } from './Hooks/useLocalArtifacts';
 import useChatMemory, { MemoryScope } from './Hooks/useChatMemory';
 import useOverflowObserver from './Hooks/useOverflowObserver';
+import useChatWorkspace from './Hooks/useChatWorkspace';
 import ChatTextArea from './Components/ChatTextArea';
+import { useSideConversation, sideCommand } from './Components/SideConversation';
+import ChatMessageSearch, { MessageMatch } from './Components/ChatMessageSearch';
+import { MediaComposer } from './Media';
 import EnhancedChatInput from './Components/EnhancedChatInput';
 import ChatMemoryControls from './Components/ChatMemoryControls';
 import ChatPrivacyControls from './Components/ChatPrivacyControls';
@@ -74,6 +78,11 @@ const Chat = () => {
   const [chatHistory, setChatHistory] = useState<ChatHistory>();
   const [chatDrawerState, setChatDrawerState] = useState<ChatDrawerState>(getInitialDrawerState);
   const [chatSearch, setChatSearch] = useState('');
+  const [searchTarget, setSearchTarget] = useState<MessageMatch | null>(null);
+  const [missingSearchMessage, setMissingSearchMessage] = useState(false);
+  const firstLoadedTurn = useRef(0);
+  const loadedHistoryChat = useRef<string>();
+  const [historyPrivacy, setHistoryPrivacy] = useState<{ chatId: string; localOnly: boolean }>();
   const [chatTitles, setChatTitles] = useState<ChatTitles>(getInitialChatTitles);
   const [editingChatId, setEditingChatId] = useState<number | null>(null);
   const [chatTitleDraft, setChatTitleDraft] = useState('');
@@ -223,6 +232,7 @@ const Chat = () => {
   const { processMessage, isProcessing: isProcessingFiles, error: fileError } = useFileContext();
   const routeChatId = chatId ? parseInt(chatId, 10) : null;
   const selectedChatId = routeChatId ?? state_chat_id;
+  const [creationMode, setCreationMode] = useState<'text' | 'image' | 'video'>('text');
   const {
     settings: memorySettings,
     folders,
@@ -299,6 +309,9 @@ const Chat = () => {
 
   useLayoutEffect(() => {
     historyGeneration.current += 1;
+    loadedHistoryChat.current = undefined;
+    setHistoryPrivacy(undefined);
+    setMissingSearchMessage(false);
     historyRequestPending.current = false;
     setIsLoadingHistory(false);
     setHistoryLoadFailed(false);
@@ -322,6 +335,7 @@ const Chat = () => {
       const data = await res.json();
       if (generation !== historyGeneration.current) return;
       const newMessages = data.chat_history.map((h: any) => ({
+        turn_id: h.turn_id,
         run_id: h.run_id,
         user: h.user,
         ai: h.ai,
@@ -354,6 +368,13 @@ const Chat = () => {
       });
 
       const total = data.total_messages || 0;
+      setHistoryPrivacy(previous => ({
+        chatId: currentChatId,
+        localOnly: data.local_only_taint === true
+          || (previous?.chatId === currentChatId && previous.localOnly),
+      }));
+      loadedHistoryChat.current = currentChatId;
+      firstLoadedTurn.current = Math.max(0, total - pageNum * PAGE_SIZE);
       setPage(pageNum);
       setHistoryLoadFailed(false);
       setHasMore(!(newMessages.length < PAGE_SIZE || (pageNum * PAGE_SIZE >= total)));
@@ -512,12 +533,28 @@ const Chat = () => {
     ]);
   }, [completedTurn, refreshChatSessions, refreshFolders, routeChatId, state_chat_id]);
 
-  const submitDisabled = isSteering
-    || (isLoading && (!activeTurn?.run_id || activeTurn.status === 'cancelling'))
-    || isProcessingFiles || isMemoryLoading || localRuntimeBlocking;
+  const waitingForHistory = Boolean(chatId && historyPrivacy?.chatId !== chatId);
+  const sideDisabled = Boolean(userSettingsLoading || localRuntimeBlocking || waitingForHistory);
+  const side = useSideConversation({
+    chatId, assignedId: state_chat_id, disabled: sideDisabled, userSettings,
+    localOnly: historyPrivacy?.localOnly || activePrivacyMode === 'local_only'
+      || userSettings?.default_agent_type !== 'online',
+  });
+  const command = sideCommand(userInput);
+  const submitDisabled = command
+    ? localRuntimeBlocking
+    : isSteering || (isLoading && (!activeTurn?.run_id || activeTurn.status === 'cancelling'))
+      || isProcessingFiles || isMemoryLoading || localRuntimeBlocking;
 
   const handleSubmit = async (message: string) => {
     if (message.trim() && !submitDisabled) {
+      const requestedSide = sideCommand(message);
+      if (requestedSide) {
+        if (sideDisabled || requestedSide.question.length > 20000) return;
+        side.open(displayedHistory, requestedSide.question);
+        if (!side.busy || !requestedSide.question) setUserInput('');
+        return;
+      }
       jumpToLatest();
       if (isLoading) {
         if (await steerRun(message)) {
@@ -539,7 +576,7 @@ const Chat = () => {
     }
   };
 
-  const setDrawerState = (nextState: ChatDrawerState) => {
+  const setDrawerState = useCallback((nextState: ChatDrawerState) => {
     setChatDrawerState(nextState);
     window.localStorage.setItem(CHAT_DRAWER_STORAGE_KEY, nextState);
     if (nextState === 'minimized') {
@@ -548,9 +585,27 @@ const Chat = () => {
       setChatTitleError('');
       setOpenChatMenuId(null);
     }
-  };
+  }, []);
+
+  const openSource = useCallback((target: MessageMatch) => {
+    setMissingSearchMessage(false);
+    setSearchTarget(target);
+    setDrawerState('minimized');
+    if (String(target.chat_id) !== chatId) {
+      navigate(`/chat/${target.chat_id}`);
+    } else if (target.turn_id !== undefined) {
+      // Supersede any older page in flight. Live completions only get their
+      // persisted turn IDs on a fresh history read.
+      historyGeneration.current += 1;
+      historyRequestPending.current = false;
+      loadedHistoryChat.current = undefined;
+      setHistoryLoadFailed(false);
+      void fetchHistory(1, chatId);
+    }
+  }, [chatId, fetchHistory, navigate, setDrawerState]);
 
   const handleNewChat = () => {
+    side.close();
     jumpToLatest();
     const newChatScope: MemoryScope = folderFilter === 'all'
       ? { kind: 'public' }
@@ -768,6 +823,41 @@ const Chat = () => {
     }
   }, [chatContainerRef, displayedHistory, isLoading]);
 
+  useEffect(() => {
+    if (!searchTarget) return;
+    if (String(searchTarget.chat_id) !== chatId || historyLoadFailed) {
+      setSearchTarget(null);
+      return;
+    }
+    if (loadedHistoryChat.current !== chatId || !chatHistory || isLoadingHistory) return;
+    const offset = searchTarget.turn_index - firstLoadedTurn.current;
+    if (offset < 0 && hasMore) {
+      void fetchHistory(page + 1, chatId);
+      return;
+    }
+    // A chat may have changed between resolving a citation and loading its page.
+    const pair = chatHistory.chatHistory[offset];
+    if (searchTarget.turn_id !== undefined && (
+      (searchTarget.turn_id && pair?.turn_id !== searchTarget.turn_id)
+      || !pair?.[searchTarget.role]?.includes(searchTarget.snippet.replace(/^…|…$/g, ''))
+    )) {
+      setMissingSearchMessage(true);
+      setSearchTarget(null);
+      return;
+    }
+    const turn = chatContainerRef.current?.querySelectorAll('.chat-turn')[offset];
+    const message = turn?.querySelector<HTMLElement>(`.chat-message-${searchTarget.role}`);
+    if (message) {
+      followLatestRef.current = false;
+      message.tabIndex = -1;
+      message.focus({ preventScroll: true });
+      message.scrollIntoView({ block: 'center' });
+    } else {
+      setMissingSearchMessage(true);
+    }
+    setSearchTarget(null);
+  }, [chatId, chatContainerRef, chatHistory, fetchHistory, hasMore, historyLoadFailed, isLoadingHistory, page, searchTarget]);
+
   const handleToolApproval = useCallback(async (
     runId: string,
     callId: string,
@@ -793,6 +883,57 @@ const Chat = () => {
     }
   }, []);
 
+  const activeWorkspaceChatId = routeChatId ?? state_chat_id ?? null;
+  const {
+    workspaceRoot,
+    workspaceFiles,
+    changeWorkspaceRoot: handleWorkspaceRootChange,
+    searchWorkspaceFiles,
+    refreshWorkspaceFiles,
+  } = useChatWorkspace(activeWorkspaceChatId);
+
+  const lastWorkspaceRefreshRunRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (isLoading || !workspaceRoot || displayedHistory.length === 0) return;
+    const lastTurn = displayedHistory[displayedHistory.length - 1];
+    const runKey = lastTurn?.run_id ?? null;
+    if (!runKey || lastWorkspaceRefreshRunRef.current === runKey) return;
+    const mutatedWorkspace = (lastTurn.tool_calls ?? []).some(
+      (call) =>
+        call.status === 'succeeded'
+        && (call.name === 'workspace.write_file' || call.name === 'workspace.edit_file'),
+    );
+    if (mutatedWorkspace) {
+      lastWorkspaceRefreshRunRef.current = runKey;
+      refreshWorkspaceFiles();
+    }
+  }, [displayedHistory, isLoading, refreshWorkspaceFiles, workspaceRoot]);
+
+  const handleRevertToolCall = useCallback(async (
+    runId: string,
+    callId: string,
+    force = false,
+  ) => {
+    const response = await fetch(`/agent/runs/${encodeURIComponent(runId)}/revert`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ call_id: callId, force }),
+    });
+    if (!response.ok) {
+      let detail = `Revert failed (${response.status})`;
+      try {
+        const body = await response.json();
+        if (typeof body?.detail === 'string') detail = body.detail;
+      } catch {
+        // Use fallback status text.
+      }
+      const error = new Error(detail);
+      if (response.status === 409) error.name = 'RevertConflict';
+      throw error;
+    }
+    refreshWorkspaceFiles();
+  }, [refreshWorkspaceFiles]);
+
   return (
     <div className={`ChatContainer chat-drawer-${chatDrawerState}${hasChatScrollbar ? ' chat-scrollbar-visible' : ''}`}>
       {failureKey && dismissedFailure !== failureKey && modelFailureStatus && (
@@ -809,8 +950,11 @@ const Chat = () => {
             <div className="chat-history-scroll" ref={chatContainerRef} role="region" aria-label="Conversation history">
               <ChatTextArea
                 chatHistory={displayedHistory}
+                chatId={selectedChatId}
+                onOpenSource={openSource}
                 isLoading={isLoading}
                 onToolApproval={handleToolApproval}
+                onRevertToolCall={handleRevertToolCall}
               />
             </div>
             {showJumpToLatest && chatDrawerState !== 'expanded' && (
@@ -907,6 +1051,7 @@ const Chat = () => {
                         value={chatSearch}
                         onChange={(event) => setChatSearch(event.target.value)}
                         placeholder="Search chats"
+                        maxLength={200}
                         autoFocus
                       />
                     </label>
@@ -1039,12 +1184,15 @@ const Chat = () => {
                     )}
 
                     <MemoryExplorer
+                      onOpenSource={openSource}
                       scope={selectedFolder ? 'folder' : 'user'}
                       folderId={selectedFolder?.folder_id ?? null}
                     />
 
+                    {searchQuery && <ChatMessageSearch key={JSON.stringify([chatSearch.trim(), folderFilter])}
+                      query={chatSearch.trim()} folder={folderFilter} titles={chatTitles} onOpen={openSource} />}
                     <div className="chat-drawer-section-title">
-                      <span>Recent chats</span>
+                      <span>{searchQuery ? 'Matching chat titles' : 'Recent chats'}</span>
                     </div>
 
                     {filteredChatSessionLinks.length > 0 ? (
@@ -1185,7 +1333,47 @@ const Chat = () => {
             </div>
           </aside>
 
+          {missingSearchMessage && <p role="status">The matching message is no longer available.</p>}
+          {chatDrawerState === 'minimized' && side.panel}
           <div className="chat-composer-dock" aria-hidden={chatDrawerState === 'expanded'}>
+            <div className="media-actions creation-mode" role="group" aria-label="Create">
+              {(['text', 'image', 'video'] as const).map(mode => (
+                <button
+                  key={mode}
+                  type="button"
+                  disabled={isLoading && mode !== 'text'}
+                  aria-pressed={creationMode === mode}
+                  onClick={() => setCreationMode(mode)}
+                >
+                  {mode[0].toUpperCase() + mode.slice(1)}
+                </button>
+              ))}
+              <button
+                type="button"
+                ref={side.trigger}
+                aria-expanded={side.isOpen}
+                title="Ask a temporary question (/btw)"
+                disabled={sideDisabled}
+                onClick={() => side.open(displayedHistory)}
+              >
+                Side chat
+              </button>
+              <NavLink to="/media">Gallery</NavLink>
+            </div>
+            {creationMode !== 'text' ? (
+              <MediaComposer
+                key={creationMode + selectedChatId}
+                kind={creationMode}
+                defaults={userSettings}
+                chatId={selectedChatId ?? null}
+                done={id => {
+                  setCreationMode('text');
+                  void refreshChatSessions();
+                  if (chatId === String(id)) void fetchHistory(1, String(id));
+                  else navigate('/chat/' + id);
+                }}
+              />
+            ) : <>
             {userSettings?.default_agent_type === 'local' && localArtifactsError && (
               <div className="notice notice-error chat-runtime-notice" role="alert">
                 <strong>Models unavailable</strong>
@@ -1254,7 +1442,7 @@ const Chat = () => {
                 placeholder={isLoading ? 'Add instructions for the agent...' : localModelPlaceholder}
                 modelLoading={userSettings?.default_agent_type === 'local' && localRuntimeLoading}
                 onShowModelError={runtimeFailed ? () => setDismissedFailure(null) : undefined}
-                submitLabel={isLoading ? 'Add instructions' : 'Send'}
+                submitLabel={command ? 'Ask in side chat' : isLoading ? 'Add instructions' : 'Send'}
                 handleKeyDown={handleKeyDown}
                 rows={3}
                 sessionId={routeChatId ?? state_chat_id ?? 1}
@@ -1263,6 +1451,10 @@ const Chat = () => {
                 voiceAgentSettings={userSettings}
                 memorySettings={memorySettings}
                 enableVoice={!isLoading}
+                workspaceRoot={workspaceRoot}
+                onWorkspaceRootChange={handleWorkspaceRootChange}
+                workspaceFiles={workspaceFiles}
+                onWorkspaceFileQuery={workspaceRoot ? searchWorkspaceFiles : undefined}
                 secondaryAction={isLoading && (
                   <button
                     className="button chat-stop-button"
@@ -1279,6 +1471,27 @@ const Chat = () => {
                   </button>
                 )}
               />
+              {waitingForHistory && chatId && historyLoadFailed && (
+                <p role="alert">
+                  Side chat needs this chat’s history.
+                  <button type="button" className="button button-small button-secondary"
+                    disabled={isLoadingHistory} onClick={() => void fetchHistory(1, chatId)}>
+                    Retry history
+                  </button>
+                </p>
+              )}
+              {command && waitingForHistory && !historyLoadFailed && (
+                <p role="status">Loading chat history. Send your side question when it’s ready.</p>
+              )}
+              {command && userSettingsLoading && !waitingForHistory && (
+                <p role="status">Loading settings. Send your side question when they’re ready.</p>
+              )}
+              {command && command.question.length > 20000 && (
+                <p role="alert">Shorten the side question to 20,000 characters.</p>
+              )}
+              {command?.question && side.busy && (
+                <p role="status">Wait for the side reply or stop it before asking again.</p>
+              )}
               {steeringError && <p role="alert">{steeringError}</p>}
               {steeringStatus && <p role="status">{steeringStatus}</p>}
             </div>
@@ -1292,6 +1505,7 @@ const Chat = () => {
             {isProcessingFiles && (
               <p className="input-help">Processing file references...</p>
             )}
+            </>}
           </div>
         </div>
       </section>
