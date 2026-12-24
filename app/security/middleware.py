@@ -4,6 +4,7 @@ import re
 from collections.abc import Collection
 
 from fastapi import HTTPException, status
+from starlette.datastructures import MutableHeaders
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -62,6 +63,9 @@ class OperatorAuthenticationMiddleware:
             await self.app(scope, receive, send)
             return
 
+        if scope["type"] == "http" and scope["path"].startswith("/api/v1/internal/memory-sync/"):
+            send = _no_store(send)
+
         try:
             principal = authenticate_operator(HTTPConnection(scope))
             if principal.is_chat_scoped and principal.scoped_chat_id is not None:
@@ -86,6 +90,15 @@ class OperatorAuthenticationMiddleware:
             return
 
         await self.app(scope, receive, send)
+
+
+def _no_store(send: Send) -> Send:
+    async def send_response(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+        await send(message)
+
+    return send_response
 
 
 async def _close_websocket(send: Send, error: HTTPException) -> None:

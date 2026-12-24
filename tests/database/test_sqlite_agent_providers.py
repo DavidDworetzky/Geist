@@ -186,17 +186,13 @@ def test_agent_provider_common_operations_persist_with_sqlite(
             f"{provider_name} initialized",
             f"{provider_name} task",
         ]
-        assert json.loads(persisted_agent.execution_context) == [
-            f"{provider_name} execution"
-        ]
+        assert json.loads(persisted_agent.execution_context) == [f"{provider_name} execution"]
 
     history = get_chat_history(completion.chat_id)
-    assert history.chat_history == [
-        {
-            "user": "provider persistence",
-            "ai": expected_reply,
-        }
-    ]
+    [turn] = history.chat_history
+    assert turn["user"] == "provider persistence"
+    assert turn["ai"] == expected_reply
+    assert turn["turn_id"] and turn["timestamp"]
 
     agent.phase_in()
     assert context.subprocess_id is None

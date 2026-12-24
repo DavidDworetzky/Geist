@@ -22,6 +22,17 @@ class RecordingLocalAgent:
         self.events.append(("stop", self.artifact_id))
 
 
+def test_shared_render_prevents_loading_a_new_text_model(monkeypatch):
+    monkeypatch.setattr(geist_main, "agent_cache", {kind: None for kind in AgentType})
+    monkeypatch.setattr(
+        geist_main, "_get_local_agent_factory_config", lambda: _factory_config("new")
+    )
+    monkeypatch.setattr(geist_main.media, "_rendering", True)
+    monkeypatch.setattr(geist_main.media, "_share_text", True)
+    with pytest.raises(geist_main.media.MediaBusyError):
+        geist_main.get_or_create_agent(AgentType.LOCALAGENT)
+
+
 def test_failed_cache_initialization_preserves_memory_error_code(monkeypatch):
     statuses = ModelLoadStatusRegistry()
     monkeypatch.setattr(geist_main, "model_load_status_registry", statuses)

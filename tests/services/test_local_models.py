@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.services import local_models
 from app.services.local_models import (
     CURATED_LOCAL_ARTIFACTS,
     DOWNLOAD_DISK_RESERVE_BYTES,
@@ -20,6 +21,7 @@ from app.services.local_models import (
     LocalModelArtifact,
     LocalModelComponent,
     LocalModelManager,
+    LocalModelShard,
     default_model_home,
     local_artifact_supported,
 )
@@ -1149,3 +1151,416 @@ def test_snapshot_downloader_prefers_credential_store_token_over_env(
     )
 
     assert captured["token"] == "vault-token"
+
+
+def _sharded_artifact(shard1: bytes, shard2: bytes, **overrides) -> LocalModelArtifact:
+    shards = (
+        LocalModelShard(
+            filename="test-model-00001-of-00002.gguf",
+            size_bytes=len(shard1),
+            sha256=hashlib.sha256(shard1).hexdigest(),
+        ),
+        LocalModelShard(
+            filename="test-model-00002-of-00002.gguf",
+            size_bytes=len(shard2),
+            sha256=hashlib.sha256(shard2).hexdigest(),
+        ),
+    )
+    values = {
+        "id": "test-sharded-gguf",
+        "model_id": "test/sharded-model",
+        "display_name": "Test Sharded GGUF",
+        "format": "gguf",
+        "backend": "llama_server",
+        "filename": shards[0].filename,
+        "repo_id": "test/sharded-model-gguf",
+        "revision": "b" * 40,
+        "sha256": shards[0].sha256,
+        "size_bytes": len(shard1) + len(shard2),
+        "quantization": "Q2_K",
+        "shards": shards,
+    }
+    values.update(overrides)
+    return LocalModelArtifact(**values)
+
+
+def test_deepseek_v41_flash_1214_uses_pinned_sharded_gguf_artifact(tmp_path: Path):
+    artifacts = [
+        item
+        for item in CURATED_LOCAL_ARTIFACTS
+        if item.model_id == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    ]
+
+    assert [item.backend for item in artifacts] == ["llama_server"]
+    gguf = artifacts[0]
+    assert gguf.id == "deepseek-v4.1-flash-1214-q2-k-gguf"
+    assert gguf.format == "gguf"
+    assert gguf.repo_id == "ggml-org/DeepSeek-V4.1-Flash-1214-GGUF"
+    assert gguf.revision == "82dd7161eb985b16fb3035f434a359398c3888fa"
+    assert gguf.filename == "DeepSeek-V4.1-Flash-1214-Q2_K-00001-of-00006.gguf"
+    assert gguf.quantization == "Q2_K"
+    assert gguf.license == "MIT"
+    assert gguf.supports_tool_calling is True
+    assert len(gguf.shards) == 6
+    assert gguf.shards[0].filename == gguf.filename
+    assert gguf.shards[0].sha256 == gguf.sha256
+    assert sum(shard.size_bytes for shard in gguf.shards) == gguf.size_bytes == 334_819_290_272
+
+    runtime = tmp_path / "runtime"
+    server = runtime / "cpu" / "llama-server"
+    server.parent.mkdir(parents=True)
+    server.write_bytes(b"binary")
+    server.chmod(0o755)
+    assert (
+        local_artifact_supported(
+            gguf,
+            system="Linux",
+            machine="x86_64",
+            environment={
+                "GEIST_LLAMA_RUNTIME_ROOT": str(runtime),
+                "GEIST_LLAMA_ACCELERATION": "cpu",
+            },
+        )
+        is True
+    )
+    assert local_artifact_supported(gguf, system="Darwin", machine="arm64") is False
+
+
+def test_sharded_gguf_download_verify_and_remove(tmp_path: Path, managers):
+    shard1 = b"GGUF" + b"shard-one-payload"
+    shard2 = b"GGUF" + b"shard-two-payload-extended"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    def downloader(_artifact: LocalModelArtifact, dest: Path, progress) -> None:
+        (dest / artifact.shards[0].filename).write_bytes(shard1)
+        progress(len(shard1), artifact.size_bytes)
+        (dest / artifact.shards[1].filename).write_bytes(shard2)
+        progress(len(shard1) + len(shard2), artifact.size_bytes)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        downloader=downloader,
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    installed_path = manager.download_artifact(artifact.id)
+    assert installed_path.name == artifact.shards[0].filename
+    assert installed_path.is_file()
+    assert (installed_path.parent / artifact.shards[1].filename).is_file()
+
+    status = manager.status(artifact.id)
+    assert status["status"] == "installed"
+    assert status["bytes_downloaded"] == len(shard1) + len(shard2)
+    assert status["total_bytes"] == len(shard1) + len(shard2)
+    assert status["path"] == str(installed_path)
+
+    resolved_artifact, resolved_path = manager.require_installed(artifact.model_id)
+    assert resolved_artifact.id == artifact.id
+    assert resolved_path == installed_path
+
+    # Reopening a fresh manager discovers all shards and reports combined size.
+    reloaded = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(reloaded)
+    reloaded_status = reloaded.status(artifact.id)
+    assert reloaded_status["status"] == "installed"
+    assert reloaded_status["bytes_downloaded"] == len(shard1) + len(shard2)
+
+    removed = reloaded.remove_artifact(artifact.id)
+    assert removed["status"] == "not_installed"
+    assert not installed_path.exists()
+    assert not (installed_path.parent / artifact.shards[1].filename).exists()
+
+
+def test_sharded_gguf_rejects_corrupt_or_missing_sibling_shard(tmp_path: Path, managers):
+    shard1 = b"GGUF" + b"shard-one"
+    shard2 = b"GGUF" + b"shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    def bad_downloader(_artifact: LocalModelArtifact, dest: Path, _progress) -> None:
+        (dest / artifact.shards[0].filename).write_bytes(shard1)
+        (dest / artifact.shards[1].filename).write_bytes(b"GGUF" + b"corrupted")
+
+    bad_manager = LocalModelManager(
+        tmp_path / "bad",
+        artifacts=(artifact,),
+        downloader=bad_downloader,
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(bad_manager)
+    with pytest.raises(ValueError, match="SHA-256"):
+        bad_manager.download_artifact(artifact.id)
+    assert bad_manager.status(artifact.id)["status"] == "failed"
+
+    def good_downloader(_artifact: LocalModelArtifact, dest: Path, _progress) -> None:
+        (dest / artifact.shards[0].filename).write_bytes(shard1)
+        (dest / artifact.shards[1].filename).write_bytes(shard2)
+
+    good_manager = LocalModelManager(
+        tmp_path / "good",
+        artifacts=(artifact,),
+        downloader=good_downloader,
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(good_manager)
+    installed_path = good_manager.download_artifact(artifact.id)
+    sibling = installed_path.parent / artifact.shards[1].filename
+    sibling.unlink()
+
+    assert good_manager.status(artifact.id)["status"] == "not_installed"
+    with pytest.raises(RuntimeError, match="not installed"):
+        good_manager.require_installed(artifact.id)
+
+
+def test_sharded_gguf_resumes_skipping_verified_shards(tmp_path: Path, managers, monkeypatch):
+    shard1 = b"GGUF" + b"already-present-shard-1"
+    shard2 = b"GGUF" + b"remaining-shard-2"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    staging = manager._partial_path(artifact)
+    staging.mkdir(parents=True, exist_ok=True)
+    (staging / artifact.shards[0].filename).write_bytes(shard1)
+
+    fetched: list[str] = []
+
+    def fake_hf_download(
+        shard_artifact: LocalModelArtifact,
+        destination: Path,
+        progress,
+    ) -> None:
+        fetched.append(shard_artifact.filename)
+        assert shard_artifact.filename == artifact.shards[1].filename
+        destination.write_bytes(shard2)
+        progress(len(shard2), len(shard2))
+
+    monkeypatch.setattr(manager, "_download_hugging_face_artifact", fake_hf_download)
+
+    installed_path = manager.download_artifact(artifact.id)
+    assert fetched == [artifact.shards[1].filename]
+    assert installed_path.read_bytes() == shard1
+    assert (installed_path.parent / artifact.shards[1].filename).read_bytes() == shard2
+    assert manager.status(artifact.id)["status"] == "installed"
+
+
+def test_sharded_gguf_partial_install_does_not_hash_on_status(tmp_path: Path, managers, monkeypatch):
+    shard1 = b"GGUF" + b"partial-shard-one"
+    shard2 = b"GGUF" + b"missing-shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    target = manager._artifact_path(artifact)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(shard1)
+
+    def fail_if_hashed(_path: Path) -> str:
+        raise AssertionError("SHA-256 should not run when a sibling shard is missing")
+
+    monkeypatch.setattr("app.services.local_models._sha256_file", fail_if_hashed)
+
+    assert manager.status(artifact.id)["status"] == "not_installed"
+    assert manager.list_artifacts()[0]["status"] == "not_installed"
+
+
+def test_sharded_gguf_failed_promotion_preserves_verified_shards_for_retry(
+    tmp_path: Path, managers, monkeypatch
+):
+    shard1 = b"GGUF" + b"verified-shard-one"
+    shard2 = b"GGUF" + b"verified-shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    fetched: list[str] = []
+
+    def fake_hf_download(
+        shard_artifact: LocalModelArtifact,
+        destination: Path,
+        progress,
+    ) -> None:
+        fetched.append(shard_artifact.filename)
+        payload = shard1 if shard_artifact.filename == artifact.shards[0].filename else shard2
+        destination.write_bytes(payload)
+        progress(len(payload), len(payload))
+
+    monkeypatch.setattr(manager, "_download_hugging_face_artifact", fake_hf_download)
+
+    real_replace = os.replace
+    fail_once = {"remaining": True}
+
+    def flaky_replace(src, dst):
+        if fail_once["remaining"] and Path(dst) == manager._artifact_path(artifact).parent:
+            fail_once["remaining"] = False
+            raise OSError("Simulated transient promotion failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("app.services.local_models.os.replace", flaky_replace)
+
+    with pytest.raises(OSError, match="Simulated transient promotion failure"):
+        manager.download_artifact(artifact.id)
+    assert manager.status(artifact.id)["status"] == "failed"
+    assert not manager._artifact_path(artifact).exists()
+
+    installed_path = manager.download_artifact(artifact.id)
+    assert fetched == [artifact.shards[0].filename, artifact.shards[1].filename]
+    assert installed_path.read_bytes() == shard1
+    assert (installed_path.parent / artifact.shards[1].filename).read_bytes() == shard2
+    assert manager.status(artifact.id)["status"] == "installed"
+
+
+def test_sharded_gguf_reconciliation_avoids_hashing_under_lock_while_require_verifies(
+    tmp_path: Path, managers, monkeypatch
+):
+    shard1 = b"GGUF" + b"good-shard-one!!"
+    shard2 = b"GGUF" + b"good-shard-two!!"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    target = manager._artifact_path(artifact)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(shard1)
+    # Same length and valid GGUF header, but corrupted payload bytes.
+    (target.parent / artifact.shards[1].filename).write_bytes(b"GGUF" + b"bad!-shard-two!!")
+
+    hash_calls: list[Path] = []
+    real_sha256 = local_models._sha256_file
+
+    def counting_sha256(path: Path) -> str:
+        hash_calls.append(path)
+        return real_sha256(path)
+
+    monkeypatch.setattr("app.services.local_models._sha256_file", counting_sha256)
+
+    assert manager.status(artifact.id)["status"] == "installed"
+    assert hash_calls == []
+
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        manager.require_installed(artifact.id)
+    assert len(hash_calls) == 2
+
+
+def test_sharded_gguf_resume_caches_shard_hashes_and_keeps_progress_monotonic(
+    tmp_path: Path, managers, monkeypatch
+):
+    shard1 = b"GGUF" + b"cached-shard-one"
+    shard2 = b"GGUF" + b"partial-shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    staging = manager._partial_path(artifact)
+    staging.mkdir(parents=True, exist_ok=True)
+    shard1_partial = staging / artifact.shards[0].filename
+    shard2_partial = staging / artifact.shards[1].filename
+    shard1_partial.write_bytes(shard1)
+    shard2_partial.write_bytes(shard2[:8])
+
+    hash_counts: dict[str, int] = {}
+    real_sha256 = local_models._sha256_file
+
+    def counting_sha256(path: Path) -> str:
+        hash_counts[path.name] = hash_counts.get(path.name, 0) + 1
+        return real_sha256(path)
+
+    monkeypatch.setattr("app.services.local_models._sha256_file", counting_sha256)
+
+    progress_history: list[int] = []
+    orig_save = manager._save_index_locked
+
+    def capture_save() -> None:
+        state = manager._states.get(artifact.id)
+        if state and state.get("status") == "downloading":
+            progress_history.append(int(state["bytes_downloaded"]))
+        orig_save()
+
+    monkeypatch.setattr(manager, "_save_index_locked", capture_save)
+
+    attempts = {"count": 0}
+
+    def fake_hf_download(
+        shard_artifact: LocalModelArtifact,
+        destination: Path,
+        progress,
+    ) -> None:
+        assert shard_artifact.filename == artifact.shards[1].filename
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            progress(8, len(shard2))
+            raise RuntimeError("transient network drop")
+        destination.write_bytes(shard2)
+        progress(len(shard2), len(shard2))
+
+    monkeypatch.setattr(manager, "_download_hugging_face_artifact", fake_hf_download)
+
+    with pytest.raises(RuntimeError, match="transient network drop"):
+        manager.download_artifact(artifact.id)
+    assert hash_counts == {artifact.shards[0].filename: 1}
+    assert progress_history == sorted(progress_history)
+    assert min(progress_history) >= len(shard1) + 8
+
+    progress_history.clear()
+    installed_path = manager.download_artifact(artifact.id)
+    assert installed_path.read_bytes() == shard1
+    assert hash_counts[artifact.shards[0].filename] == 1
+    assert hash_counts[artifact.shards[1].filename] == 1
+    assert progress_history == sorted(progress_history)
+
+
+def test_sharded_gguf_custom_downloader_retains_verified_shards_on_corrupt_sibling(
+    tmp_path: Path, managers
+):
+    shard1 = b"GGUF" + b"good-custom-shard1"
+    shard2 = b"GGUF" + b"good-custom-shard2"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    def bad_second_shard(_artifact: LocalModelArtifact, dest: Path, _progress) -> None:
+        (dest / artifact.shards[0].filename).write_bytes(shard1)
+        (dest / artifact.shards[1].filename).write_bytes(b"GGUF" + b"bad!-custom-shard2")
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        downloader=bad_second_shard,
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        manager.download_artifact(artifact.id)
+
+    staging = manager._partial_path(artifact)
+    assert (staging / artifact.shards[0].filename).read_bytes() == shard1
+    assert not (staging / artifact.shards[1].filename).exists()
