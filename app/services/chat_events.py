@@ -100,13 +100,20 @@ class ChatEventBroker:
         self._idle_ttl_seconds = max(0.0, float(idle_ttl_seconds))
         self._max_channels = max(1, int(max_channels))
 
-    def _prune_idle_channels_unlocked(self, now: float) -> int:
+    def _prune_idle_channels_unlocked(
+        self,
+        now: float,
+        *,
+        keep_chat_id: int | None = None,
+    ) -> int:
         evicted = 0
         if self._idle_ttl_seconds > 0:
             expired = [
                 chat_id
                 for chat_id, channel in self._channels.items()
-                if not channel.subscribers and (now - channel.last_activity) >= self._idle_ttl_seconds
+                if chat_id != keep_chat_id
+                and not channel.subscribers
+                and (now - channel.last_activity) >= self._idle_ttl_seconds
             ]
             for chat_id in expired:
                 self._channels.pop(chat_id, None)
@@ -116,7 +123,7 @@ class ChatEventBroker:
                 (
                     (channel.last_activity, chat_id)
                     for chat_id, channel in self._channels.items()
-                    if not channel.subscribers
+                    if chat_id != keep_chat_id and not channel.subscribers
                 ),
             )
             excess = len(self._channels) - self._max_channels
@@ -133,13 +140,13 @@ class ChatEventBroker:
 
     def _channel(self, chat_id: int, *, now: float | None = None) -> _ChatChannel:
         current = time.monotonic() if now is None else now
-        self._prune_idle_channels_unlocked(current)
         channel = self._channels.get(chat_id)
         if channel is None:
             channel = _ChatChannel(chat_id, current)
             self._channels[chat_id] = channel
         else:
             channel.last_activity = current
+        self._prune_idle_channels_unlocked(current, keep_chat_id=chat_id)
         return channel
 
     def _prune_typing(self, channel: _ChatChannel, now: float) -> None:
