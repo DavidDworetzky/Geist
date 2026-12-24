@@ -4,6 +4,7 @@ import re
 from collections.abc import Collection
 
 from fastapi import HTTPException, status
+from starlette.datastructures import MutableHeaders
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -11,10 +12,15 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.security.operator import authenticate_operator
 
 
-_RUN_INSTRUCTIONS_PATH_PATTERN = re.compile(r"^/agent/runs/[^/]+/instructions$")
+_RUN_INSTRUCTIONS_PATH_PATTERN = re.compile(r"^/agent/runs/([^/]+)/instructions$")
 
 
-def _is_path_allowed_for_chat_scoped_principal(path: str, scoped_chat_id: int) -> bool:
+def _is_path_allowed_for_chat_scoped_principal(
+    path: str,
+    scoped_chat_id: int,
+    *,
+    workspace_id: int | None = None,
+) -> bool:
     """Enforce the fail-closed route ceiling for chat-scoped collaborator tokens."""
     chat_prefix = f"/api/v1/chats/{scoped_chat_id}"
     if path == chat_prefix or path.startswith(f"{chat_prefix}/"):
@@ -22,10 +28,18 @@ def _is_path_allowed_for_chat_scoped_principal(path: str, scoped_chat_id: int) -
     if path in {
         f"/agent/chat_history/{scoped_chat_id}",
         f"/agent/chat_history/{scoped_chat_id}/paginated",
-        f"/agent/complete_text_stream/{scoped_chat_id}",
     }:
         return True
-    return bool(_RUN_INSTRUCTIONS_PATH_PATTERN.match(path))
+    run_match = _RUN_INSTRUCTIONS_PATH_PATTERN.match(path)
+    if run_match and workspace_id is not None:
+        from app import main as main_module
+
+        run_chat_id = main_module.run_controls.chat_id_for_run(
+            run_match.group(1),
+            workspace_id=workspace_id,
+        )
+        return run_chat_id is not None and int(run_chat_id) == int(scoped_chat_id)
+    return False
 
 
 DEFAULT_OPERATOR_AUTH_EXEMPT_PATHS = frozenset(
@@ -62,12 +76,17 @@ class OperatorAuthenticationMiddleware:
             await self.app(scope, receive, send)
             return
 
+        if scope["type"] == "http" and scope["path"].startswith("/api/v1/internal/memory-sync/"):
+            send = _no_store(send)
+
         try:
             principal = authenticate_operator(HTTPConnection(scope))
             if principal.is_chat_scoped and principal.scoped_chat_id is not None:
                 path = str(scope.get("path") or "")
                 if not _is_path_allowed_for_chat_scoped_principal(
-                    path, principal.scoped_chat_id
+                    path,
+                    principal.scoped_chat_id,
+                    workspace_id=principal.workspace_id,
                 ):
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
@@ -86,6 +105,15 @@ class OperatorAuthenticationMiddleware:
             return
 
         await self.app(scope, receive, send)
+
+
+def _no_store(send: Send) -> Send:
+    async def send_response(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+        await send(message)
+
+    return send_response
 
 
 async def _close_websocket(send: Send, error: HTTPException) -> None:

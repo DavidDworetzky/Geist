@@ -1,31 +1,50 @@
 import json
 import logging
 import threading
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy.orm import Session
 
 from app.models.database.database import Base, SessionLocal
 from app.models.database.encrypted_types import EncryptedString
 
 
+class _ChatWriteLock:
+    """Weak-referenceable lock wrapper so per-chat locks are garbage collected when idle."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
 # Create logger for this module
 logger = logging.getLogger(__name__)
 _CHAT_WRITE_LOCKS_GUARD = threading.Lock()
-_CHAT_WRITE_LOCKS: dict[int, threading.Lock] = {}
+_CHAT_WRITE_LOCKS: weakref.WeakValueDictionary[int, _ChatWriteLock] = weakref.WeakValueDictionary()
 
 
-def _chat_write_lock(session_id: int | None) -> threading.Lock:
-    """Return a per-chat lock so concurrent turns serialize history writes safely."""
-    key = int(session_id) if session_id is not None else -1
+@contextmanager
+def _chat_write_lock(session_id: int | None) -> Iterator[None]:
+    """Serialize in-process history writes for an existing chat without leaking locks."""
+    if session_id is None:
+        yield
+        return
+    key = int(session_id)
     with _CHAT_WRITE_LOCKS_GUARD:
-        lock = _CHAT_WRITE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _CHAT_WRITE_LOCKS[key] = lock
-        return lock
+        entry = _CHAT_WRITE_LOCKS.get(key)
+        if entry is None:
+            entry = _ChatWriteLock()
+            _CHAT_WRITE_LOCKS[key] = entry
+    with entry.lock:
+        yield
 
 
 class ChatSession(Base):
@@ -74,7 +93,7 @@ class ChatHistory(list):
         if isinstance(self.chat_history, str):
             self.chat_history = json.loads(self.chat_history)
         self.extend(self.chat_history)
-        self.total_messages = len(self)
+        self.total_messages = max(self.total_messages, len(self))
 
     def append(self, item: Any) -> None:
         """
@@ -115,6 +134,22 @@ def _serialize_chat_extension(value: Any) -> Any:
     return value
 
 
+def lock_chat_for_append(session: Session, chat_id: int, *, workspace: int | None = None):
+    """Read the transcript only after acquiring the writer lock until commit."""
+    connection = session.connection()
+    # SQLite ignores SELECT FOR UPDATE. In legacy transaction mode a SELECT
+    # leaves the underlying connection outside a transaction.
+    if (
+        connection.dialect.name == "sqlite"
+        and not connection.connection.driver_connection.in_transaction
+    ):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    query = session.query(ChatSession).filter_by(chat_session_id=chat_id)
+    if workspace is not None:
+        query = query.filter_by(user_id=workspace)
+    return query.with_for_update().populate_existing().first()
+
+
 def update_chat_history(
     new_user_message: str,
     new_ai_message: str | None,
@@ -140,7 +175,7 @@ def update_chat_history(
     with _chat_write_lock(session_id), SessionLocal() as session:
         chat_session = None
         if session_id:
-            chat_session = session.query(ChatSession).filter_by(chat_session_id=session_id).first()
+            chat_session = lock_chat_for_append(session, session_id)
 
         if not session_id or not chat_session:
             from app.services.privacy_policy import get_workspace_privacy_mode
@@ -172,7 +207,12 @@ def update_chat_history(
 
         # Add new message pair. Extra fields are optional so older chat history
         # records and clients that only read user/ai remain compatible.
-        history_entry = {"user": new_user_message, "ai": new_ai_message}
+        history_entry: dict[str, Any] = {
+            "user": new_user_message,
+            "ai": new_ai_message,
+            "turn_id": uuid4().hex,
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
         if instructions:
             history_entry["instructions"] = _serialize_chat_extension(instructions)
         if tool_calls:

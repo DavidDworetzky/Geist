@@ -24,13 +24,21 @@ ToolCallStatus = Literal[
     "failed",
     "cancelled",
 ]
-ToolSideEffect = Literal["read", "external_write", "filesystem_write", "process"]
-ToolIntent = Literal["answer", "sensitive_answer", "action", "image_generation"]
+ToolSideEffect = Literal["read", "write", "external_write", "filesystem_write", "process"]
+ToolIntent = Literal[
+    "answer",
+    "sensitive_answer",
+    "action",
+    "image_generation",
+    "video_generation",
+    "both_generation",
+]
 ToolSemanticTag = Literal[
     "public_retrieval",
     "local_retrieval",
     "action",
     "image_generation",
+    "video_generation",
 ]
 
 # User-configurable approval posture for agentic tool execution.
@@ -182,6 +190,10 @@ class ToolContext:
     actor_name: str | None = None
     shared_chat: bool = False
     disabled_tools: frozenset[str] = frozenset()
+    local_operator: bool = False
+    local_video_library: bool = False
+    video_stacks: dict[str, list[dict[str, Any]] | None] = field(default_factory=dict, repr=False)
+    video_argument_errors: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 class InvocationApproval:

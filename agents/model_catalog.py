@@ -371,6 +371,26 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note="Uses the underlying Qwen architecture and generic runner.",
     ),
     ModelSpec(
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "DeepSeek V4.1 Flash 1214 (Local, GGUF)",
+        "deepseek",
+        backend="llama_server",
+        context_window=1048576,
+        max_output_tokens=393216,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        parameter_count="748B",
+        activated_parameters="16B",
+        performance_note=(
+            "MIT-licensed DeepSeek V4.1 Flash 1214 MoE + Engram checkpoint "
+            "(~748B total, 8B prefill / 16B decode active). Runs text-only locally "
+            "on Linux/Windows x64 via llama.cpp (b11870+, bundled b13368) using "
+            "the curated 6-shard ggml-org Q2_K GGUF (~334.8 GB; workstation-class "
+            "RAM/NVMe required). Published 1214 MLX quantizations use the oMLX "
+            "layout with Engram offload and are not supported by stock mlx-lm 0.32.2."
+        ),
+    ),
+    ModelSpec(
         "x-ai/grok-4.6",
         "Grok 4.6",
         "grok",
@@ -1218,6 +1238,7 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
         "mradermacher/huihui-qwen3.8-27b-abliterated-gguf": (
             "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
         ),
+        "ggml-org/deepseek-v4.1-flash-1214-gguf": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     }
     if value in curated_artifact_repos:
         return get_model_spec(curated_artifact_repos[value])

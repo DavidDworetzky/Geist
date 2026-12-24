@@ -6,7 +6,16 @@ export type ToolCallStatus =
   | 'failed'
   | 'cancelled';
 
+export interface HistoryReference {
+  version?: 'semantic-v1';
+  number: number;
+  chat_id: number;
+  source_id: string;
+}
+
 export interface ToolCallPreview {
+  loras?: { name: string; weight: number }[];
+  sources?: HistoryReference[];
   path?: string | null;
   diff?: string;
   diff_truncated?: boolean;
@@ -180,6 +189,7 @@ export interface ChatArtifactSearchMatch extends Omit<ChatArtifactItem, 'content
 }
 
 export interface ChatPair {
+  turn_id?: string;
   instructions?: UserInstruction[];
   run_id?: string | null;
   user: string;

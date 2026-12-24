@@ -1,4 +1,7 @@
+import { MediaCard } from '../Media';
 import React, { forwardRef, memo, useState } from 'react';
+import CitedAnswer from './CitedAnswer';
+import type { MessageMatch } from './ChatMessageSearch';
 import { useBranding } from '../branding';
 import { ChatHistory, ChatPair, ToolApprovalDecision, ToolCallStatus } from '../chatTypes';
 
@@ -35,6 +38,8 @@ function shouldShowAgenticPlan(orchestration: ChatPair['orchestration']): boolea
 }
 
 interface ChatTextAreaProps extends ChatHistory {
+  chatId?: number | null;
+  onOpenSource?: (match: MessageMatch) => void;
   isLoading?: boolean;
   onToolApproval?: (
     runId: string,
@@ -59,7 +64,9 @@ const diffLineClassName = (line: string): string => {
   return 'tool-diff-line tool-diff-ctx';
 };
 
-const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
+const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOpenSource }: {
+  chatId: ChatTextAreaProps['chatId'];
+  onOpenSource: ChatTextAreaProps['onOpenSource'];
   element: ChatPair;
   onToolApproval: ChatTextAreaProps['onToolApproval'];
   onRevertToolCall: ChatTextAreaProps['onRevertToolCall'];
@@ -153,7 +160,7 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
           </div>
           <div className="chat-message chat-message-ai">
             <span className="chat-speaker">Geist</span>
-            {element.ai}
+            <CitedAnswer turn={element} chatId={chatId} onOpen={onOpenSource} />
           </div>
 
           {element.model_load
@@ -246,6 +253,15 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
                   </span>
                 </div>
 
+                {needsApproval && ['image.generate_local', 'video.generate_local'].includes(toolCall.name) && (
+                  <p>
+                    Local generation · {toolCall.name === 'image.generate_local' ? 'FLUX.2 Klein 4B' : 'Wan 2.1 T2V 1.3B'}.
+                    This may pause local chat while the GPU is busy.
+                  </p>
+                )}
+                {needsApproval && toolCall.name === 'video.generate_local' && toolCall.preview?.loras && (
+                  <p>LoRAs · {toolCall.preview.loras.map(a => a.name + ' × ' + a.weight).join(', ') || 'Off'}</p>
+                )}
                 {isFileMutationTool(toolCall.name) && toolCall.preview && (toolCall.preview.diff || toolCall.preview.error) ? (
                   <>
                   <div className="tool-diff-card" data-testid={`tool-diff-${toolCall.id}`}>
@@ -401,6 +417,9 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall }: {
           })}
 
           {element.artifacts?.map((artifact) => {
+            if (artifact.kind === 'media_job' && /^[a-f0-9]{32}$/.test(artifact.id)) {
+              return <MediaCard key={artifact.id} id={artifact.id} />;
+            }
             const src = artifact.data_base64
               ? `data:${artifact.mime_type};base64,${artifact.data_base64}`
               : artifact.url;
@@ -454,8 +473,10 @@ const ChatTextArea = forwardRef<HTMLDivElement, ChatTextAreaProps>((props, ref) 
       )}
       {props.chatHistory.map((element, index) => (
         <ChatTurn
-          key={element.run_id ?? index}
+          key={element.run_id ?? element.turn_id ?? index}
           element={element}
+          chatId={props.chatId}
+          onOpenSource={props.onOpenSource}
           onToolApproval={props.onToolApproval}
           onRevertToolCall={props.onRevertToolCall}
         />

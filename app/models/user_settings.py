@@ -82,6 +82,8 @@ class UserSettingsBase(BaseModel):
     default_local_model: str = Field(
         default_factory=default_local_model_id, description="Default local model"
     )
+    image_model: Literal["flux-klein-4b", "online"] | None = None
+    video_model: Literal["wan-1.3b"] | None = None
     default_local_artifact_id: str | None = Field(
         default=None,
         description="Concrete managed artifact selected for the default local model",
@@ -136,6 +138,8 @@ class UserSettingsUpdate(BaseModel):
 
     default_agent_type: str | None = None
     default_local_model: str | None = None
+    image_model: Literal["flux-klein-4b", "online"] | None = None
+    video_model: Literal["wan-1.3b"] | None = None
     default_local_artifact_id: str | None = None
     llama_backend: Literal["cpu", "gpu"] | None = None
     llama_gpu_device_ids: list[str] | None = None

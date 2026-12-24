@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import sqlalchemy as sa
+
 from app.models.database.chat_collaboration import ChatArtifact
 from app.models.database.chat_session import ChatSession
 from app.models.database.database import SessionLocal
@@ -19,6 +21,7 @@ MAX_ARTIFACT_TITLE_LENGTH = 255
 MAX_ARTIFACT_CONTENT_CHARS = 500_000
 MAX_ARTIFACT_KIND_LENGTH = 64
 MAX_ARTIFACT_MIME_LENGTH = 128
+MAX_SEARCH_CANDIDATES = 200
 
 _DEFAULT_MIME_BY_KIND: dict[str, str] = {
     "markdown": "text/markdown",
@@ -209,52 +212,74 @@ def update_chat_artifact(
     actor_sub: str | None = None,
     actor_name: str | None = None,
 ) -> ChatArtifactRecord:
-    """Update an existing chat artifact with optional optimistic concurrency check."""
+    """Update an existing chat artifact with atomic optimistic concurrency check."""
     if content is None and title is None and kind is None and mime_type is None:
         raise ValueError("At least one field (title, content, kind, mime_type) must be provided")
 
+    values: dict[str, Any] = {
+        "version": ChatArtifact.version + 1,
+        "updated_by_sub": actor_sub,
+        "updated_by_name": actor_name,
+        "updated_at": _utcnow_naive(),
+    }
+    if title is not None:
+        values["title"] = _normalize_title(title)
+    if kind is not None:
+        values["kind"] = _normalize_kind(kind)
+    if mime_type is not None:
+        cleaned_mime = mime_type.strip()
+        if not cleaned_mime or len(cleaned_mime) > MAX_ARTIFACT_MIME_LENGTH:
+            raise ValueError(
+                f"mime_type must be between 1 and {MAX_ARTIFACT_MIME_LENGTH} chars"
+            )
+        values["mime_type"] = cleaned_mime
+    if content is not None:
+        values["content_text"] = _normalize_content(content)
+
     with SessionLocal() as session:
-        row = (
+        conditions = [
+            ChatArtifact.chat_session_id == chat_session_id,
+            ChatArtifact.artifact_id == artifact_id,
+            ChatArtifact.deleted_at.is_(None),
+        ]
+        if expected_version is not None:
+            conditions.append(ChatArtifact.version == int(expected_version))
+
+        updated_count = (
+            session.query(ChatArtifact)
+            .filter(*conditions)
+            .update(values, synchronize_session=False)
+        )
+        if updated_count == 0:
+            existing = (
+                session.query(ChatArtifact.version)
+                .filter(
+                    ChatArtifact.chat_session_id == chat_session_id,
+                    ChatArtifact.artifact_id == artifact_id,
+                    ChatArtifact.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if existing is None:
+                raise LookupError(f"Artifact {artifact_id} not found in chat {chat_session_id}")
+            actual_version = int(existing[0] or 1)
+            raise ArtifactVersionConflictError(
+                artifact_id=artifact_id,
+                expected_version=int(expected_version or 0),
+                actual_version=actual_version,
+            )
+
+        session.commit()
+        updated = (
             session.query(ChatArtifact)
             .filter(
                 ChatArtifact.chat_session_id == chat_session_id,
                 ChatArtifact.artifact_id == artifact_id,
                 ChatArtifact.deleted_at.is_(None),
             )
-            .first()
+            .one()
         )
-        if row is None:
-            raise LookupError(f"Artifact {artifact_id} not found in chat {chat_session_id}")
-
-        current_version = int(row.version or 1)
-        if expected_version is not None and int(expected_version) != current_version:
-            raise ArtifactVersionConflictError(
-                artifact_id=artifact_id,
-                expected_version=int(expected_version),
-                actual_version=current_version,
-            )
-
-        if title is not None:
-            row.title = _normalize_title(title)
-        if kind is not None:
-            row.kind = _normalize_kind(kind)
-        if mime_type is not None:
-            cleaned_mime = mime_type.strip()
-            if not cleaned_mime or len(cleaned_mime) > MAX_ARTIFACT_MIME_LENGTH:
-                raise ValueError(
-                    f"mime_type must be between 1 and {MAX_ARTIFACT_MIME_LENGTH} chars"
-                )
-            row.mime_type = cleaned_mime
-        if content is not None:
-            row.content_text = _normalize_content(content)
-
-        row.version = current_version + 1
-        row.updated_by_sub = actor_sub
-        row.updated_by_name = actor_name
-        row.updated_at = _utcnow_naive()
-        session.commit()
-        session.refresh(row)
-        return _to_record(row)
+        return _to_record(updated)
 
 
 def delete_chat_artifact(
@@ -311,21 +336,52 @@ def search_chat_artifacts(
     query: str = "",
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    """Search local artifacts within a chat by title, kind, and decrypted content."""
+    """Search local artifacts within a chat by title, kind, and decrypted content.
+
+    Because ``content_text`` uses transparent at-rest encryption (``EncryptedText``),
+    SQL ``ILIKE`` cannot inspect encrypted content directly. We push pagination and
+    title/kind pre-filtering into SQL and bound the decrypted content scan to
+    ``MAX_SEARCH_CANDIDATES`` rows per query.
+    """
     bounded_limit = max(1, min(int(limit), 100))
     normalized_query = query.strip().lower()
     terms = [term for term in normalized_query.split() if term]
-    artifacts = list_chat_artifacts(chat_session_id)
 
-    if not terms:
-        return [
-            {
-                **artifact.to_dict(include_content=False),
-                "snippet": _build_snippet(artifact.content, []),
-                "score": 1.0,
-            }
-            for artifact in artifacts[:bounded_limit]
+    with SessionLocal() as session:
+        base_query = (
+            session.query(ChatArtifact)
+            .filter(
+                ChatArtifact.chat_session_id == chat_session_id,
+                ChatArtifact.deleted_at.is_(None),
+            )
+            .order_by(ChatArtifact.updated_at.desc(), ChatArtifact.chat_artifact_id.desc())
+        )
+        if not terms:
+            rows = base_query.limit(bounded_limit).all()
+            return [
+                {
+                    **record.to_dict(include_content=False),
+                    "snippet": _build_snippet(record.content, []),
+                    "score": 1.0,
+                }
+                for record in (_to_record(row) for row in rows)
+            ]
+
+        metadata_clauses = [
+            sa.or_(ChatArtifact.title.ilike(f"%{term}%"), ChatArtifact.kind.ilike(f"%{term}%"))
+            for term in terms[:8]
         ]
+        metadata_rows = base_query.filter(sa.or_(*metadata_clauses)).limit(MAX_SEARCH_CANDIDATES).all()
+        seen_ids = {row.chat_artifact_id for row in metadata_rows}
+        remaining_slots = max(0, MAX_SEARCH_CANDIDATES - len(metadata_rows))
+        if remaining_slots > 0:
+            recent_query = base_query
+            if seen_ids:
+                recent_query = recent_query.filter(~ChatArtifact.chat_artifact_id.in_(seen_ids))
+            recent_rows = recent_query.limit(remaining_slots).all()
+        else:
+            recent_rows = []
+        artifacts = [_to_record(row) for row in (*metadata_rows, *recent_rows)]
 
     scored: list[tuple[float, ChatArtifactRecord]] = []
     for artifact in artifacts:

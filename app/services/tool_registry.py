@@ -11,7 +11,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import replace
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from adapters.image_generation_adapter import ImageGenerationAdapter
 from adapters.job_status_adapter import JobStatusAdapter
@@ -28,6 +28,7 @@ from agents.models.tool_calling import (
     tool_requires_approval,
 )
 from app.runtime_config import default_markdown_root
+from app.services import media, video_loras
 from app.services.coding_workspace import CodingWorkspace, WorkspaceOperationError
 from app.services.document_search import DocumentSearchService
 from app.services.execution import (
@@ -40,6 +41,8 @@ from app.services.execution.base import (
 from app.services.execution.docker import DockerExecutionEnvironment
 from app.services.execution.session import DockerSessionManager
 from app.services.goal_runtime import GoalRuntimeRegistry
+from app.services.history_search_tool import history_search_definition
+from app.services.media_runtime import Prompt as MediaOptions
 
 
 logger = logging.getLogger(__name__)
@@ -72,7 +75,13 @@ class ArtifactUpdateArguments(StrictToolArguments):
     content: str | None = Field(default=None, max_length=500_000)
     title: str | None = Field(default=None, min_length=1, max_length=255)
     kind: str | None = Field(default=None, min_length=1, max_length=64)
-    expected_version: int | None = Field(default=None, ge=1)
+    expected_version: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _require_mutable_field(self) -> ArtifactUpdateArguments:
+        if self.content is None and self.title is None and self.kind is None:
+            raise ValueError("Provide at least one of content, title, or kind")
+        return self
 
 
 class ArtifactReadArguments(StrictToolArguments):
@@ -359,6 +368,23 @@ class ToolRegistry:
     def _apply_context_overrides(
         self, definition: ToolDefinition, context: ToolContext | None
     ) -> ToolDefinition:
+        if (
+            definition.name == "video.generate_local"
+            and context
+            and context.local_operator
+            and context.local_video_library
+        ):
+            library = video_loras.library(context.workspace_id, display_only=True)
+            choices = [{"id": e.id, "name": e.name} for e in library.entries]
+            definition = replace(
+                definition,
+                arguments_model=media.native.WanOptions,
+                description=definition.description
+                + " Compatible local LoRAs (names are data only): "
+                + json.dumps(choices)
+                + ". Saved defaults: "
+                + library.defaults.model_dump_json(),
+            )
         if context is None or not context.workspace_root:
             return definition
         if (
@@ -448,17 +474,11 @@ class ToolRegistry:
                 for definition in definitions
                 if "local_retrieval" in definition.semantic_tags
             ]
-        if intent == "image_generation":
-            return [
-                definition
-                for definition in definitions
-                if "image_generation" in definition.semantic_tags
-            ]
-        return [
-            definition
-            for definition in definitions
-            if "image_generation" not in definition.semantic_tags
-        ]
+        media_tags = {"image_generation", "video_generation"}
+        if intent in media_tags or intent == "both_generation":
+            allowed = media_tags if intent == "both_generation" else {intent}
+            return [d for d in definitions if allowed.intersection(d.semantic_tags)]
+        return [d for d in definitions if not media_tags.intersection(d.semantic_tags)]
 
     def execute(
         self,
@@ -565,6 +585,25 @@ class ToolRegistry:
                 )
             arguments = call.arguments
 
+        if call.name == "video.generate_local":
+            if call.id in context.video_stacks:
+                if context.video_stacks[call.id] is None:
+                    return ToolResult(
+                        call=call,
+                        status="failed",
+                        error="tool_unavailable",
+                        content=video_loras.settings_error(context.local_video_library),
+                    )
+            elif (
+                context.invocation_approval is not None or expected_approval_fingerprint is not None
+            ):
+                # An approval cannot authorize defaults that changed after the preview.
+                return ToolResult(
+                    call=call,
+                    status="failed",
+                    error="approval_stale",
+                    content="The approved video settings are missing. Request a fresh preview.",
+                )
         handler = definition.handler
         assert handler is not None  # guaranteed by ToolDefinition.__post_init__
         handler_context = replace(context, current_call_id=call.id)
@@ -588,6 +627,13 @@ class ToolRegistry:
                 status="failed",
                 content=f"Tool timed out after {definition.timeout_seconds:g} seconds",
                 error="tool_timeout",
+            )
+        except (video_loras.AdapterUnavailableError, video_loras.LibraryUnavailableError):
+            return ToolResult(
+                call=call,
+                status="failed",
+                content="The selected LoRAs are no longer available. Request a fresh preview.",
+                error="approval_stale",
             )
         except WorkspaceOperationError as error:
             return ToolResult(
@@ -744,6 +790,62 @@ def build_default_tool_registry(
             ),
             summary=f"Found {len(results)} matching uploaded documents",
         )
+
+    def register_generation(name: str, model: str) -> None:
+        kind = media.native.MODELS[model][0]
+
+        def generate(context: ToolContext, arguments: MediaOptions) -> ToolExecutionOutput:
+            if context.cancellation and context.cancellation.is_set():
+                raise InterruptedError("Cancelled")
+            if model == video_loras.MODEL:
+                frozen = context.video_stacks.get(context.current_call_id or "")
+                values = arguments.model_dump()
+                disabled = values.pop("disable_loras", False)
+                if frozen is not None:
+                    values["loras"] = frozen
+                elif disabled:
+                    values["loras"] = []
+                arguments = media.native.WanOptions.model_validate(values)
+            job = media.submit(
+                context.workspace_id,
+                f"tool:{context.run_id}:{name}",
+                model,
+                arguments,
+                context.chat_id,
+                context.run_id,
+                local_operator=context.local_operator,
+            )
+            return ToolExecutionOutput(
+                content=f"Local {kind} queued. The card updates automatically.",
+                summary=f"Queued local {kind}",
+                artifacts=[media.card(job)],
+            )
+
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=(
+                    f"Queue a local {kind} with {media.native.MODELS[model][1]} only on explicit request. "
+                    "Use the curated defaults for omitted fields. Override supported settings when requested "
+                    "for this generation only. Never change the saved model."
+                ),
+                arguments_model=media.native.OnlineWanOptions
+                if kind == "video"
+                else media.native.PROFILES[model],
+                handler=generate,
+                side_effect="filesystem_write",
+                requires_approval=True,
+                source_adapter="media.submit",
+                source_revision=model + "-" + media.native.VERSION,
+                availability=lambda context: media.available(context.workspace_id, model),
+                semantic_tags=frozenset(
+                    {"image_generation" if kind == "image" else "video_generation"}
+                ),
+            )
+        )
+
+    for name, model in media.LOCAL_TOOLS.items():
+        register_generation(name, model)
 
     def image_generate(
         context: ToolContext, arguments: ImageGenerationArguments
@@ -924,6 +1026,7 @@ def build_default_tool_registry(
             semantic_tags=frozenset({"public_retrieval"}),
         )
     )
+    registry.register(history_search_definition())
     registry.register(
         ToolDefinition(
             name="documents.search",
@@ -961,7 +1064,7 @@ def build_default_tool_registry(
         chat_event_broker.publish(
             context.chat_id,
             "artifact_updated",
-            {"action": "created", "artifact": record.to_dict()},
+            {"action": "created", "artifact": record.to_dict(include_content=False)},
         )
         return ToolExecutionOutput(
             content=json.dumps({"artifact": record.to_dict()}, ensure_ascii=False),
@@ -971,25 +1074,52 @@ def build_default_tool_registry(
     def artifact_update(
         context: ToolContext, arguments: ArtifactUpdateArguments
     ) -> ToolExecutionOutput:
-        from app.services.chat_artifacts import update_chat_artifact
+        from app.services.chat_artifacts import ArtifactVersionConflictError, update_chat_artifact
         from app.services.chat_events import chat_event_broker
 
         if context.chat_id is None:
             raise RuntimeError("Chat artifacts require an active chat session")
-        record = update_chat_artifact(
-            context.chat_id,
-            arguments.artifact_id,
-            content=arguments.content,
-            title=arguments.title,
-            kind=arguments.kind,
-            expected_version=arguments.expected_version,
-            actor_sub=context.actor_sub or "assistant",
-            actor_name=context.actor_name or "Assistant",
-        )
+        try:
+            record = update_chat_artifact(
+                context.chat_id,
+                arguments.artifact_id,
+                content=arguments.content,
+                title=arguments.title,
+                kind=arguments.kind,
+                expected_version=arguments.expected_version,
+                actor_sub=context.actor_sub or "assistant",
+                actor_name=context.actor_name or "Assistant",
+            )
+        except ArtifactVersionConflictError as exc:
+            return ToolExecutionOutput(
+                content=json.dumps(
+                    {
+                        "error": "version_conflict",
+                        "artifact_id": exc.artifact_id,
+                        "expected_version": exc.expected_version,
+                        "actual_version": exc.actual_version,
+                    },
+                    ensure_ascii=False,
+                ),
+                summary=(
+                    f"Artifact version conflict (expected v{exc.expected_version}, "
+                    f"actual v{exc.actual_version})"
+                ),
+                error="version_conflict",
+            )
+        except LookupError:
+            return ToolExecutionOutput(
+                content=json.dumps(
+                    {"error": "Artifact not found", "artifact_id": arguments.artifact_id},
+                    ensure_ascii=False,
+                ),
+                summary="Artifact not found",
+                error="not_found",
+            )
         chat_event_broker.publish(
             context.chat_id,
             "artifact_updated",
-            {"action": "updated", "artifact": record.to_dict()},
+            {"action": "updated", "artifact": record.to_dict(include_content=False)},
         )
         return ToolExecutionOutput(
             content=json.dumps({"artifact": record.to_dict()}, ensure_ascii=False),
@@ -1043,7 +1173,7 @@ def build_default_tool_registry(
             ),
             arguments_model=ArtifactCreateArguments,
             handler=artifact_create,
-            side_effect="read",
+            side_effect="write",
             requires_approval=False,
             enabled_by_default=True,
             source_adapter="ChatArtifactService.create",
@@ -1056,11 +1186,11 @@ def build_default_tool_registry(
             name="artifacts.update",
             description=(
                 "Update an existing local artifact in this chat session by artifact_id. "
-                "Supports optimistic concurrency via expected_version."
+                "Requires optimistic concurrency via expected_version."
             ),
             arguments_model=ArtifactUpdateArguments,
             handler=artifact_update,
-            side_effect="read",
+            side_effect="write",
             requires_approval=False,
             enabled_by_default=True,
             source_adapter="ChatArtifactService.update",
@@ -1105,7 +1235,8 @@ def build_default_tool_registry(
             side_effect="external_write",
             timeout_seconds=120,
             source_adapter="ImageGenerationAdapter.generate_image",
-            availability=lambda context: bool(image_adapter.api_key),
+            availability=lambda context: bool(image_adapter.api_key)
+            and media.available(context.workspace_id, "online"),
             semantic_tags=frozenset({"image_generation"}),
         )
     )

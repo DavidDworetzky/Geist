@@ -142,3 +142,57 @@ def test_update_chat_history_preserves_optional_author(tmp_path, monkeypatch) ->
         "display_name": "Alice",
         "role": "collaborator",
     }
+
+
+def test_chat_artifact_updated_at_refreshes_on_orm_update(tmp_path) -> None:
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'artifact_onupdate.db'}")
+    Base.metadata.create_all(bind=engine)
+    session_factory = sa.orm.sessionmaker(bind=engine)
+
+    earlier = datetime(2025, 1, 1, 0, 0, 0)
+    with session_factory() as session:
+        user = GeistUser(username="default", email="default@local", password="")
+        session.add(user)
+        session.flush()
+        chat = ChatSession(
+            chat_history="[]",
+            create_date=earlier,
+            update_date=earlier,
+            user_id=user.user_id,
+        )
+        session.add(chat)
+        session.flush()
+
+        artifact = ChatArtifact(
+            artifact_id="art_onupdate",
+            chat_session_id=chat.chat_session_id,
+            title="Initial",
+            kind="markdown",
+            mime_type="text/markdown",
+            content_text="v1",
+            version=1,
+            created_at=earlier,
+            updated_at=earlier,
+        )
+        session.add(artifact)
+        session.commit()
+
+        artifact.title = "Edited"
+        session.commit()
+        session.refresh(artifact)
+        assert artifact.updated_at > earlier
+
+
+def test_chat_write_lock_skips_new_chats_and_releases_idle_entries() -> None:
+    import gc
+
+    from app.models.database import chat_session as chat_session_module
+
+    with chat_session_module._chat_write_lock(None):
+        assert -1 not in chat_session_module._CHAT_WRITE_LOCKS
+
+    with chat_session_module._chat_write_lock(999991):
+        assert 999991 in chat_session_module._CHAT_WRITE_LOCKS
+
+    gc.collect()
+    assert 999991 not in chat_session_module._CHAT_WRITE_LOCKS
