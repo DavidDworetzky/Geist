@@ -34,6 +34,7 @@ from app.services.privacy_policy import PrivacyPolicyError
 logger = logging.getLogger(__name__)
 
 DEFAULT_POLL_INTERVAL_SECONDS = 60.0
+MAX_ROUTINE_ERROR_LENGTH = 500
 
 RoutineRunner = Callable[[AgentRoutineModel, threading.Event], int | None]
 RoutineClaimer = Callable[[AgentRoutineModel], bool]
@@ -136,7 +137,7 @@ class RoutineScheduler:
                         self._record_outcome(routine, "succeeded", None, chat_id)
             except MediaBusyError as exc:
                 if not cancellation.is_set():
-                    self._record_outcome(routine, "failed", str(exc))
+                    self._record_outcome(routine, "failed", str(exc)[:MAX_ROUTINE_ERROR_LENGTH])
             except Exception as error:
                 logger.exception("Routine %s failed", routine.routine_id)
                 if not cancellation.is_set():
@@ -146,11 +147,15 @@ class RoutineScheduler:
                         if isinstance(error_chat_id, int) and not isinstance(error_chat_id, bool)
                         else None
                     )
-                    message = (
-                        str(error)
-                        if isinstance(error, PrivacyPolicyError)
-                        else "Routine failed; check its chat history or server logs."
-                    )
+                    if isinstance(error, (PrivacyPolicyError, RoutineExecutionError)):
+                        raw_message = str(error).strip()
+                        message = (
+                            raw_message[:MAX_ROUTINE_ERROR_LENGTH]
+                            if raw_message
+                            else "Routine failed; check its chat history or server logs."
+                        )
+                    else:
+                        message = "Routine failed; check its chat history or server logs."
                     if chat_id is None:
                         self._record_outcome(routine, "failed", message)
                     else:

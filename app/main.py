@@ -224,20 +224,12 @@ def release_idle_text_for_media() -> None:
         model_load_status_registry.clear()
 
 
-def _get_or_create_local_agent(
-    agent_type: AgentType,
-    *,
-    factory_config_override: AgentFactoryConfig | None = None,
-):
+def _get_or_create_local_agent(agent_type: AgentType):
     with media.text_turn(True):
-        return _load_local_agent(agent_type, factory_config_override=factory_config_override)
+        return _load_local_agent(agent_type)
 
 
-def _load_local_agent(
-    agent_type: AgentType,
-    *,
-    factory_config_override: AgentFactoryConfig | None = None,
-):
+def _load_local_agent(agent_type: AgentType):
     global _local_agent_loading_model_id
     reusable_agent = None
     stale_agents: list[Any] = []
@@ -254,14 +246,13 @@ def _load_local_agent(
             if local_type != agent_type and agent_cache[local_type] is not None
         ]
         if (
-            factory_config_override is None
-            and requested_agent is not None
+            requested_agent is not None
             and requested_signature is None
             and all(other_agent is requested_agent for other_agent in other_local_agents)
         ):
             return requested_agent
 
-        factory_config = factory_config_override or _get_local_agent_factory_config()
+        factory_config = _get_local_agent_factory_config()
         model_id = factory_config.model or DEFAULT_LOCAL_MODEL
         signature = _local_agent_configuration_signature(factory_config)
 
@@ -963,13 +954,42 @@ def _extract_event_chat_id(event: ChatStreamEvent) -> int | None:
     return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
 
 
+def _extract_event_error_message(event: ChatStreamEvent) -> str:
+    payload = event.payload
+    for key in ("error", "message", "detail"):
+        raw = payload.get(key) if isinstance(payload, dict) else getattr(payload, key, None)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if event.event == "cancelled":
+        return "Routine run was cancelled."
+    return "Routine did not complete successfully"
+
+
+def _effective_routine_agent_type(routine, settings) -> str:
+    routine_agent_type = getattr(routine, "agent_type", None)
+    if isinstance(routine_agent_type, str) and routine_agent_type in {"local", "online"}:
+        return routine_agent_type
+    routine_model = getattr(routine, "model", None)
+    if isinstance(routine_model, str) and routine_model:
+        from agents.architectures.registry import get_model_by_id, provider_to_string
+
+        model_spec = get_model_by_id(routine_model)
+        if model_spec is not None:
+            model_provider = provider_to_string(model_spec.provider)
+            return "local" if model_spec.local or model_provider == "offline" else "online"
+    default_type = getattr(settings, "default_agent_type", None)
+    if isinstance(default_type, str) and default_type in {"local", "online"}:
+        return default_type
+    return "local" if default_agent_type in _LOCAL_AGENT_TYPES else "online"
+
+
 def _resolve_routine_agent(routine, settings, workspace_id: int):
     """Resolve the agent for one routine run while sharing the active/local cache.
 
     Defaults to the workspace's active agent without configuration. Explicit
     online overrides route through UserSettingsService so privacy_mode is
-    enforced; explicit local overrides share the single local agent cache so
-    local model weights are never loaded twice.
+    enforced; local routines always reuse the active workspace local agent
+    without evicting or reloading cached weights.
     """
     routine_agent_type = getattr(routine, "agent_type", None)
     routine_model = getattr(routine, "model", None)
@@ -1001,28 +1021,48 @@ def _resolve_routine_agent(routine, settings, workspace_id: int):
     if effective_agent_type == "local":
         if routine_model is None:
             return get_active_agent(AgentType.LOCALAGENT)
+        if model_spec is not None and not (model_spec.local or model_provider == "offline"):
+            raise RoutineExecutionError(
+                f"Routine model '{routine_model}' is an online model and cannot run locally."
+            )
         default_local = canonicalize_local_model_id(
-            getattr(settings, "default_local_model", "") or DEFAULT_LOCAL_MODEL
+            (getattr(settings, "default_local_model", None) or "").strip() or DEFAULT_LOCAL_MODEL
         )
         requested_local = canonicalize_local_model_id(routine_model)
         if requested_local == default_local:
             return get_active_agent(AgentType.LOCALAGENT)
-        factory_config = AgentFactoryConfig.from_user_settings(
-            settings,
-            AgentConfigRequest(agent_type="local", model=requested_local),
-        )
-        return _get_or_create_local_agent(
-            AgentType.LOCALAGENT, factory_config_override=factory_config
+        raise RoutineExecutionError(
+            f"Local routine model '{routine_model}' does not match the active workspace local "
+            f"model '{default_local}'. Switch the workspace default local model or leave the "
+            "routine model unset to use the active local model."
         )
 
     override_endpoint: str | None = None
-    if model_spec is not None and not model_spec.local and model_provider not in {None, "offline"}:
-        if model_provider == "anthropic":
-            override_endpoint = "https://api.anthropic.com/v1/messages"
+    if routine_model is not None:
+        if model_spec is not None:
+            if model_spec.local or model_provider in {None, "offline"}:
+                raise RoutineExecutionError(
+                    f"Routine model '{routine_model}' is a local model and cannot run online."
+                )
+            if model_provider == "anthropic":
+                override_endpoint = "https://api.anthropic.com/v1/messages"
+            else:
+                catalog_provider = "xai" if model_provider == "grok" else model_provider
+                if catalog_provider is not None:
+                    override_endpoint = get_provider_endpoint(catalog_provider)
+            if not override_endpoint:
+                raise RoutineExecutionError(
+                    f"Unable to resolve a provider endpoint for online routine model '{routine_model}'."
+                )
         else:
-            catalog_provider = "xai" if model_provider == "grok" else model_provider
-            if catalog_provider is not None:
-                override_endpoint = get_provider_endpoint(catalog_provider)
+            workspace_online_default = (
+                getattr(settings, "default_online_model", None) or ""
+            ).strip()
+            if routine_model != workspace_online_default:
+                raise RoutineExecutionError(
+                    f"Online routine model '{routine_model}' was not found in the model catalog "
+                    "and cannot be routed to a provider."
+                )
 
     overrides = AgentConfigRequest(
         agent_type="online",
@@ -1043,15 +1083,21 @@ def run_routine(routine, cancellation: threading.Event | None = None) -> int | N
     immediately instead of waiting for a user who is not present. The run
     persists as a normal chat session, so results are visible in the UI.
     """
-    with media.text_turn(default_agent_type in _LOCAL_AGENT_TYPES):
-        return _run_routine(routine, cancellation)
-
-
-def _run_routine(routine, cancellation: threading.Event | None) -> int | None:
     workspace_id = int(routine.user_id)
     if get_default_workspace().workspace_id != workspace_id:
         raise ValueError("Routine owner is not the active workspace")
     settings = UserSettingsService.get_or_create_workspace_settings_by_id(workspace_id)
+    uses_local = _effective_routine_agent_type(routine, settings) == "local"
+    with media.text_turn(uses_local):
+        return _run_routine(routine, settings, workspace_id, cancellation)
+
+
+def _run_routine(
+    routine,
+    settings,
+    workspace_id: int,
+    cancellation: threading.Event | None,
+) -> int | None:
     agent = _resolve_routine_agent(routine, settings, workspace_id)
     if not hasattr(agent, "stream_model_turn"):
         logger.warning(
@@ -1086,7 +1132,7 @@ def _run_routine(routine, cancellation: threading.Event | None) -> int | None:
             chat_id = event_chat_id
         if event.event in {"error", "cancelled"}:
             raise RoutineExecutionError(
-                "Routine did not complete successfully",
+                _extract_event_error_message(event),
                 chat_id=chat_id,
             )
     return chat_id

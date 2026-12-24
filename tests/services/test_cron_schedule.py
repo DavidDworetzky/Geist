@@ -28,11 +28,30 @@ def test_parse_lists_ranges_steps_and_sunday_alias():
         "0 9 31 2 *",
         "0 9 31 4 *",
         "0 9 31 4,6,9,11 *",
+        "* * * * *",
+        "*/2 * * * *",
+        "*/4 * * * *",
+        "0,3 9 * * *",
+        "0,58 9,10 * * *",
+        "0,58 0,23 * * *",
     ],
 )
 def test_invalid_or_impossible_cron_expressions_are_rejected(expression):
     with pytest.raises(ValueError):
         parse_cron(expression)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "*/5 * * * *",
+        "0,5 9 * * *",
+        "58 9,10 * * *",
+        "0,58 0,23 1 * *",
+    ],
+)
+def test_cron_expressions_meeting_five_minute_minimum_are_accepted(expression):
+    assert parse_cron(expression).expression == expression
 
 
 def test_leap_day_cron_is_valid_and_finds_next_leap_year():

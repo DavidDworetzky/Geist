@@ -265,6 +265,41 @@ describe('RoutinesSection', () => {
     expect(routineListCalls).toBe(2);
   });
 
+  it('renaming an existing routine does not resend unchanged timing fields', async () => {
+    (global.fetch as jest.Mock).mockImplementation((url: string, options?: RequestInit) => {
+      if (url === '/api/v1/models/') {
+        return Promise.resolve({ ok: true, json: async () => modelsResponse });
+      }
+      if (url === '/api/v1/routines/1' && options?.method === 'PUT') {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ ...routinesResponse[0], name: 'Renamed digest' }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => routinesResponse });
+    });
+
+    render(<RoutinesSection />);
+    await screen.findByText('Morning digest');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByLabelText('Name'), {
+      target: { value: 'Renamed digest' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+    await waitFor(() => {
+      const putCall = (global.fetch as jest.Mock).mock.calls.find(
+        ([url, opts]) => url === '/api/v1/routines/1' && opts?.method === 'PUT'
+      );
+      expect(putCall).toBeDefined();
+      expect(JSON.parse(putCall[1].body)).toEqual({
+        name: 'Renamed digest',
+        prompt: 'Summarize my documents',
+      });
+    });
+  });
+
   it('deletes a routine after confirmation', async () => {
     let deleted = false;
     (global.fetch as jest.Mock).mockImplementation((url: string, options?: RequestInit) => {

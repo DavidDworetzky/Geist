@@ -580,21 +580,30 @@ def test_routines_create_tool_requires_opt_in_capability_and_approval(monkeypatc
         assert unapproved.error == "approval_required"
         assert list_routines(42) == []
 
-        # Impossible cron date (Feb 30) is rejected even when approved.
-        bad_call = ToolCall.create(
-            "routines.create",
+        # Impossible cron date (Feb 30), sub-5-minute cron, ambiguous both-schedules,
+        # and missing schedule are all rejected even when approved.
+        for bad_args in (
             {"name": "Bad", "prompt": "Nope", "cron_expression": "0 9 30 2 *"},
-        )
-        bad_context = ToolContext(
-            workspace_id=42,
-            chat_id=7,
-            run_id="run-test",
-            operator_capabilities=frozenset({OperatorCapability.TOOLS_EXECUTE.value}),
-            invocation_approval=InvocationApproval(bad_call),
-        )
-        invalid = enabled_registry.execute(bad_call, bad_context)
-        assert invalid.status == "failed"
-        assert invalid.error == "invalid_arguments"
+            {"name": "TooFast", "prompt": "Nope", "cron_expression": "* * * * *"},
+            {
+                "name": "Both",
+                "prompt": "Nope",
+                "interval_minutes": 30,
+                "cron_expression": "0 9 * * *",
+            },
+            {"name": "Neither", "prompt": "Nope"},
+        ):
+            bad_call = ToolCall.create("routines.create", bad_args)
+            bad_context = ToolContext(
+                workspace_id=42,
+                chat_id=7,
+                run_id="run-test",
+                operator_capabilities=frozenset({OperatorCapability.TOOLS_EXECUTE.value}),
+                invocation_approval=InvocationApproval(bad_call),
+            )
+            invalid = enabled_registry.execute(bad_call, bad_context)
+            assert invalid.status == "failed"
+            assert invalid.error == "invalid_arguments"
 
         approved_context = ToolContext(
             workspace_id=42,

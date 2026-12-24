@@ -16,9 +16,35 @@ _FIELD_SPECS = (
 )
 _MAX_EXPRESSION_LENGTH = 100
 _SEARCH_YEARS = 8
+MIN_CRON_INTERVAL_MINUTES = 5
 _LEAP_YEAR_DAYS = tuple(
     datetime.date(2024, 1, 1) + datetime.timedelta(days=offset) for offset in range(366)
 )
+
+
+def _has_minimum_interval(
+    cron: CronExpression, min_minutes: int = MIN_CRON_INTERVAL_MINUTES
+) -> bool:
+    """Return False if any two consecutive fire times can occur closer than min_minutes."""
+    minutes = sorted(cron.minutes)
+    if any(later - earlier < min_minutes for earlier, later in zip(minutes, minutes[1:], strict=False)):
+        return False
+
+    cross_hour_gap = (60 - minutes[-1]) + minutes[0]
+    if cross_hour_gap < min_minutes:
+        hours = sorted(cron.hours)
+        if any(later == earlier + 1 for earlier, later in zip(hours, hours[1:], strict=False)):
+            return False
+        if (
+            23 in cron.hours
+            and 0 in cron.hours
+            and any(
+                cron.matches_date(day) and cron.matches_date(day + datetime.timedelta(days=1))
+                for day in _LEAP_YEAR_DAYS
+            )
+        ):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -142,6 +168,10 @@ def parse_cron(expression: str) -> CronExpression:
     )
     if not any(cron.matches_date(day) for day in _LEAP_YEAR_DAYS):
         raise ValueError("Cron expression matches no valid calendar date")
+    if not _has_minimum_interval(cron):
+        raise ValueError(
+            f"Cron expression must leave at least {MIN_CRON_INTERVAL_MINUTES} minutes between runs"
+        )
     return cron
 
 

@@ -257,14 +257,32 @@ def test_run_routine_returns_chat_id_and_preserves_it_on_failure(monkeypatch):
             ]
         ),
     )
-    with pytest.raises(RoutineExecutionError) as exc_info:
+    with pytest.raises(RoutineExecutionError, match="boom") as exc_info:
         main.run_routine(_routine(user_id=42))
     assert exc_info.value.chat_id == 92
+
+    # Scheduler preserves extracted error message and truncates overly long messages to 500 chars.
+    outcomes = []
+    monkeypatch.setattr(
+        "app.services.routine_scheduler.finish_routine_run",
+        lambda routine, status, error=None, *, chat_id=None: outcomes.append(
+            (routine.routine_id, status, error, chat_id)
+        ),
+    )
+    scheduler = RoutineScheduler(
+        runner=lambda routine, cancellation: main.run_routine(routine, cancellation),
+        due_loader=lambda: [_routine(user_id=42)],
+        routine_claimer=lambda routine: True,
+    )
+    assert scheduler.run_due_once() == 0
+    assert outcomes == [(1, "failed", "boom", 92)]
 
 
 def test_run_routine_routes_online_override_through_user_settings_and_privacy(monkeypatch):
     import app.main as main
+    from agents.architectures.registry import ModelInfo, OnlineModelProviders
     from app.services.privacy_policy import PrivacyPolicyError
+    from app.services.routine_scheduler import RoutineExecutionError
 
     captured_calls = []
 
@@ -276,6 +294,16 @@ def test_run_routine_routes_online_override_through_user_settings_and_privacy(mo
         captured_calls.append((workspace_id, overrides))
         return FakeAgent()
 
+    anthropic_spec = ModelInfo(
+        id="claude-3-5-sonnet-20241022",
+        name="Claude 3.5 Sonnet",
+        provider=OnlineModelProviders.ANTHROPIC,
+        local=False,
+    )
+    monkeypatch.setattr(
+        "agents.architectures.registry.get_model_by_id",
+        lambda model_id: anthropic_spec if model_id == "claude-3-5-sonnet-20241022" else None,
+    )
     monkeypatch.setattr(main, "get_default_workspace", lambda: SimpleNamespace(workspace_id=42))
     monkeypatch.setattr(main, "get_default_agent_context", lambda: SimpleNamespace())
     monkeypatch.setattr(
@@ -312,6 +340,13 @@ def test_run_routine_routes_online_override_through_user_settings_and_privacy(mo
     assert captured_calls[0][1].model == "claude-3-5-sonnet-20241022"
     assert captured_calls[0][1].endpoint == "https://api.anthropic.com/v1/messages"
 
+    # Unknown online models fail clearly instead of silently falling back to the default provider.
+    unknown_online_routine = _routine(user_id=42)
+    unknown_online_routine.agent_type = "online"
+    unknown_online_routine.model = "not-in-catalog-model"
+    with pytest.raises(RoutineExecutionError, match="not found in the model catalog"):
+        main.run_routine(unknown_online_routine)
+
     outcomes = []
     monkeypatch.setattr(
         "app.services.routine_scheduler.finish_routine_run",
@@ -320,8 +355,10 @@ def test_run_routine_routes_online_override_through_user_settings_and_privacy(mo
         ),
     )
 
+    long_policy_error = "Outbound cloud inference is blocked: " + ("x" * 700)
+
     def blocked_runner(routine, cancellation):
-        raise PrivacyPolicyError("Outbound cloud inference is blocked")
+        raise PrivacyPolicyError(long_policy_error)
 
     scheduler = RoutineScheduler(
         runner=blocked_runner,
@@ -329,23 +366,37 @@ def test_run_routine_routes_online_override_through_user_settings_and_privacy(mo
         routine_claimer=lambda routine: True,
     )
     assert scheduler.run_due_once() == 0
-    assert outcomes == [(1, "failed", "Outbound cloud inference is blocked", None)]
+    assert len(outcomes) == 1
+    assert outcomes[0][0] == 1
+    assert outcomes[0][1] == "failed"
+    assert outcomes[0][2] == long_policy_error[:500]
+    assert len(outcomes[0][2]) == 500
+    assert outcomes[0][3] is None
 
 
-def test_run_routine_local_override_shares_active_local_cache(monkeypatch):
+def test_run_routine_local_override_shares_active_cache_and_never_evicts_default(monkeypatch):
     import app.main as main
+    from app.services.routine_scheduler import RoutineExecutionError
 
     active_calls = []
+    phased_out = []
 
     class FakeAgent:
         def stream_model_turn(self):
             raise AssertionError("test seam only")
 
+    cached_default_agent = FakeAgent()
+    original_cache = dict(main.agent_cache)
+    original_signatures = dict(main._agent_cache_signatures)
+
     monkeypatch.setattr(main, "get_default_workspace", lambda: SimpleNamespace(workspace_id=42))
     monkeypatch.setattr(
         main,
         "get_active_agent",
-        lambda agent_type: active_calls.append(agent_type) or FakeAgent(),
+        lambda agent_type: active_calls.append(agent_type) or cached_default_agent,
+    )
+    monkeypatch.setattr(
+        main, "_phase_out_agent_safely", lambda agent: phased_out.append(agent)
     )
     monkeypatch.setattr(
         main.UserSettingsService,
@@ -362,9 +413,103 @@ def test_run_routine_local_override_shares_active_local_cache(monkeypatch):
     )
     monkeypatch.setattr(main.chat_orchestrator, "stream", lambda **kwargs: iter(()))
 
-    local_routine = _routine(user_id=42)
-    local_routine.agent_type = "local"
-    local_routine.model = None
-    main.run_routine(local_routine)
+    try:
+        main.agent_cache[main.AgentType.LOCALAGENT] = cached_default_agent
+        main._agent_cache_signatures[main.AgentType.LOCALAGENT] = "sig-default"
 
-    assert active_calls == [main.AgentType.LOCALAGENT]
+        local_routine = _routine(user_id=42)
+        local_routine.agent_type = "local"
+        local_routine.model = None
+        main.run_routine(local_routine)
+        assert active_calls == [main.AgentType.LOCALAGENT]
+
+        # A routine requesting a non-default local model must fail without evicting
+        # or phasing out the active cached default local agent.
+        non_default_local = _routine(user_id=42)
+        non_default_local.agent_type = "local"
+        non_default_local.model = "meta-llama/Llama-3.2-3B-Instruct"
+        with pytest.raises(RoutineExecutionError, match="does not match the active workspace local"):
+            main.run_routine(non_default_local)
+
+        assert main.agent_cache[main.AgentType.LOCALAGENT] is cached_default_agent
+        assert main._agent_cache_signatures[main.AgentType.LOCALAGENT] == "sig-default"
+        assert phased_out == []
+    finally:
+        main.agent_cache.update(original_cache)
+        main._agent_cache_signatures.update(original_signatures)
+
+
+def test_user_settings_local_override_with_unset_default_and_strict_zdr_endpoint(monkeypatch):
+    from app.models.user_settings import (
+        AgentConfigRequest,
+        AgentFactoryConfig,
+        UserSettingsResponse,
+    )
+    from app.services.privacy_policy import PrivacyPolicyError
+    from app.services.user_settings_service import UserSettingsService
+
+    # Unset/empty default_local_model must not crash canonicalization when overrides.model is set.
+    settings_without_local_default = UserSettingsResponse.model_construct(
+        user_settings_id=1,
+        user_id=42,
+        default_agent_type="online",
+        default_local_model="",
+        default_local_artifact_id="stale-artifact",
+        default_online_provider="openrouter",
+        default_online_model="openai/gpt-4o-mini",
+        privacy_mode="strict_zdr",
+        backup_providers=[],
+        default_max_tokens=100,
+        default_temperature=0.5,
+        default_top_p=1.0,
+        default_frequency_penalty=0.0,
+        default_presence_penalty=0.0,
+        llama_backend="auto",
+        llama_gpu_device_ids=[],
+        llama_allow_system_ram=False,
+    )
+    local_cfg = AgentFactoryConfig.from_user_settings(
+        settings_without_local_default,
+        AgentConfigRequest(agent_type="local", model="Qwen/Qwen3-4B"),
+    )
+    assert local_cfg.model == "Qwen/Qwen3-4B"
+    assert local_cfg.device_config.get("artifact_id") != "stale-artifact"
+
+    # Under strict_zdr with OpenRouter as workspace default, an explicit non-OpenRouter
+    # endpoint override (known or unknown) must be blocked by policy.
+    monkeypatch.setattr(
+        UserSettingsService,
+        "get_or_create_workspace_settings_by_id",
+        staticmethod(lambda workspace_id: settings_without_local_default),
+    )
+    created_endpoints = []
+    monkeypatch.setattr(
+        "app.services.user_settings_service.AgentFactory.create_agent",
+        lambda **kwargs: created_endpoints.append(kwargs["endpoint"]) or SimpleNamespace(),
+    )
+
+    for blocked_endpoint in (
+        "https://api.openai.com/v1/chat/completions",
+        "https://unverified.example.com/v1/chat/completions",
+    ):
+        with pytest.raises(PrivacyPolicyError):
+            UserSettingsService.create_agent_from_workspace_settings(
+                42,
+                SimpleNamespace(),
+                AgentConfigRequest(
+                    agent_type="online",
+                    model="gpt-4o-mini",
+                    endpoint=blocked_endpoint,
+                ),
+            )
+
+    UserSettingsService.create_agent_from_workspace_settings(
+        42,
+        SimpleNamespace(),
+        AgentConfigRequest(
+            agent_type="online",
+            model="openai/gpt-4o-mini",
+            endpoint="https://openrouter.ai/api/v1/chat/completions",
+        ),
+    )
+    assert created_endpoints == ["https://openrouter.ai/api/v1/chat/completions"]

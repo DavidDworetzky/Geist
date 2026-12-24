@@ -165,7 +165,10 @@ def _to_run_model(run: AgentRoutineRun) -> AgentRoutineRunModel:
 def _normalize_cron_expression(value: str | None) -> str | None:
     if value is None:
         return None
-    return parse_cron(value).expression
+    stripped = value.strip()
+    if not stripped:
+        return None
+    return parse_cron(stripped).expression
 
 
 def _normalize_timezone(value: str | None) -> str:
@@ -194,6 +197,97 @@ def _normalize_model(value: str | None) -> str | None:
     if len(normalized) > 255:
         raise ValueError("model must be at most 255 characters")
     return normalized
+
+
+def _validate_model_selection(
+    user_id: int,
+    agent_type: str | None,
+    model: str | None,
+) -> None:
+    """Validate that an explicit routine model matches agent_type and workspace constraints."""
+    if model is None:
+        return
+
+    from agents.architectures.registry import get_model_by_id, provider_to_string
+    from agents.model_catalog import DEFAULT_LOCAL_MODEL
+    from agents.model_ids import canonicalize_local_model_id
+    from app.models.database.user_settings import get_user_settings
+
+    settings = get_user_settings(user_id)
+    raw_default_local = (
+        (getattr(settings, "default_local_model", None) or "").strip()
+        if settings is not None
+        else ""
+    )
+    active_local = canonicalize_local_model_id(raw_default_local or DEFAULT_LOCAL_MODEL)
+
+    spec = get_model_by_id(model)
+    if spec is None:
+        canonical_candidate = canonicalize_local_model_id(model)
+        if canonical_candidate != model:
+            spec = get_model_by_id(canonical_candidate)
+
+    if spec is not None:
+        provider_name = provider_to_string(spec.provider)
+        is_local_spec = bool(spec.local or provider_name == "offline")
+        if agent_type == "local" and not is_local_spec:
+            raise ValueError(
+                f"Model '{model}' is an online model and cannot be used with agent_type='local'"
+            )
+        if agent_type == "online" and is_local_spec:
+            raise ValueError(
+                f"Model '{model}' is a local model and cannot be used with agent_type='online'"
+            )
+        if is_local_spec and canonicalize_local_model_id(model) != active_local:
+            raise ValueError(
+                f"Local routine model '{model}' must match the active workspace local model "
+                f"'{active_local}'; leave model unset to follow the workspace default."
+            )
+        return
+
+    effective_type = agent_type or (
+        (getattr(settings, "default_agent_type", None) or "local") if settings is not None else "local"
+    )
+    if effective_type == "local":
+        if canonicalize_local_model_id(model) != active_local:
+            raise ValueError(
+                f"Unknown or non-active local model '{model}'. Local routines must use the "
+                f"active workspace local model '{active_local}' or leave model unset."
+            )
+        return
+
+    workspace_online_default = (
+        (getattr(settings, "default_online_model", None) or "").strip()
+        if settings is not None
+        else ""
+    )
+    if model != workspace_online_default:
+        raise ValueError(
+            f"Unknown online model '{model}'. Select a model from the catalog or leave model "
+            "unset to use the workspace default."
+        )
+
+
+def _distinct_manual_scheduled_for(
+    session,
+    routine_id: int,
+    candidate: datetime.datetime,
+) -> datetime.datetime:
+    """Return a distinct non-zero-microsecond timestamp so manual runs never collide."""
+    scheduled_for = candidate
+    if scheduled_for.microsecond == 0:
+        scheduled_for += datetime.timedelta(microseconds=1)
+    latest_run = (
+        session.query(AgentRoutineRun.scheduled_for)
+        .filter_by(routine_id=routine_id)
+        .order_by(AgentRoutineRun.scheduled_for.desc())
+        .first()
+    )
+    if latest_run is not None and latest_run[0] is not None and scheduled_for <= latest_run[0]:
+        scheduled_for = latest_run[0] + datetime.timedelta(microseconds=1)
+        if scheduled_for.microsecond == 0:
+            scheduled_for += datetime.timedelta(microseconds=1)
+    return scheduled_for
 
 
 def _compute_next_run_at(
@@ -232,17 +326,20 @@ def create_routine(
     normalized_tz = _normalize_timezone(timezone)
     normalized_agent_type = _normalize_agent_type(agent_type)
     normalized_model = _normalize_model(model)
+    _validate_model_selection(user_id, normalized_agent_type, normalized_model)
     current_time = now or datetime.datetime.utcnow()
-    next_run_at = (
+    # Validate cron feasibility via next_fire_after even when the routine starts disabled.
+    computed_next_run_at = (
         _compute_next_run_at(
             current_time,
             interval_minutes=interval_minutes,
             cron_expression=normalized_cron,
             timezone=normalized_tz,
         )
-        if enabled
+        if (enabled or normalized_cron is not None)
         else None
     )
+    next_run_at = computed_next_run_at if enabled else None
     with SessionLocal() as session:
         routine = AgentRoutine(
             user_id=user_id,
@@ -308,19 +405,33 @@ def update_routine(routine_id: int, updates: dict) -> AgentRoutineModel | None:
         routine = session.query(AgentRoutine).filter_by(routine_id=routine_id).first()
         if not routine:
             return None
+        previous_interval = routine.interval_minutes
+        previous_cron = routine.cron_expression
+        previous_timezone = routine.timezone or "UTC"
+        previous_enabled = routine.enabled
         for field, value in normalized_updates.items():
             setattr(routine, field, value)
+        _validate_model_selection(routine.user_id, routine.agent_type, routine.model)
         now = datetime.datetime.utcnow()
-        timing_changed = any(
-            field in normalized_updates for field in ("interval_minutes", "cron_expression", "timezone")
+        timing_changed = (
+            routine.interval_minutes != previous_interval
+            or routine.cron_expression != previous_cron
+            or (routine.timezone or "UTC") != previous_timezone
         )
+        re_enabled = routine.enabled and not previous_enabled
+        if routine.cron_expression is not None and (
+            timing_changed
+            or "cron_expression" in normalized_updates
+            or "timezone" in normalized_updates
+        ):
+            next_fire_after(routine.cron_expression, now, routine.timezone or "UTC")
         if normalized_updates.get("enabled") is False:
             routine.next_run_at = None
             routine.run_once_requested = False
         elif (
             routine.enabled
             and not routine.run_once_requested
-            and (timing_changed or normalized_updates.get("enabled") is True)
+            and (timing_changed or re_enabled or routine.next_run_at is None)
         ):
             routine.next_run_at = _compute_next_run_at(
                 now,
@@ -354,16 +465,9 @@ def schedule_routine_once(routine_id: int) -> AgentRoutineModel | None:
         routine = session.query(AgentRoutine).filter_by(routine_id=routine_id).first()
         if routine is None:
             return None
-        due_at = datetime.datetime.utcnow()
-        latest_run = (
-            session.query(AgentRoutineRun.scheduled_for)
-            .filter_by(routine_id=routine_id)
-            .order_by(AgentRoutineRun.scheduled_for.desc())
-            .first()
+        routine.next_run_at = _distinct_manual_scheduled_for(
+            session, routine_id, datetime.datetime.utcnow()
         )
-        if latest_run is not None and latest_run[0] is not None and due_at <= latest_run[0]:
-            due_at = latest_run[0] + datetime.timedelta(microseconds=1)
-        routine.next_run_at = due_at
         routine.run_once_requested = True
         session.commit()
         session.refresh(routine)
@@ -444,11 +548,23 @@ def claim_routine_run(
             session.rollback()
             return False
 
+        run_scheduled_for = scheduled_for
+        if trigger_type == "manual":
+            existing_collision = (
+                session.query(AgentRoutineRun.run_id)
+                .filter_by(routine_id=routine.routine_id, scheduled_for=run_scheduled_for)
+                .first()
+            )
+            if existing_collision is not None or run_scheduled_for.microsecond == 0:
+                run_scheduled_for = _distinct_manual_scheduled_for(
+                    session, routine.routine_id, run_scheduled_for
+                )
+
         run_row = AgentRoutineRun(
             routine_id=routine.routine_id,
             user_id=routine.user_id,
             trigger_type=trigger_type,
-            scheduled_for=scheduled_for,
+            scheduled_for=run_scheduled_for,
             started_at=now,
             status="running",
         )

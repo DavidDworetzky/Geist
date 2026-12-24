@@ -313,9 +313,10 @@ class UserSettingsService:
         factory_config = AgentFactoryConfig.from_user_settings(settings, overrides)
         if factory_config.agent_type == "online":
             from app.services.privacy_policy import enforce_online_inference_policy
+            from app.services.provider_credentials import infer_provider_id_from_base_url
 
             effective_provider_id = (
-                None
+                infer_provider_id_from_base_url(overrides.endpoint)
                 if overrides is not None and overrides.endpoint
                 else settings.default_online_provider
             )

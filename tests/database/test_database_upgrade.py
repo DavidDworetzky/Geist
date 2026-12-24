@@ -629,12 +629,47 @@ def test_adopts_complete_unversioned_pre_media_database(legacy_database):
     command.downgrade(config, "b5d7f9a1c3e6")
     with engine.begin() as connection:
         connection.execute(text("DROP TABLE alembic_version"))
-    assert _classify_legacy_schema(Base.metadata, engine) == "current"
+    assert _classify_legacy_schema(Base.metadata, engine) == "pre_routine_run_history"
     upgrade_database()
     with engine.connect() as connection:
         connection.execute(text("SELECT id FROM media_job"))
         connection.execute(text("SELECT image_model, video_model FROM user_settings"))
         connection.execute(text("SELECT source_message_id, user_edited FROM memory_record"))
+        connection.execute(text("SELECT run_id FROM agent_routine_run"))
+        connection.execute(
+            text("SELECT cron_expression, timezone, agent_type, model FROM agent_routine")
+        )
+
+
+def test_unversioned_pre_routine_run_history_schema_not_classified_as_current(legacy_database):
+    _, engine = legacy_database
+    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE agent_routine_run"))
+        for column in ("cron_expression", "timezone", "agent_type", "model"):
+            connection.execute(text(f"ALTER TABLE agent_routine DROP COLUMN {column}"))
+
+    assert _classify_legacy_schema(Base.metadata, engine) == "pre_routine_run_history"
+    with pytest.raises(RuntimeError, match="agent_routine_run"):
+        _validate_legacy_schema(Base.metadata, engine)
+
+    upgrade_database()
+    _validate_legacy_schema(Base.metadata, engine)
+    with engine.connect() as connection:
+        assert set(MigrationContext.configure(connection).get_current_heads()) == {
+            "a7c4e9b1d3f5"
+        }
+        assert connection.execute(text("SELECT COUNT(*) FROM agent_routine_run")).scalar_one() == 0
+
+
+def test_unversioned_partial_routine_run_history_gap_is_rejected(legacy_database):
+    _, engine = legacy_database
+    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE agent_routine_run"))
+
+    with pytest.raises(RuntimeError, match="agent_routine_run"):
+        _classify_legacy_schema(Base.metadata, engine)
 
 
 @pytest.mark.parametrize("unsupported_gap", ["llama_backend", "agent_goal", "media_job"])

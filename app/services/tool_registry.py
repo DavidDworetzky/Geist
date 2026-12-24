@@ -11,7 +11,14 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import replace
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from adapters.image_generation_adapter import ImageGenerationAdapter
 from adapters.job_status_adapter import JobStatusAdapter
@@ -200,7 +207,10 @@ class RoutineCreateArguments(StrictToolArguments):
     def validate_cron(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return parse_cron(value).expression
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return parse_cron(stripped).expression
 
     @field_validator("timezone")
     @classmethod
@@ -216,6 +226,14 @@ class RoutineCreateArguments(StrictToolArguments):
             return None
         stripped = value.strip()
         return stripped or None
+
+    @model_validator(mode="after")
+    def validate_schedule_choice(self) -> RoutineCreateArguments:
+        if self.interval_minutes is not None and self.cron_expression is not None:
+            raise ValueError("Specify either interval_minutes or cron_expression, not both")
+        if self.interval_minutes is None and self.cron_expression is None:
+            raise ValueError("Specify either interval_minutes or cron_expression")
+        return self
 
 
 _JSON_TYPE_CHECKS: dict[str, type | tuple[type, ...]] = {
@@ -1227,8 +1245,9 @@ def build_default_tool_registry(
         ToolDefinition(
             name="routines.create",
             description=(
-                "Propose a recurring scheduled routine for the current workspace using either "
-                "an interval in minutes or a five-field cron expression with an IANA time zone. "
+                "Propose a recurring scheduled routine for the current workspace. Provide either "
+                "interval_minutes (5-10080) or cron_expression (five-field numeric cron leaving "
+                "at least 5 minutes between runs) with an IANA time zone, not both. "
                 "Requires user approval before saving."
             ),
             arguments_model=RoutineCreateArguments,

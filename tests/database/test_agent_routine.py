@@ -226,3 +226,132 @@ def test_run_history_records_trigger_chat_id_unique_occurrence_and_cascades_dele
     assert delete_routine(routine.routine_id) is True
     with SessionLocal() as session:
         assert session.query(AgentRoutineRun).filter_by(routine_id=routine.routine_id).count() == 0
+
+
+def test_rename_preserves_next_run_at_and_model_and_disabled_cron_are_validated(
+    sqlite_database, monkeypatch
+):
+    from agents.model_catalog import DEFAULT_LOCAL_MODEL
+
+    routine = create_routine(
+        user_id=41,
+        name="Daily summary",
+        prompt="Summarize updates",
+        interval_minutes=1440,
+        now=datetime.datetime(2026, 6, 1, 9, 0, 0),
+    )
+    original_next_run = routine.next_run_at
+    assert original_next_run == datetime.datetime(2026, 6, 2, 9, 0, 0)
+
+    # Resending identical timing fields alongside a rename must NOT push next_run_at out.
+    renamed = update_routine(
+        routine.routine_id,
+        {
+            "name": "Renamed daily summary",
+            "interval_minutes": 1440,
+            "cron_expression": None,
+            "timezone": "UTC",
+        },
+    )
+    assert renamed is not None
+    assert renamed.name == "Renamed daily summary"
+    assert renamed.next_run_at == original_next_run
+
+    # Actually changing timing recomputes next_run_at.
+    rescheduled = update_routine(routine.routine_id, {"interval_minutes": 120})
+    assert rescheduled is not None
+    assert rescheduled.next_run_at != original_next_run
+
+    # Whitespace-only cron_expression normalizes to None instead of raising.
+    cleared = create_routine(
+        user_id=41,
+        name="Blank cron",
+        prompt="Work",
+        interval_minutes=30,
+        cron_expression="   ",
+    )
+    assert cleared.cron_expression is None
+
+    # Incompatible agent_type/model and unknown/non-active local models are rejected.
+    for bad_kwargs in (
+        {"agent_type": "local", "model": "gpt-4o-mini"},
+        {"agent_type": "online", "model": DEFAULT_LOCAL_MODEL},
+        {"agent_type": "online", "model": "unknown-online-model-xyz"},
+        {"agent_type": "local", "model": "some-other-local-model"},
+        {"cron_expression": "* * * * *"},
+    ):
+        with pytest.raises(ValueError):
+            create_routine(user_id=41, name="Invalid", prompt="Nope", **bad_kwargs)
+
+    # Updating agent_type on an existing online-model routine into a mismatch is rejected.
+    online_routine = create_routine(
+        user_id=41,
+        name="Online",
+        prompt="Work",
+        agent_type="online",
+        model="gpt-4o-mini",
+    )
+    with pytest.raises(ValueError):
+        update_routine(online_routine.routine_id, {"agent_type": "local"})
+
+    # Disabled routines still validate cron feasibility via next_fire_after on create and update.
+    validation_calls = []
+
+    def failing_next_fire(expr, after, tz):
+        validation_calls.append((expr, tz))
+        raise ValueError("No valid fire time in timezone")
+
+    monkeypatch.setattr("app.models.database.agent_routine.next_fire_after", failing_next_fire)
+    with pytest.raises(ValueError, match="No valid fire time"):
+        create_routine(
+            user_id=41,
+            name="Disabled cron",
+            prompt="Work",
+            cron_expression="0 9 * * *",
+            timezone="UTC",
+            enabled=False,
+        )
+    assert validation_calls == [("0 9 * * *", "UTC")]
+
+    disabled_interval = create_routine(
+        user_id=41, name="Disabled interval", prompt="Work", interval_minutes=60, enabled=False
+    )
+    with pytest.raises(ValueError, match="No valid fire time"):
+        update_routine(disabled_interval.routine_id, {"cron_expression": "0 9 * * *"})
+
+
+def test_manual_runs_never_collide_with_scheduled_run_at_same_timestamp(sqlite_database):
+    routine = create_routine(user_id=41, name="digest", prompt="Summarize", interval_minutes=60)
+    exact_minute = datetime.datetime(2026, 8, 18, 12, 0, 0)
+    with SessionLocal() as session:
+        stored = session.query(AgentRoutine).filter_by(routine_id=routine.routine_id).one()
+        stored.next_run_at = exact_minute
+        session.commit()
+    routine.next_run_at = exact_minute
+
+    assert claim_routine_run(routine, now=exact_minute + datetime.timedelta(seconds=1)) is True
+    finish_routine_run(routine, "succeeded")
+
+    # Even if a manual run has the exact same whole-second scheduled_for as an existing
+    # scheduled run, claiming it assigns a distinct non-zero-microsecond timestamp.
+    with SessionLocal() as session:
+        stored = session.query(AgentRoutine).filter_by(routine_id=routine.routine_id).one()
+        stored.next_run_at = exact_minute
+        stored.run_once_requested = True
+        session.commit()
+    manual = get_routine(routine.routine_id)
+    assert manual is not None
+    assert claim_routine_run(manual, now=exact_minute + datetime.timedelta(seconds=2)) is True
+    finish_routine_run(manual, "succeeded")
+
+    # Triggering another manual run immediately afterward also succeeds without collision.
+    manual_two = schedule_routine_once(routine.routine_id)
+    assert manual_two is not None
+    assert manual_two.next_run_at is not None
+    assert manual_two.next_run_at.microsecond != 0
+    assert claim_routine_run(manual_two, now=manual_two.next_run_at + datetime.timedelta(seconds=1))
+    finish_routine_run(manual_two, "succeeded")
+
+    runs = list_routine_runs(routine.routine_id, user_id=41)
+    assert len(runs) == 3
+    assert [run.trigger_type for run in runs] == ["manual", "manual", "schedule"]

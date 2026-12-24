@@ -224,29 +224,63 @@ const RoutinesSection: React.FC = () => {
       setSaving(true);
       setError(null);
       const isEditing = editingId !== null;
+      const original = isEditing
+        ? routines.find((item) => item.routine_id === editingId) || null
+        : null;
       const payload: Record<string, unknown> = {
         name: name.trim(),
         prompt: prompt.trim(),
       };
-      if (scheduleMode === 'cron') {
-        payload.cron_expression = cronExpression.trim();
-        payload.timezone = timezone.trim();
-      } else {
-        payload.interval_minutes = intervalMinutes;
-        if (isEditing) {
-          payload.cron_expression = null;
-          payload.timezone = 'UTC';
+      if (isEditing && original) {
+        if (scheduleMode === 'cron') {
+          const nextCron = cronExpression.trim();
+          const nextTz = timezone.trim();
+          if (nextCron !== (original.cron_expression || '')) {
+            payload.cron_expression = nextCron;
+          }
+          if (nextTz !== (original.timezone || 'UTC')) {
+            payload.timezone = nextTz;
+          }
+        } else {
+          if (original.cron_expression !== null) {
+            payload.cron_expression = null;
+          }
+          if (intervalMinutes !== original.interval_minutes) {
+            payload.interval_minutes = intervalMinutes;
+          }
+          if (original.cron_expression !== null && (original.timezone || 'UTC') !== 'UTC') {
+            payload.timezone = 'UTC';
+          }
         }
-      }
-      if (agentType) {
-        payload.agent_type = agentType;
-      } else if (isEditing) {
-        payload.agent_type = null;
-      }
-      if (model.trim()) {
-        payload.model = model.trim();
-      } else if (isEditing) {
-        payload.model = null;
+        const nextAgentType = agentType || null;
+        if (nextAgentType !== (original.agent_type ?? null)) {
+          payload.agent_type = nextAgentType;
+        }
+        const nextModel = model.trim() || null;
+        if (nextModel !== (original.model ?? null)) {
+          payload.model = nextModel;
+        }
+      } else {
+        if (scheduleMode === 'cron') {
+          payload.cron_expression = cronExpression.trim();
+          payload.timezone = timezone.trim();
+        } else {
+          payload.interval_minutes = intervalMinutes;
+          if (isEditing) {
+            payload.cron_expression = null;
+            payload.timezone = 'UTC';
+          }
+        }
+        if (agentType) {
+          payload.agent_type = agentType;
+        } else if (isEditing) {
+          payload.agent_type = null;
+        }
+        if (model.trim()) {
+          payload.model = model.trim();
+        } else if (isEditing) {
+          payload.model = null;
+        }
       }
 
       const response = await fetch(

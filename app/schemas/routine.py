@@ -33,7 +33,10 @@ class RoutineCreate(BaseModel):
     def validate_cron_expression(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return parse_cron(value).expression
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return parse_cron(stripped).expression
 
     @field_validator("timezone")
     @classmethod
@@ -78,7 +81,10 @@ class RoutineUpdate(BaseModel):
     def validate_optional_cron(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return parse_cron(value).expression
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return parse_cron(stripped).expression
 
     @field_validator("timezone")
     @classmethod
