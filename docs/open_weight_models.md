@@ -158,6 +158,36 @@ OpenRouter ZDR before confidential workloads.
 
 See the [OpenRouter model page](https://openrouter.ai/deepseek/deepseek-v4-pro-0813).
 
+## OpenRouter-hosted Mistral 5 Nano
+
+Set `OPENROUTER_API_KEY` and select provider `openrouter` with model
+`mistralai/mistral-5-nano` (canonical alias
+`mistralai/mistral-5-nano-20261217`). Released in Public Preview on
+December 17, 2026, Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`)
+is a 95.2B-total / 6.7B-active open-weight mixture-of-experts model
+jointly pretrained with NVIDIA through the Nemotron Coalition and
+post-trained by Mistral. It provides a 1,048,576-token context window,
+a 262,144-token max output limit, multimodal text/image input, streaming,
+native tools, and JSON-schema structured outputs.
+
+Reasoning is mandatory (supported efforts: `low`, `high`, `max`); Geist
+defaults to `high` when no reasoning effort is supplied and omits the
+unsupported `n` and `temperature` parameters while preserving supported
+sampling, stop, tool, and response-format parameters. Because the 95.2B
+checkpoint exceeds Geist's local weight threshold and uses the new
+`mistral5` architecture, Geist exposes it as a hosted OpenRouter model
+rather than a curated local artifact.
+
+OpenRouter serves the model through Mistral's ZDR-listed endpoint
+(`mistral/zdr`, $0.0525/$0.15 per million input/output tokens during the
+50% preview discount; $0.105/$0.30 standard) alongside Mistral's
+contributor endpoint (`mistral/contributor`, $0.042/$0.12 promo); enforce
+OpenRouter ZDR and re-check endpoint policy before confidential workloads.
+
+See the [OpenRouter model page](https://openrouter.ai/mistralai/mistral-5-nano),
+[Mistral documentation](https://docs.mistral.ai/models/mistral-5-nano), and
+[Hugging Face model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
+
 ## OpenRouter-hosted Particle-1
 
 Set `OPENROUTER_API_KEY` and select `particle-ai/particle-1`. The stable route

@@ -586,6 +586,33 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "non-ZDR MiniMax endpoint; do not use for confidential workloads."
         ),
     ),
+    ModelSpec(
+        "mistralai/mistral-5-nano",
+        "Mistral 5 Nano",
+        "mistral",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=262144,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        parameter_count="95.2B",
+        activated_parameters="6.7B",
+        unsupported_parameters=("n", "temperature"),
+        mandatory_reasoning_effort="high",
+        aliases=("mistralai/mistral-5-nano-20261217",),
+        local=False,
+        performance_note=(
+            "Public Preview open-weight Mistral 5 Nano MoE (95.2B total, 6.7B active) "
+            "on OpenRouter with vision, mandatory reasoning (defaults to high), native "
+            "tools, and structured outputs. Default routing can use Mistral's "
+            "contributor endpoint alongside Mistral's ZDR-listed endpoint; enforce "
+            "OpenRouter ZDR before confidential workloads."
+        ),
+    ),
     # Heavyweight models are deliberately server-backed.
     ModelSpec(
         "zai-org/GLM-4.7-Flash",
@@ -1203,6 +1230,8 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
     # trillion-parameter load.
     if "qwen3.8-max" in value:
         return get_model_spec("qwen/qwen3.8-max")
+    if "mistral-5-nano" in value or "mistral-5-0-nano" in value:
+        return get_model_spec("mistralai/mistral-5-nano")
     if "moonshotai/kimi-k2" in value:
         return get_model_spec("kimi-k2.5")
     if "zai-org/glm-5" in value:

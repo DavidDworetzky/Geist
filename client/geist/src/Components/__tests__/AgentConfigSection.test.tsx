@@ -769,6 +769,43 @@ describe('AgentConfigSection', () => {
       expect(screen.getByText(performanceNote)).toBeInTheDocument();
     });
 
+    it('shows Mistral 5 Nano guidance from live OpenRouter catalog data', async () => {
+      const performanceNote = 'Public Preview Mistral 5 Nano MoE route; enforce OpenRouter ZDR.';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          providers: {
+            openrouter: [{
+              id: 'mistralai/mistral-5-nano',
+              name: 'Mistral 5 Nano',
+              provider: 'openrouter',
+              context_window: 1048576,
+              max_output_tokens: 262144,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supports_streaming: true,
+              recommended: true,
+              family: 'mistral',
+              performance_note: performanceNote,
+            }],
+          },
+          last_updated: null,
+        }),
+      });
+
+      render(
+        <AgentConfigSection
+          {...defaultProps}
+          onlineProvider="openrouter"
+          onlineModel="mistralai/mistral-5-nano"
+        />
+      );
+
+      expect(await screen.findByRole('option', { name: 'Mistral 5 Nano' })).toBeInTheDocument();
+      expect(screen.getByText(performanceNote)).toBeInTheDocument();
+    });
+
     it('shows Particle-1 guidance from live OpenRouter catalog data', async () => {
       const performanceNote = 'Low-cost analytics route; enforce OpenRouter ZDR.';
       global.fetch = jest.fn().mockResolvedValue({
