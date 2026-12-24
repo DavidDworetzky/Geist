@@ -108,6 +108,101 @@ def test_qwen3_8_uses_pinned_platform_artifacts(tmp_path: Path):
     assert local_artifact_supported(gguf, system="Darwin", machine="arm64") is False
 
 
+def test_muse_glimmer_uses_pinned_platform_artifacts(tmp_path: Path):
+    expected_specs = (
+        (
+            "meta-models/Muse-Glimmer-1.5-30B",
+            {
+                "id": "muse-glimmer-1.5-30b-4bit-mlx",
+                "repo_id": "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+                "revision": "1ede117ae1ba2dc0b9fa8bc840bf5bd809d6b607",
+                "size_bytes": 19_542_740_241,
+                "quantization": "4-bit",
+            },
+            {
+                "id": "muse-glimmer-1.5-30b-int4-q4-k-gguf",
+                "repo_id": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+                "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+                "filename": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                "size_bytes": 15_686_273_440,
+                "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+                "quantization": "Q4_K",
+            },
+        ),
+        (
+            "meta-models/Muse-Glimmer-30B",
+            {
+                "id": "muse-glimmer-30b-4bit-mlx",
+                "repo_id": "mlx-community/Muse-Glimmer-30B-4bit",
+                "revision": "3e7677d7a40d348a3daba263a2b1c0aa41910710",
+                "size_bytes": 19_443_246_692,
+                "quantization": "4-bit",
+            },
+            {
+                "id": "muse-glimmer-30b-q4-k-m-gguf",
+                "repo_id": "meta-models/Muse-Glimmer-30B-GGUF",
+                "revision": "b44f1072cf75e918a1b82a3a17b45c4389b076e7",
+                "filename": "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+                "size_bytes": 16_756_683_904,
+                "sha256": "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e",
+                "quantization": "Q4_K_M",
+            },
+        ),
+    )
+
+    runtime = tmp_path / "runtime"
+    server = runtime / "cpu" / "llama-server"
+    server.parent.mkdir(parents=True, exist_ok=True)
+    server.write_bytes(b"binary")
+    server.chmod(0o755)
+
+    for model_id, expected_mlx, expected_gguf in expected_specs:
+        by_backend: dict[str, list[LocalModelArtifact]] = {}
+        for item in CURATED_LOCAL_ARTIFACTS:
+            if item.model_id == model_id:
+                by_backend.setdefault(item.backend, []).append(item)
+        assert {backend: len(items) for backend, items in by_backend.items()} == {
+            "mlx_llama": 1,
+            "llama_server": 1,
+        }
+
+        mlx = by_backend["mlx_llama"][0]
+        assert mlx.id == expected_mlx["id"]
+        assert mlx.repo_id == expected_mlx["repo_id"]
+        assert mlx.revision == expected_mlx["revision"]
+        assert mlx.size_bytes == expected_mlx["size_bytes"]
+        assert mlx.quantization == expected_mlx["quantization"]
+        assert mlx.license == "Apache-2.0"
+        assert mlx.supports_tool_calling is True
+        assert mlx.allow_patterns == ("*.json", "*.jinja", "*.safetensors")
+        assert local_artifact_supported(mlx, system="Darwin", machine="arm64") is True
+        assert local_artifact_supported(mlx, system="Linux", machine="x86_64") is False
+
+        gguf = by_backend["llama_server"][0]
+        assert gguf.id == expected_gguf["id"]
+        assert gguf.repo_id == expected_gguf["repo_id"]
+        assert gguf.revision == expected_gguf["revision"]
+        assert gguf.filename == expected_gguf["filename"]
+        assert gguf.size_bytes == expected_gguf["size_bytes"]
+        assert gguf.sha256 == expected_gguf["sha256"]
+        assert gguf.quantization == expected_gguf["quantization"]
+        assert gguf.license == "Apache-2.0"
+        assert gguf.supports_tool_calling is True
+        assert (
+            local_artifact_supported(
+                gguf,
+                system="Linux",
+                machine="x86_64",
+                environment={
+                    "GEIST_LLAMA_RUNTIME_ROOT": str(runtime),
+                    "GEIST_LLAMA_ACCELERATION": "cpu",
+                },
+            )
+            is True
+        )
+        assert local_artifact_supported(gguf, system="Darwin", machine="arm64") is False
+
+
 def test_linux_gguf_is_unsupported_without_a_llama_runtime(tmp_path: Path):
     gguf = next(
         artifact for artifact in CURATED_LOCAL_ARTIFACTS if artifact.backend == "llama_server"

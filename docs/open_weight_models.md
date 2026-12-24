@@ -8,7 +8,8 @@ catalog lives in `agents/model_catalog.py`.
 ## Baseline families
 
 Local reference checkpoints cover Llama, Qwen 2.5/3, Mistral, Phi, SmolLM,
-Gemma text, Granite, OLMo, GLM 4 9B Chat HF, gpt-oss, and DeepSeek distillations.
+Gemma text, Granite, OLMo, GLM 4 9B Chat HF, gpt-oss, Inkling 2 Mini,
+Muse Glimmer 30B / 1.5 30B, and DeepSeek distillations.
 Gemini 3.8 Flash is available only as a hosted API model. Kimi K2.5, GLM 4.7
 Flash/5.2, full DeepSeek R1, Llama 70B, Qwen 72B, Mixtral 8x7B, gpt-oss 120B,
 and OpenRouter's GPT-6.1 Terra, Ling 3.1 Flash, Inception Mercury 3, Fireworks
@@ -694,6 +695,47 @@ The online agent appends `/chat/completions` when the supplied endpoint is a
 base `/v1` URL.
 For persisted self-hosted settings, set `OPENAI_COMPATIBLE_BASE_URL` to that
 base URL and optionally set `API_KEY`.
+
+## Local Muse Glimmer 1.5 30B and Muse Glimmer 30B
+
+Geist catalogs Meta Superintelligence Labs' Apache-2.0, ungated dense 30B local
+models (`~29.6B` total parameters including the vision encoder; `27.85B` text
+decoder) for text-only local inference:
+
+- `meta-models/Muse-Glimmer-1.5-30B` (December 18, 2026 release, `1,048,576`-token
+  context window):
+  - Apple Silicon (`Darwin/arm64`) MLX 4-bit snapshot:
+    `mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit` (`~19.5 GB`), executed through
+    Geist's in-repo `agents/architectures/muse_glimmer` MLX implementation on
+    pinned `mlx-lm==0.31.3` (multimodal vision weights are stripped during
+    `Model.sanitize()`).
+  - Linux/Windows x86_64 GGUF (`llama_server`):
+    `meta-models/Muse-Glimmer-1.5-30B-GGUF`
+    (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, `~15.7 GB`), Meta's official
+    QAD-trained INT4 weights preserved in `Q4_K`.
+- `meta-models/Muse-Glimmer-30B` (August 10, 2026 release, `131,072`-token
+  context window):
+  - Apple Silicon (`Darwin/arm64`) MLX 4-bit snapshot:
+    `mlx-community/Muse-Glimmer-30B-4bit` (`~19.4 GB`).
+  - Linux/Windows x86_64 GGUF (`llama_server`):
+    `meta-models/Muse-Glimmer-30B-GGUF`
+    (`Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf`, `~16.8 GB`).
+
+Both models use the `muse_glimmer` hybrid attention architecture (39 local
+sliding-window RoPE layers with window 2048 and 13 global NoPE layers,
+centered RMSNorm, attention output gate, `output_multiplier`, and
+`final_logit_softcapping = 20.0`), recipient-channel responses (`to=self`,
+`to=commentary`, `to=user`), and ATEM `<atem:function_calls>` native tool
+calling. Geist defaults `reasoning_effort="low"` (1.5) and
+`reasoning_strength="low"` (1.0) on local MLX chat templates unless overridden
+in `chat_template_kwargs`, strips private `to=self` reasoning while streaming
+`to=user` / `to=commentary` text, and parses ATEM tool calls fail-closed.
+32 GB+ unified memory is recommended on Apple Silicon.
+
+See the [Muse Glimmer 1.5 announcement](https://research.meta.ai/blog/muse-glimmer-1-5),
+[deployment guide](https://dev.meta.ai/docs/muse-glimmer/deploy),
+[Muse Glimmer 1.5 model card](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B),
+and [Muse Glimmer 1.0 model card](https://huggingface.co/meta-models/Muse-Glimmer-30B).
 
 ## Local inference performance
 
