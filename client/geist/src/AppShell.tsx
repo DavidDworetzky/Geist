@@ -33,6 +33,12 @@ const navItems: NavItem[] = [
     ),
   },
   {
+    name: 'Media',
+    path: '/media',
+    description: 'Generated images and videos',
+    icon: <svg viewBox="0 0 24 24" aria-hidden="true"><path fillRule="evenodd" d="M3 3h18v18H3zM5 5v11l5-6 4 5 2-2 3 3V5zM17 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"/></svg>,
+  },
+  {
     name: 'Models',
     path: '/models',
     description: 'Local and online',
@@ -77,6 +83,7 @@ const navItems: NavItem[] = [
 function pageTitle(pathname: string): string {
   if (pathname.startsWith('/workflows')) return 'Workflows';
   if (pathname.startsWith('/files')) return 'Files';
+  if (pathname.startsWith('/media')) return 'Media';
   if (pathname.startsWith('/models')) return 'Models';
   if (pathname.startsWith('/tools')) return 'Tools';
   if (pathname.startsWith('/settings')) return 'Settings';

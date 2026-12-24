@@ -205,6 +205,11 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
     missing_tables.discard(OAUTH_TABLE)
     missing_tables.discard("provider_credential")
     missing_tables.discard("agent_routine_run")
+    # A pre-media database lacks the entire migration. Reject partial gaps.
+    media_columns = {("user_settings", "image_model"), ("user_settings", "video_model")}
+    if "media_job" in missing_tables and media_columns <= missing_column_gaps:
+        missing_tables.remove("media_job")
+        missing_column_gaps.difference_update(media_columns)
     routine_gap = ("agent_routine", "run_once_requested")
     missing_column_gaps.difference_update(
         {
@@ -217,6 +222,8 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
             ("user_settings", "llama_allow_system_ram"),
             ("user_settings", "privacy_mode"),
             ("chat_session", "local_only_taint"),
+            ("memory_record", "source_message_id"),
+            ("memory_record", "user_edited"),
         }
     )
     routine_missing = "agent_routine" in missing_tables or routine_gap in missing_column_gaps

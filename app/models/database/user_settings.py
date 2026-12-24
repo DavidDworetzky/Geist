@@ -26,6 +26,8 @@ class UserSettings(Base):
     # Default agent preferences
     default_agent_type = Column(String, default="local")  # 'local' or 'online'
     default_local_model = Column(String, default=default_local_model_id)
+    image_model = Column(String, nullable=True)
+    video_model = Column(String, nullable=True)
     default_local_artifact_id = Column(String, nullable=True)
     llama_backend = Column(String, nullable=True)
     llama_gpu_device_ids = Column(JSON, default=list)
@@ -100,6 +102,8 @@ class UserSettingsModel:
     agent_permissions: dict[str, Any]
     create_date: datetime.datetime
     update_date: datetime.datetime
+    image_model: str | None = None
+    video_model: str | None = None
     llama_allow_system_ram: bool = False
     privacy_mode: Literal["standard", "strict_zdr", "local_only"] = "standard"
 
@@ -139,6 +143,8 @@ def get_user_settings(user_id: int) -> UserSettingsModel | None:
                 backup_providers=settings.backup_providers or [],
                 ui_preferences=settings.ui_preferences or {},
                 agent_permissions=settings.agent_permissions or {},
+                image_model=settings.image_model,
+                video_model=settings.video_model,
                 privacy_mode=settings.privacy_mode or "standard",
                 create_date=settings.create_date,
                 update_date=settings.update_date,
@@ -206,6 +212,8 @@ def create_default_user_settings(user_id: int) -> UserSettingsModel:
             backup_providers=settings.backup_providers or [],
             ui_preferences=settings.ui_preferences or {},
             agent_permissions=settings.agent_permissions or {},
+            image_model=settings.image_model,
+            video_model=settings.video_model,
             privacy_mode=settings.privacy_mode or "standard",
             create_date=settings.create_date,
             update_date=settings.update_date,
@@ -259,6 +267,8 @@ def update_user_settings(user_id: int, updates: dict[str, Any]) -> UserSettingsM
             backup_providers=settings.backup_providers or [],
             ui_preferences=settings.ui_preferences or {},
             agent_permissions=settings.agent_permissions or {},
+            image_model=settings.image_model,
+            video_model=settings.video_model,
             privacy_mode=settings.privacy_mode or "standard",
             create_date=settings.create_date,
             update_date=settings.update_date,

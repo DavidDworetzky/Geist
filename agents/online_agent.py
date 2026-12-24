@@ -11,6 +11,7 @@ import re
 import uuid
 from collections.abc import Iterator
 from copy import deepcopy
+from threading import Event
 from typing import Any, cast
 
 import httpx
@@ -880,10 +881,14 @@ class OnlineAgent(BaseAgent):
         messages: list[ChatMessage],
         tools: list[ToolDefinition],
         config: ModelRequestConfig,
+        *,
+        cancellation: Event | None = None,
     ) -> Iterator[ModelEvent]:
         """Normalize provider-native tool calls into Geist's small Python contract."""
         last_error: Exception | None = None
         for attempt in range(max(1, self.max_retries)):
+            if cancellation is not None and cancellation.is_set():
+                return
             emitted_event = False
             try:
                 events = (
@@ -896,6 +901,8 @@ class OnlineAgent(BaseAgent):
                     yield event
                 return
             except (httpx.RequestError, NativeProviderError) as error:
+                if cancellation is not None and cancellation.is_set():
+                    return
                 retryable = not isinstance(error, NativeProviderError) or error.retryable
                 if emitted_event or not retryable:
                     raise
@@ -912,6 +919,8 @@ class OnlineAgent(BaseAgent):
             self.backup_providers,
             key=lambda provider: int(provider.get("priority", 1)),
         ):
+            if cancellation is not None and cancellation.is_set():
+                return
             backup_url = str(backup.get("base_url") or "").strip()
             backup_model = str(backup.get("model") or self.model).strip()
             if not backup_url:
@@ -937,7 +946,9 @@ class OnlineAgent(BaseAgent):
                 continue
             emitted_event = False
             try:
-                for event in backup_agent.stream_model_turn(messages, tools, config):
+                for event in backup_agent.stream_model_turn(
+                    messages, tools, config, cancellation=cancellation
+                ):
                     emitted_event = True
                     yield event
                 return

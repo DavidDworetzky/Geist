@@ -767,7 +767,7 @@ def test_inference_hosts_router_only_mounted_for_loopback():
 
     remote_app = create_app(loopback_only=False)
     loopback_app = create_app(loopback_only=True)
-    remote_paths = {route.path for route in remote_app.routes}
-    loopback_paths = {route.path for route in loopback_app.routes}
+    remote_paths = set(remote_app.openapi()["paths"])
+    loopback_paths = set(loopback_app.openapi()["paths"])
     assert "/api/v1/inference-hosts/pair" not in remote_paths
     assert "/api/v1/inference-hosts/pair" in loopback_paths

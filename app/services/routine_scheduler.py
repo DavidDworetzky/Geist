@@ -27,6 +27,7 @@ from app.models.database.agent_routine import (
     finish_routine_run,
     get_due_routines,
 )
+from app.services.media import MediaBusyError
 from app.services.privacy_policy import PrivacyPolicyError
 
 
@@ -133,6 +134,9 @@ class RoutineScheduler:
                         self._record_outcome(routine, "succeeded")
                     else:
                         self._record_outcome(routine, "succeeded", None, chat_id)
+            except MediaBusyError as exc:
+                if not cancellation.is_set():
+                    self._record_outcome(routine, "failed", str(exc))
             except Exception as error:
                 logger.exception("Routine %s failed", routine.routine_id)
                 if not cancellation.is_set():

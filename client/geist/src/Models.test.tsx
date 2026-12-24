@@ -128,6 +128,30 @@ beforeEach(() => {
   }) as jest.Mock;
 });
 
+it('edits video defaults under Local without switching the chat model', async () => {
+  const original = global.fetch;
+  global.fetch = jest.fn((url, options) => url === '/api/v1/media/models'
+    ? Promise.resolve({ ok: true, json: async () => [
+      { kind: 'video', title: 'Wan', id: 'wan-1.3b', components: [], installed: true, supported: true },
+      { kind: 'image', title: 'Klein', id: 'flux-klein-4b', components: [], installed: true, supported: true },
+    ] } as Response)
+    : original(url, options));
+  render(<Models />);
+  expect(await screen.findByRole('region', { name: 'Image models' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Video' }));
+  expect(screen.queryByRole('region', { name: 'Image models' })).toBeNull();
+  expect(screen.getByRole('region', { name: 'Video models' })).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Manage video LoRAs' })).toBeVisible();
+  expect(mockUpdateSettings).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText('Default video model'), { target: { value: 'wan-1.3b' } });
+  await screen.findByText('Video default saved.');
+  expect(mockUpdateSettings).toHaveBeenCalledWith({ video_model: 'wan-1.3b' });
+  fireEvent.click(screen.getByRole('tab', { name: 'Online' }));
+  expect(screen.queryByText('Manage video LoRAs')).toBeNull();
+  expect(screen.getByRole('checkbox', { name: /Use the online image API/ })).toBeVisible();
+  expect(mockUpdateSettings).toHaveBeenCalledTimes(1);
+});
+
 it('separates local models from online models', async () => {
   render(<Models />);
 
