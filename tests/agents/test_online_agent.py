@@ -217,11 +217,20 @@ class TestOnlineAgentInitialization:
             "openai/gpt-6.1-terra",
             "openai/gpt-6.1-terra-20261026",
             "particle-ai/particle-1",
+            "z-ai/glm-5.4",
+            "z-ai/glm-5.4-20261202",
+            "minimax/minimax-m4",
+            "minimax/minimax-m4-20261203",
+            "deepseek/deepseek-v4-pro-0813",
+            "deepseek/deepseek-v4-pro-20260813",
             "fireworks/ember-1",
+            "inception/mercury-3",
             "inclusionai/ling-3.1-flash",
             "qwen/qwen3.8-flash",
+            "ibm-granite/granite-4.2-8b",
             "deepseek/deepseek-v4.1-flash-1017",
             "deepseek/deepseek-v4.1-flash",
+            "tencent/hy4",
             "tencent/hy4-preview",
             "z-ai/glm-5.3-flash",
             "stealth/union-alpha",
@@ -604,6 +613,45 @@ class TestOnlineAgentAPIRequests:
                 assert "reasoning" not in payload
                 assert payload["tools"][0]["function"]["name"] == "lookup"
 
+    def test_granite42_8b_omits_unsupported_n_and_keeps_native_tools(self):
+        context = create_mock_agent_context()
+
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-openrouter-key"}):
+            agent = OnlineAgent(
+                agent_context=context,
+                base_url="https://openrouter.ai/api/v1",
+                model="ibm-granite/granite-4.2-8b",
+            )
+
+            with patch.object(agent.client, "post") as mock_post:
+                mock_response = Mock(status_code=200)
+                mock_response.json.return_value = OPENAI_RESPONSE
+                mock_post.return_value = mock_response
+
+                agent._make_request(
+                    {
+                        "model": "ibm-granite/granite-4.2-8b",
+                        "messages": [{"role": "user", "content": "Test prompt"}],
+                        "n": 1,
+                        "temperature": 1.0,
+                        "top_p": 0.95,
+                        "frequency_penalty": 0.0,
+                        "presence_penalty": 0.0,
+                        "stop": "END",
+                        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                    }
+                )
+
+                payload = mock_post.call_args.kwargs["json"]
+                assert "n" not in payload
+                assert payload["temperature"] == 1.0
+                assert payload["top_p"] == 0.95
+                assert payload["frequency_penalty"] == 0.0
+                assert payload["presence_penalty"] == 0.0
+                assert payload["stop"] == "END"
+                assert payload["tools"][0]["function"]["name"] == "lookup"
+                assert "reasoning" not in payload
+
     def test_ember1_omits_unsupported_n_and_preserves_native_tools(self):
         context = create_mock_agent_context()
 
@@ -646,6 +694,160 @@ class TestOnlineAgentAPIRequests:
                 assert payload["frequency_penalty"] == 0.2
                 assert payload["presence_penalty"] == 0.1
                 assert payload["stop"] == "END"
+                assert payload["tools"][0]["function"]["name"] == "lookup"
+                assert payload["tool_choice"] == "auto"
+                assert payload["response_format"]["type"] == "json_schema"
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["z-ai/glm-5.4", "z-ai/glm-5.4-20261202"],
+    )
+    def test_glm54_omits_n_and_preserves_sampling_reasoning_and_tools(
+        self, model_id
+    ):
+        context = create_mock_agent_context()
+
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-openrouter-key"}):
+            agent = OnlineAgent(
+                agent_context=context,
+                base_url="https://openrouter.ai/api/v1",
+                model=model_id,
+            )
+
+            with patch.object(agent.client, "post") as mock_post:
+                mock_response = Mock(status_code=200)
+                mock_response.json.return_value = OPENAI_RESPONSE
+                mock_post.return_value = mock_response
+
+                agent._make_request(
+                    {
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": "Test prompt"}],
+                        "n": 1,
+                        "temperature": 0.7,
+                        "top_p": 0.95,
+                        "frequency_penalty": 0.2,
+                        "presence_penalty": 0.1,
+                        "stop": "END",
+                        "reasoning": {"effort": "high"},
+                        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                        "tool_choice": "auto",
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {"name": "answer", "schema": {"type": "object"}},
+                        },
+                    }
+                )
+
+                payload = mock_post.call_args.kwargs["json"]
+                assert "n" not in payload
+                assert payload["temperature"] == 0.7
+                assert payload["top_p"] == 0.95
+                assert payload["frequency_penalty"] == 0.2
+                assert payload["presence_penalty"] == 0.1
+                assert payload["stop"] == "END"
+                assert payload["reasoning"] == {"effort": "high"}
+                assert payload["tools"][0]["function"]["name"] == "lookup"
+                assert payload["tool_choice"] == "auto"
+                assert payload["response_format"]["type"] == "json_schema"
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["minimax/minimax-m4", "minimax/minimax-m4-20261203"],
+    )
+    def test_minimax_m4_filters_unsupported_fields_and_preserves_tools(
+        self, model_id
+    ):
+        context = create_mock_agent_context()
+
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-openrouter-key"}):
+            agent = OnlineAgent(
+                agent_context=context,
+                base_url="https://openrouter.ai/api/v1",
+                model=model_id,
+            )
+
+            with patch.object(agent.client, "post") as mock_post:
+                mock_response = Mock(status_code=200)
+                mock_response.json.return_value = OPENAI_RESPONSE
+                mock_post.return_value = mock_response
+
+                agent._make_request(
+                    {
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": "Test prompt"}],
+                        "n": 1,
+                        "temperature": 0.7,
+                        "top_p": 0.9,
+                        "frequency_penalty": 0.2,
+                        "presence_penalty": 0.1,
+                        "stop": "END",
+                        "reasoning": {"effort": "medium"},
+                        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                        "tool_choice": "auto",
+                        "response_format": {"type": "json_object"},
+                    }
+                )
+
+                payload = mock_post.call_args.kwargs["json"]
+                for removed in ("n", "frequency_penalty", "presence_penalty", "stop"):
+                    assert removed not in payload
+                assert payload["temperature"] == 0.7
+                assert payload["top_p"] == 0.9
+                assert payload["reasoning"] == {"effort": "medium"}
+                assert payload["tools"][0]["function"]["name"] == "lookup"
+                assert payload["tool_choice"] == "auto"
+                assert payload["response_format"] == {"type": "json_object"}
+
+    @pytest.mark.parametrize(
+        "model_id",
+        ["deepseek/deepseek-v4-pro-0813", "deepseek/deepseek-v4-pro-20260813"],
+    )
+    def test_deepseek_v4_pro_0813_omits_n_and_preserves_sampling_and_tools(
+        self, model_id
+    ):
+        context = create_mock_agent_context()
+
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-openrouter-key"}):
+            agent = OnlineAgent(
+                agent_context=context,
+                base_url="https://openrouter.ai/api/v1",
+                model=model_id,
+            )
+
+            with patch.object(agent.client, "post") as mock_post:
+                mock_response = Mock(status_code=200)
+                mock_response.json.return_value = OPENAI_RESPONSE
+                mock_post.return_value = mock_response
+
+                agent._make_request(
+                    {
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": "Test prompt"}],
+                        "n": 1,
+                        "temperature": 0.7,
+                        "top_p": 0.9,
+                        "frequency_penalty": 0.2,
+                        "presence_penalty": 0.1,
+                        "stop": "END",
+                        "reasoning": {"effort": "high"},
+                        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                        "tool_choice": "auto",
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {"name": "answer", "schema": {"type": "object"}},
+                        },
+                    }
+                )
+
+                payload = mock_post.call_args.kwargs["json"]
+                assert "n" not in payload
+                assert payload["temperature"] == 0.7
+                assert payload["top_p"] == 0.9
+                assert payload["frequency_penalty"] == 0.2
+                assert payload["presence_penalty"] == 0.1
+                assert payload["stop"] == "END"
+                assert payload["reasoning"] == {"effort": "high"}
                 assert payload["tools"][0]["function"]["name"] == "lookup"
                 assert payload["tool_choice"] == "auto"
                 assert payload["response_format"]["type"] == "json_schema"
@@ -807,6 +1009,53 @@ class TestOnlineAgentAPIRequests:
                 assert payload["tool_choice"] == "auto"
                 assert payload["response_format"]["type"] == "json_schema"
 
+    def test_mercury3_filters_unsupported_defaults_and_preserves_native_tools(self):
+        context = create_mock_agent_context()
+
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-openrouter-key"}):
+            agent = OnlineAgent(
+                agent_context=context,
+                base_url="https://openrouter.ai/api/v1",
+                model="inception/mercury-3",
+            )
+
+            with patch.object(agent.client, "post") as mock_post:
+                mock_response = Mock(status_code=200)
+                mock_response.json.return_value = OPENAI_RESPONSE
+                mock_post.return_value = mock_response
+
+                agent._make_request(
+                    {
+                        "model": "inception/mercury-3",
+                        "messages": [{"role": "user", "content": "Test prompt"}],
+                        "n": 1,
+                        "temperature": 0.7,
+                        "top_p": 0.9,
+                        "frequency_penalty": 0.2,
+                        "presence_penalty": 0.1,
+                        "stop": "END",
+                        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                        "tool_choice": "auto",
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {"name": "result", "schema": {"type": "object"}},
+                        },
+                        "reasoning": {"effort": "high"},
+                    }
+                )
+
+                payload = mock_post.call_args.kwargs["json"]
+                assert "n" not in payload
+                assert "top_p" not in payload
+                assert "frequency_penalty" not in payload
+                assert "presence_penalty" not in payload
+                assert payload["reasoning"] == {"effort": "high"}
+                assert payload["temperature"] == 0.7
+                assert payload["stop"] == "END"
+                assert payload["tools"][0]["function"]["name"] == "lookup"
+                assert payload["tool_choice"] == "auto"
+                assert payload["response_format"]["type"] == "json_schema"
+
     def test_muse_spark_open_applies_reasoning_and_preserves_native_tools(self):
         context = create_mock_agent_context()
 
@@ -962,14 +1211,15 @@ class TestOnlineAgentAPIRequests:
                 assert payload["presence_penalty"] == 0.0
                 assert payload["stop"] == "END"
 
-    def test_hy4_preview_omits_unsupported_defaults_and_keeps_native_tools(self):
+    @pytest.mark.parametrize("model_id", ["tencent/hy4", "tencent/hy4-preview"])
+    def test_hy4_models_omit_unsupported_defaults_and_keep_native_tools(self, model_id):
         context = create_mock_agent_context()
 
         with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-openrouter-key"}):
             agent = OnlineAgent(
                 agent_context=context,
                 base_url="https://openrouter.ai/api/v1",
-                model="tencent/hy4-preview",
+                model=model_id,
             )
 
             with patch.object(agent.client, "post") as mock_post:
@@ -979,7 +1229,7 @@ class TestOnlineAgentAPIRequests:
 
                 agent._make_request(
                     {
-                        "model": "tencent/hy4-preview",
+                        "model": model_id,
                         "messages": [{"role": "user", "content": "Test prompt"}],
                         "n": 1,
                         "top_p": 1.0,

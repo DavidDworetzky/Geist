@@ -45,7 +45,7 @@ def _build_sqlite_engine(tmp_path: Path, mode: str):
     configured_engine = configure_database(DatabaseConfig(provider="sqlite", database_url=database_url))
     try:
         config = _alembic_config()
-        command.stamp(config, "d2e5f8a1b4c7")
+        command.stamp(config, "c9f42a1e80bd")
         command.upgrade(config, "head")
     finally:
         Session.remove()

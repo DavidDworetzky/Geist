@@ -1,4 +1,7 @@
+import { MediaCard } from '../Media';
 import React, { forwardRef, memo, useState } from 'react';
+import CitedAnswer from './CitedAnswer';
+import type { MessageMatch } from './ChatMessageSearch';
 import { useBranding } from '../branding';
 import { ChatHistory, ChatPair, ToolApprovalDecision, ToolCallStatus } from '../chatTypes';
 
@@ -35,21 +38,76 @@ function shouldShowAgenticPlan(orchestration: ChatPair['orchestration']): boolea
 }
 
 interface ChatTextAreaProps extends ChatHistory {
+  chatId?: number | null;
+  onOpenSource?: (match: MessageMatch) => void;
   isLoading?: boolean;
   onToolApproval?: (
     runId: string,
     callId: string,
     decision: ToolApprovalDecision,
   ) => void | Promise<void>;
+  onRevertToolCall?: (
+    runId: string,
+    callId: string,
+    force?: boolean,
+  ) => void | Promise<void>;
 }
 
-const ChatTurn = memo(({ element, onToolApproval }: {
+const isFileMutationTool = (name: string): boolean =>
+  name === 'workspace.write_file' || name === 'workspace.edit_file';
+
+const diffLineClassName = (line: string): string => {
+  if (line.startsWith('@@')) return 'tool-diff-line tool-diff-hunk';
+  if (/^(\+\+\+|---) /.test(line)) return 'tool-diff-line tool-diff-meta';
+  if (line.startsWith('+')) return 'tool-diff-line tool-diff-add';
+  if (line.startsWith('-')) return 'tool-diff-line tool-diff-del';
+  return 'tool-diff-line tool-diff-ctx';
+};
+
+const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOpenSource }: {
+  chatId: ChatTextAreaProps['chatId'];
+  onOpenSource: ChatTextAreaProps['onOpenSource'];
   element: ChatPair;
   onToolApproval: ChatTextAreaProps['onToolApproval'];
+  onRevertToolCall: ChatTextAreaProps['onRevertToolCall'];
 }) => {
   const [answeredCallIds, setAnsweredCallIds] = useState<Set<string>>(new Set());
   const [standingGrantUnavailable, setStandingGrantUnavailable] = useState<Set<string>>(new Set());
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
+  const [revertedCallIds, setRevertedCallIds] = useState<Set<string>>(new Set());
+  const [revertingCallIds, setRevertingCallIds] = useState<Set<string>>(new Set());
+  const [revertErrors, setRevertErrors] = useState<Record<string, string>>({});
+  const [revertConflicts, setRevertConflicts] = useState<Set<string>>(new Set());
+
+  const revertToolCall = async (runId: string, callId: string, force = false) => {
+    const key = `${runId}:${callId}`;
+    setRevertingCallIds((prev) => new Set(prev).add(key));
+    setRevertErrors((prev) => ({ ...prev, [key]: '' }));
+    try {
+      await onRevertToolCall?.(runId, callId, force);
+      setRevertedCallIds((prev) => new Set(prev).add(key));
+      setRevertConflicts((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    } catch (error) {
+      const isConflict = error instanceof Error && error.name === 'RevertConflict';
+      const message = error instanceof Error
+        ? error.message.replace(/\s*\(pass force=true to override\)/, '')
+        : 'Revert failed.';
+      setRevertErrors((prev) => ({ ...prev, [key]: message }));
+      if (isConflict) {
+        setRevertConflicts((prev) => new Set(prev).add(key));
+      }
+    } finally {
+      setRevertingCallIds((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
 
   const answerApproval = async (runId: string, callId: string, decision: ToolApprovalDecision) => {
     const key = `${runId}:${callId}`;
@@ -75,6 +133,24 @@ const ChatTurn = memo(({ element, onToolApproval }: {
       setApprovalErrors((prev) => ({ ...prev, [key]: 'Approval could not be submitted. Please retry.' }));
     }
   };
+  const [revealedContent, setRevealedContent] = useState<Record<string, string>>({});
+
+  const revealBlockedContent = async (callId: string, blockedId: string) => {
+    try {
+      const response = await fetch(`/api/v1/security/blocked/${encodeURIComponent(blockedId)}`);
+      if (response.status === 404) {
+        throw new Error('Blocked content is no longer available (expired or cleared on restart).');
+      }
+      if (!response.ok) throw new Error(`Reveal failed: ${response.status}`);
+      const body = await response.json();
+      setRevealedContent((current) => ({ ...current, [callId]: body.content }));
+    } catch (reason) {
+      setRevealedContent((current) => ({
+        ...current,
+        [callId]: reason instanceof Error ? reason.message : 'Reveal failed',
+      }));
+    }
+  };
 
   return (
         <div className="chat-turn">
@@ -84,7 +160,7 @@ const ChatTurn = memo(({ element, onToolApproval }: {
           </div>
           <div className="chat-message chat-message-ai">
             <span className="chat-speaker">Geist</span>
-            {element.ai}
+            <CitedAnswer turn={element} chatId={chatId} onOpen={onOpenSource} />
           </div>
 
           {element.model_load
@@ -172,13 +248,68 @@ const ChatTurn = memo(({ element, onToolApproval }: {
                   </span>
                 </div>
 
-                {Object.keys(toolCall.arguments ?? {}).length > 0 && (
-                  <details aria-label={`${toolCall.name} arguments`} open={needsApproval} style={{ marginTop: 8 }}>
-                    <summary>Arguments</summary>
-                    <pre style={{ marginBottom: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                      {JSON.stringify(toolCall.arguments ?? {}, null, 2)}
-                    </pre>
-                  </details>
+                {needsApproval && ['image.generate_local', 'video.generate_local'].includes(toolCall.name) && (
+                  <p>
+                    Local generation · {toolCall.name === 'image.generate_local' ? 'FLUX.2 Klein 4B' : 'Wan 2.1 T2V 1.3B'}.
+                    This may pause local chat while the GPU is busy.
+                  </p>
+                )}
+                {needsApproval && toolCall.name === 'video.generate_local' && toolCall.preview?.loras && (
+                  <p>LoRAs · {toolCall.preview.loras.map(a => a.name + ' × ' + a.weight).join(', ') || 'Off'}</p>
+                )}
+                {isFileMutationTool(toolCall.name) && toolCall.preview && (toolCall.preview.diff || toolCall.preview.error) ? (
+                  <>
+                  <div className="tool-diff-card" data-testid={`tool-diff-${toolCall.id}`}>
+                    <div className="tool-diff-header">
+                      <span className="tool-diff-path">
+                        {toolCall.preview.path || String(toolCall.arguments?.path ?? '')}
+                      </span>
+                      {toolCall.preview.before_sha256 && (
+                        <span className="tool-diff-sha" title={`Preimage SHA-256: ${toolCall.preview.before_sha256}`}>
+                          pre {toolCall.preview.before_sha256.slice(0, 8)}
+                        </span>
+                      )}
+                      {toolCall.preview.after_sha256 && (
+                        <span className="tool-diff-sha" title={`Postimage SHA-256: ${toolCall.preview.after_sha256}`}>
+                          post {toolCall.preview.after_sha256.slice(0, 8)}
+                        </span>
+                      )}
+                    </div>
+                    {toolCall.preview.error ? (
+                      <div className="ErrorMessage" style={{ marginTop: 4 }}>{toolCall.preview.error}</div>
+                    ) : (
+                      <pre className="tool-diff-lines" aria-label={`Diff preview for ${toolCall.preview.path || 'file'}`}>
+                        {(toolCall.preview.diff ?? '').split('\n').map((line, lineIndex) => (
+                          <div key={lineIndex} className={diffLineClassName(line)}>
+                            {line || ' '}
+                          </div>
+                        ))}
+                      </pre>
+                    )}
+                    {toolCall.preview.diff_truncated && (
+                      <div role="note" className="input-help" style={{ marginTop: 4 }}>
+                        Diff truncated. Review the full arguments below before approving.
+                      </div>
+                    )}
+                  </div>
+                  {toolCall.preview.diff_truncated && (
+                    <details aria-label={`${toolCall.name} arguments`} open={needsApproval} style={{ marginTop: 8 }}>
+                      <summary>Arguments</summary>
+                      <pre style={{ marginBottom: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                        {JSON.stringify(toolCall.arguments ?? {}, null, 2)}
+                      </pre>
+                    </details>
+                  )}
+                  </>
+                ) : (
+                  Object.keys(toolCall.arguments ?? {}).length > 0 && (
+                    <details aria-label={`${toolCall.name} arguments`} open={needsApproval} style={{ marginTop: 8 }}>
+                      <summary>Arguments</summary>
+                      <pre style={{ marginBottom: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                        {JSON.stringify(toolCall.arguments ?? {}, null, 2)}
+                      </pre>
+                    </details>
+                  )
                 )}
 
                 {needsApproval && (
@@ -213,14 +344,77 @@ const ChatTurn = memo(({ element, onToolApproval }: {
                   </div>
                 )}
                 {toolCall.result_summary && <div style={{ marginTop: 8 }}>{toolCall.result_summary}</div>}
+                {toolCall.status === 'succeeded'
+                  && toolCall.preview?.revertible
+                  && element.run_id
+                  && onRevertToolCall
+                  && (() => {
+                    const revertKey = `${element.run_id}:${toolCall.id}`;
+                    const isReverted = revertedCallIds.has(revertKey);
+                    const isReverting = revertingCallIds.has(revertKey);
+                    const revertError = revertErrors[revertKey];
+                    return (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="button button-small button-secondary"
+                          disabled={isReverted || isReverting}
+                          onClick={() => { void revertToolCall(element.run_id as string, toolCall.id); }}
+                        >
+                          {isReverted ? 'Reverted' : isReverting ? 'Reverting…' : 'Revert edit'}
+                        </button>
+                        {revertConflicts.has(revertKey) && !isReverted && (
+                          <button
+                            type="button"
+                            className="button button-small button-danger"
+                            disabled={isReverting}
+                            onClick={() => {
+                              if (window.confirm('The file changed after this edit. Overwrite it with the pre-edit contents?')) {
+                                void revertToolCall(element.run_id as string, toolCall.id, true);
+                              }
+                            }}
+                          >
+                            Force revert
+                          </button>
+                        )}
+                        {revertError && (
+                          <div role="alert" className="ErrorMessage">{revertError}</div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 {toolCall.error && (
                   <div className="ErrorMessage" style={{ marginTop: 8 }}>{toolCall.error}</div>
+                )}
+                {toolCall.blocked_content_id && !revealedContent[toolCall.id] && (
+                  <button
+                    className="button button-small"
+                    type="button"
+                    style={{ marginTop: 8 }}
+                    onClick={() => void revealBlockedContent(
+                      toolCall.id,
+                      toolCall.blocked_content_id as string,
+                    )}
+                  >
+                    Reveal blocked original
+                  </button>
+                )}
+                {revealedContent[toolCall.id] && (
+                  <details style={{ marginTop: 8 }}>
+                    <summary>Blocked original (not sent to the model)</summary>
+                    <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                      {revealedContent[toolCall.id]}
+                    </pre>
+                  </details>
                 )}
               </div>
             );
           })}
 
           {element.artifacts?.map((artifact) => {
+            if (artifact.kind === 'media_job' && /^[a-f0-9]{32}$/.test(artifact.id)) {
+              return <MediaCard key={artifact.id} id={artifact.id} />;
+            }
             const src = artifact.data_base64
               ? `data:${artifact.mime_type};base64,${artifact.data_base64}`
               : artifact.url;
@@ -273,7 +467,14 @@ const ChatTextArea = forwardRef<HTMLDivElement, ChatTextAreaProps>((props, ref) 
         <div className="chat-empty-state">Chat with {productName?.trim() || 'Geist'}</div>
       )}
       {props.chatHistory.map((element, index) => (
-        <ChatTurn key={element.run_id ?? index} element={element} onToolApproval={props.onToolApproval} />
+        <ChatTurn
+          key={element.run_id ?? element.turn_id ?? index}
+          element={element}
+          chatId={props.chatId}
+          onOpenSource={props.onOpenSource}
+          onToolApproval={props.onToolApproval}
+          onRevertToolCall={props.onRevertToolCall}
+        />
       ))}
       {props.isLoading && (
         <div

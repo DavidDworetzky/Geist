@@ -244,9 +244,80 @@ def test_docker_inner_timeout_maps_to_timed_out():
 # factory
 
 
-def test_factory_disabled_by_default(monkeypatch):
+def test_factory_auto_detects_container_runtime_by_default(monkeypatch):
     monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
-    assert create_execution_environment() is None
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_RUNTIME", raising=False)
+    with (
+        patch(
+            "app.services.execution.factory.find_container_runtime",
+            return_value="/usr/bin/docker",
+        ) as mock_find,
+        patch(
+            "app.services.execution.docker.is_container_daemon_responsive",
+            return_value=True,
+        ) as mock_probe,
+    ):
+        env = create_execution_environment()
+    mock_find.assert_called_once()
+    mock_probe.assert_called_once_with("/usr/bin/docker")
+    assert isinstance(env, DockerExecutionEnvironment)
+    assert env.is_sandboxed is True
+    assert env.workspace is None
+    assert env.require_running_daemon is True
+
+
+@pytest.mark.parametrize("backend_value", [None, "auto"])
+def test_factory_falls_back_to_local_when_no_container_runtime_found(monkeypatch, backend_value):
+    if backend_value is None:
+        monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("GEIST_EXEC_BACKEND", backend_value)
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_RUNTIME", raising=False)
+    with patch("app.services.execution.factory.find_container_runtime", return_value=None):
+        env = create_execution_environment()
+    assert isinstance(env, LocalExecutionEnvironment)
+    assert env.is_sandboxed is False
+    assert env.requires_per_call_approval is True
+    assert env.workdir is None
+
+
+def test_factory_falls_back_to_local_when_container_daemon_stopped(monkeypatch):
+    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_RUNTIME", raising=False)
+    with (
+        patch(
+            "app.services.execution.factory.find_container_runtime",
+            return_value="/usr/bin/docker",
+        ),
+        patch(
+            "app.services.execution.docker.is_container_daemon_responsive",
+            return_value=False,
+        ),
+    ):
+        env = create_execution_environment()
+    assert isinstance(env, LocalExecutionEnvironment)
+    assert env.is_sandboxed is False
+    assert env.requires_per_call_approval is True
+
+
+@pytest.mark.parametrize("disabled_value", ["off", "none", "disabled", "false", "0"])
+def test_factory_explicit_off_disables_even_with_invalid_workspace_and_runtime(
+    monkeypatch, tmp_path, disabled_value
+):
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", disabled_value)
+    monkeypatch.setenv("GEIST_WORKSPACE_ROOT", str(tmp_path / "missing-dir"))
+    with patch(
+        "app.services.execution.factory.find_container_runtime",
+        return_value="/usr/bin/docker",
+    ) as mock_find:
+        assert create_execution_environment() is None
+    mock_find.assert_not_called()
 
 
 def test_factory_unknown_backend_disables(monkeypatch):
@@ -279,10 +350,69 @@ def test_factory_builds_local(monkeypatch):
 
 
 def test_registry_omits_terminal_tool_when_backend_disabled(monkeypatch, tmp_path):
-    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    monkeypatch.setenv("GEIST_EXEC_BACKEND", "off")
     monkeypatch.setenv("GEIST_MARKDOWN_ROOT", str(tmp_path))
     registry = build_default_tool_registry()
     assert registry.get("terminal.run") is None
+
+
+def test_registry_falls_back_to_host_terminal_when_no_container_runtime(monkeypatch, tmp_path):
+    from agents.models.tool_calling import InvocationApproval, ToolCall, ToolContext
+
+    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.setenv("GEIST_MARKDOWN_ROOT", str(tmp_path))
+    with patch("app.services.execution.factory.find_container_runtime", return_value=None):
+        registry = build_default_tool_registry()
+    definition = registry.get("terminal.run")
+    assert definition is not None
+    assert definition.source_adapter == "execution.local"
+    assert definition.requires_approval is True
+    assert definition.requires_per_call_approval is True
+    assert definition.allows_standing_grant is False
+
+    context = ToolContext(workspace_id=1, chat_id=None, run_id="test")
+    names = {tool.name for tool in registry.definitions_for_context(context)}
+    assert "terminal.run" in names
+    assert "workspace.write_file" not in names
+
+    call = ToolCall.create("terminal.run", {"command": "echo fallback-ok"})
+    approved = ToolContext(
+        workspace_id=1,
+        chat_id=None,
+        run_id="test",
+        invocation_approval=InvocationApproval(call),
+    )
+    result = registry.execute(call, approved)
+    assert result.status == "succeeded"
+    assert "fallback-ok" in result.content
+
+
+def test_registry_falls_back_to_host_terminal_when_daemon_stopped(monkeypatch, tmp_path):
+    from agents.models.tool_calling import ToolContext
+
+    monkeypatch.delenv("GEIST_EXEC_BACKEND", raising=False)
+    monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)
+    monkeypatch.setenv("GEIST_MARKDOWN_ROOT", str(tmp_path))
+    with (
+        patch(
+            "app.services.execution.factory.find_container_runtime", return_value="/usr/bin/docker"
+        ),
+        patch("app.services.execution.docker.is_container_daemon_responsive", return_value=False),
+    ):
+        registry = build_default_tool_registry()
+    definition = registry.get("terminal.run")
+    assert definition is not None
+    assert definition.source_adapter == "execution.local"
+    assert definition.requires_approval is True
+    assert definition.requires_per_call_approval is True
+
+    context = ToolContext(workspace_id=1, chat_id=None, run_id="test")
+    names = {tool.name for tool in registry.definitions_for_context(context)}
+    assert "terminal.run" in names
+    assert "workspace.write_file" not in names
 
 
 def test_registry_sandboxed_docker_tool_needs_no_approval(monkeypatch, tmp_path):

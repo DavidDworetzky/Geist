@@ -6,6 +6,7 @@ import useLocalArtifacts, {
   LocalArtifact,
 } from './Hooks/useLocalArtifacts';
 import useUserSettings from './Hooks/useUserSettings';
+import useAvailableModels from './Hooks/useAvailableModels';
 import { useBranding } from './branding';
 import BrandMark from './Components/BrandMark';
 
@@ -30,6 +31,12 @@ const navItems: NavItem[] = [
         <path d="M4.5 5.5A3.5 3.5 0 0 1 8 2h8a3.5 3.5 0 0 1 3.5 3.5v6A3.5 3.5 0 0 1 16 15h-3.4l-4.1 4.1A1.2 1.2 0 0 1 6.5 18v-3.1a3.5 3.5 0 0 1-2-3.2v-6.2Z" />
       </svg>
     ),
+  },
+  {
+    name: 'Media',
+    path: '/media',
+    description: 'Generated images and videos',
+    icon: <svg viewBox="0 0 24 24" aria-hidden="true"><path fillRule="evenodd" d="M3 3h18v18H3zM5 5v11l5-6 4 5 2-2 3 3V5zM17 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"/></svg>,
   },
   {
     name: 'Models',
@@ -76,10 +83,30 @@ const navItems: NavItem[] = [
 function pageTitle(pathname: string): string {
   if (pathname.startsWith('/workflows')) return 'Workflows';
   if (pathname.startsWith('/files')) return 'Files';
+  if (pathname.startsWith('/media')) return 'Media';
   if (pathname.startsWith('/models')) return 'Models';
   if (pathname.startsWith('/tools')) return 'Tools';
   if (pathname.startsWith('/settings')) return 'Settings';
   return 'Chat';
+}
+
+function PairedModelPicker({ provider, model }: { provider: string; model: string }) {
+  const { models } = useAvailableModels();
+  const { updateSettings } = useUserSettings();
+  const [error, setError] = useState('');
+  const peers = Object.entries(models?.providers || {}).filter(([id]) => id.startsWith('geist-host-'));
+  return <><select aria-label="Inference host and model" value={provider} onChange={async event => {
+    const target = peers.find(([id]) => id === event.target.value);
+    if (!target?.[1][0]) return;
+    try {
+      await updateSettings({ default_agent_type: 'online', default_online_provider: target[0],
+                             default_online_model: target[1][0].id });
+      setError('');
+    } catch { setError('Could not select inference host.'); }
+  }}>
+    {!peers.some(([id]) => id === provider) && <option value={provider}>{model} &middot; Paired host</option>}
+    {peers.map(([id, entries]) => <option key={id} value={id}>{entries[0]?.name}</option>)}
+  </select>{error && <span role="alert">{error}</span>}</>;
 }
 
 function RuntimeSummary(): JSX.Element {
@@ -169,7 +196,7 @@ function RuntimeSummary(): JSX.Element {
   return (
     <div className="runtime-summary" aria-label="Current runtime">
       <span className="runtime-chip">{mode}</span>
-      {mode === 'online' && (
+      {mode === 'online' && !settings.default_online_provider?.startsWith('geist-host-') && (
         <span className="runtime-chip">{settings.default_online_provider}</span>
       )}
       {mode === 'local' ? (
@@ -218,7 +245,9 @@ function RuntimeSummary(): JSX.Element {
           )}
         </div>
       ) : (
-        <span className="runtime-model" title={model}>{model || 'No model selected'}</span>
+        settings.default_online_provider?.startsWith('geist-host-')
+          ? <PairedModelPicker provider={settings.default_online_provider} model={model || ''} />
+          : <span className="runtime-model" title={model}>{model || 'No model selected'}</span>
       )}
       {mode === 'local' && !modelControlBusy && selectedArtifact
         && !installingArtifact && selectedArtifact.status !== 'installed' && (

@@ -144,6 +144,7 @@ COMMON_HIDDEN_IMPORTS = (
 ) + PORTABLE_ADAPTER_MODULES
 
 COMMON_COLLECT_SUBMODULES = (
+    "zeroconf",
     "alembic",
     "app.models.database",
     "uvicorn",

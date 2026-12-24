@@ -5,14 +5,16 @@ import logging
 import os
 import platform
 import threading
+from collections.abc import Generator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
+from uuid import uuid4
 
 import anyio
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
@@ -29,31 +31,40 @@ from agents.model_catalog import default_local_model_id
 from agents.model_load_errors import ModelMemoryError
 from agents.model_load_status import model_load_status_registry
 from agents.models.agent_completion import AgentCompletion
-from agents.models.tool_calling import ModelRequestConfig, ToolContext
+from agents.models.tool_calling import ChatMessage, ModelRequestConfig, ToolContext
 from agents.online_agent import OnlineAgent
 from agents.prompt.prompt import AGENT_PROMPTS, TOOL_USE_PROMPT
 from app.api.v1.endpoints.files import router as files_router
 from app.api.v1.endpoints.jobs import router as jobs_router
 from app.api.v1.endpoints.mcp import router as mcp_router
+from app.api.v1.endpoints.media import router as media_router
 from app.api.v1.endpoints.memory import router as memory_router
+from app.api.v1.endpoints.memory_sync import router as memory_sync_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
 from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
+from app.api.v1.endpoints.recall import router as recall_router
 from app.api.v1.endpoints.routines import router as routines_router
+from app.api.v1.endpoints.security import router as security_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
 from app.api.v1.endpoints.voice import router as voice_router
 from app.api.v1.endpoints.workflows import router as workflow_router
+from app.api.v1.endpoints.workspace import router as workspace_router
 from app.environment import load_environment_dictionary
 from app.logging_redaction import install_log_redaction
 from app.loopback_security import install_loopback_security
 from app.models.completion import (
     CompleteTextParams,
+    FileRevertParams,
     InitializeAgentParams,
     RunInstructionParams,
+    SideConversationParams,
     ToolApprovalParams,
+    ToolToggleParams,
 )
 from app.models.database.agent_preset import AgentPreset
 from app.models.database.chat_session import (
+    ChatSession,
     get_all_chat_history,
     get_chat_history,
     get_paginated_chat_history,
@@ -61,16 +72,32 @@ from app.models.database.chat_session import (
 )
 from app.models.database.database import SessionLocal
 from app.models.database.geist_user import get_default_workspace
+from app.models.database.mcp_security_policy import get_or_create_mcp_security_policy
 from app.models.database.memory import MemoryFolder
 from app.models.user_settings import AgentConfigRequest, AgentFactoryConfig
 from app.runtime_config import application_version
+from app.schemas.conversation_search import (
+    ChatSearchParams,
+    CitationPreview,
+    CitationRequest,
+    SearchPage,
+)
+from app.security.crypto import DecryptionError
 from app.security.middleware import OperatorAuthenticationMiddleware
 from app.security.operator import (
     OperatorCapability,
     OperatorPrincipal,
+    get_operator_principal,
     require_operator_capability,
 )
-from app.services.chat_orchestrator import ChatOrchestrator, ChatStreamEvent, RunControlRegistry
+from app.services import media
+from app.services.chat_orchestrator import (
+    ChatOrchestrator,
+    ChatStreamEvent,
+    RunCapacityError,
+    RunControlRegistry,
+)
+from app.services.conversation_search import resolve_citation, search_chat_messages
 from app.services.goal_runtime import DatabaseGoalStore, GoalRuntimeRegistry
 from app.services.job_queue import start_worker, stop_worker
 from app.services.mcp_tool_source import get_mcp_tool_source
@@ -83,6 +110,10 @@ from app.services.tool_approvals import approval_registry as tool_approval_regis
 from app.services.tool_intent_router import ToolIntentRouter
 from app.services.tool_registry import build_default_tool_registry
 from app.services.user_settings_service import UserSettingsService
+from app.services.workspace_root_service import (
+    validate_workspace_root,
+    workspace_root_registry,
+)
 from app.static_web import install_spa
 
 
@@ -143,6 +174,7 @@ install_plugin_support(_tool_registry)
 chat_orchestrator = ChatOrchestrator(
     _tool_registry,
     run_controls=run_controls,
+    security_policy_loader=get_or_create_mcp_security_policy,
     orchestration_runs=goal_runtime_registry,
     goal_store=DatabaseGoalStore(),
     intent_router=ToolIntentRouter(),
@@ -156,6 +188,7 @@ if enhanced_logging:
 install_log_redaction()
 logger = logging.getLogger(__name__)
 _require_tool_operator = require_operator_capability(OperatorCapability.TOOLS_EXECUTE)
+_require_tools_manage_operator = require_operator_capability(OperatorCapability.TOOLS_MANAGE)
 
 
 def get_envs() -> dict[str, str]:
@@ -167,13 +200,36 @@ def get_or_create_agent(agent_type: AgentType):
         return _get_or_create_local_agent(agent_type)
 
     with _agent_cache_lock:
+        if agent_type == AgentType.HTTPAGENT:
+            from app.online_configuration import revision as signature
+
+            previous = _agent_cache_signatures[agent_type]
+            if previous is not None and signature != previous:
+                # Active requests retain their agent until completion. OnlineAgent
+                # closes its pooled client when the final reference is released.
+                agent_cache[agent_type] = None
+            _agent_cache_signatures[agent_type] = signature
         if agent_cache[agent_type] is None:
             agent_cache[agent_type] = agent_mappings[agent_type]()
             logger.info("Created new %s agent", agent_type)
         return agent_cache[agent_type]
 
 
+def release_idle_text_for_media() -> None:
+    with _local_agent_creation_lock:
+        with _agent_cache_lock:
+            stale = _clear_local_agent_cache()
+        for agent in stale:
+            _phase_out_agent_safely(agent)
+        model_load_status_registry.clear()
+
+
 def _get_or_create_local_agent(agent_type: AgentType):
+    with media.text_turn(True):
+        return _load_local_agent(agent_type)
+
+
+def _load_local_agent(agent_type: AgentType):
     global _local_agent_loading_model_id
     reusable_agent = None
     stale_agents: list[Any] = []
@@ -216,6 +272,8 @@ def _get_or_create_local_agent(agent_type: AgentType):
         # Do not hold the shared cache lock while a local model waits for an
         # active stream to close. Other model switches fail busy, not queued.
         if reusable_agent is None:
+            if media.rendering():
+                raise media.MediaBusyError("Wait for local generation before loading a text model.")
             if not _local_agent_creation_lock.acquire(blocking=False):
                 raise LocalModelBusyError(_local_agent_loading_model_id)
             try:
@@ -478,15 +536,57 @@ def resolved_agentic_mode(params: CompleteTextParams, user_id: int) -> bool:
     return bool(settings.agentic_mode_enabled)
 
 
+def authorize_requested_workspace_root(params: CompleteTextParams, request: Request) -> None:
+    """Reject completion requests that bind a host workspace root without TOOLS_MANAGE.
+
+    Runs before any streaming response starts so failures surface as plain HTTP errors.
+    """
+    principal = get_operator_principal(request)
+    params._local_operator = principal.is_local_operator
+    if params.workspace_root is None or not params.workspace_root.strip():
+        return
+    if not principal.has_capability(OperatorCapability.TOOLS_MANAGE):
+        raise HTTPException(status_code=403, detail="Operator capability is required")
+    try:
+        validate_workspace_root(params.workspace_root)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+def resolved_workspace_root(
+    params: CompleteTextParams,
+    chat_id: int | None,
+    workspace_id: int,
+) -> str | None:
+    if params.workspace_root is not None and params.workspace_root.strip():
+        try:
+            validated = validate_workspace_root(params.workspace_root)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if chat_id is not None:
+            workspace_root_registry.set_workspace_root(workspace_id, validated, chat_id=chat_id)
+        return validated
+    active_root, _source = workspace_root_registry.resolve_workspace_root(
+        workspace_id, chat_id=chat_id
+    )
+    return active_root
+
+
 def run_chat_completion(
     params: CompleteTextParams,
     chat_id: int | None = None,
     agent=None,
 ) -> AgentCompletion:
+    with media.text_turn(resolve_agent_type(params.agent_type) in _LOCAL_AGENT_TYPES):
+        return _run_chat_completion(params, chat_id, agent)
+
+
+def _run_chat_completion(params: CompleteTextParams, chat_id: int | None, agent) -> AgentCompletion:
     active_agent = agent or get_active_agent(resolve_agent_type(params.agent_type))
     workspace_id = get_default_workspace().workspace_id
     agentic_mode = resolved_agentic_mode(params, workspace_id)
     memory_enabled, memory_mode, folder_id = resolved_memory_settings(params, chat_id, workspace_id)
+    workspace_root = resolved_workspace_root(params, chat_id, workspace_id)
     memory_context = build_memory_context(
         workspace_id,
         params.prompt,
@@ -515,6 +615,7 @@ def run_chat_completion(
         return completion_to_response(completion)
     return chat_orchestrator.complete(
         backend=active_agent,
+        local_operator=params._local_operator,
         prompt=params.prompt,
         workspace_id=workspace_id,
         chat_id=chat_id,
@@ -529,11 +630,30 @@ def run_chat_completion(
         memory_enabled=memory_enabled,
         memory_mode=memory_mode,
         folder_id=folder_id,
+        workspace_root=workspace_root,
     )
 
 
 def stream_chat_events(
     params: CompleteTextParams, chat_id: int | None = None, *, yield_approval_wait: bool = False
+):
+    try:
+        with media.text_turn(resolve_agent_type(params.agent_type) in _LOCAL_AGENT_TYPES):
+            yield from _stream_chat_events(params, chat_id, yield_approval_wait=yield_approval_wait)
+    except media.MediaBusyError:
+        yield ChatStreamEvent(
+            "error",
+            {
+                "code": "chat_backend_error",
+                "message": "Local media is using the GPU. Wait or cancel generation.",
+                "chat_id": chat_id,
+            },
+        )
+        yield ChatStreamEvent("done", {"run_id": None, "chat_id": chat_id})
+
+
+def _stream_chat_events(
+    params: CompleteTextParams, chat_id: int | None, *, yield_approval_wait: bool
 ):
     try:
         agent = get_active_agent(resolve_agent_type(params.agent_type))
@@ -543,6 +663,7 @@ def stream_chat_events(
             memory_enabled, memory_mode, folder_id = resolved_memory_settings(
                 params, chat_id, workspace_id
             )
+            workspace_root = resolved_workspace_root(params, chat_id, workspace_id)
             memory_context = build_memory_context(
                 workspace_id,
                 params.prompt,
@@ -553,6 +674,7 @@ def stream_chat_events(
             )
             yield from chat_orchestrator.stream(
                 backend=agent,
+                local_operator=params._local_operator,
                 prompt=params.prompt,
                 workspace_id=workspace_id,
                 chat_id=chat_id,
@@ -567,6 +689,7 @@ def stream_chat_events(
                 memory_enabled=memory_enabled,
                 memory_mode=memory_mode,
                 folder_id=folder_id,
+                workspace_root=workspace_root,
                 yield_approval_wait=yield_approval_wait,
             )
             return
@@ -628,12 +751,141 @@ def stream_chat_completion(params: CompleteTextParams, chat_id: int | None = Non
         yield sse_event(event.event, event.payload)
 
 
-async def async_stream_chat_completion(params: CompleteTextParams, chat_id: int | None = None):
-    events = stream_chat_events(params, chat_id, yield_approval_wait=True)
+def _side_source_is_restricted(workspace_id: int, source_chat_id: int | None) -> bool:
+    if source_chat_id is None:
+        return False
+    # A chat can become local-only after the client snapshots it. Read only
+    # its privacy flag and fail closed if the source is no longer accessible.
+    with SessionLocal() as session:
+        taint = (
+            session.query(ChatSession.local_only_taint)
+            .filter_by(user_id=workspace_id, chat_session_id=source_chat_id)
+            .scalar()
+        )
+        return taint is not False
+
+
+def stream_side_conversation(
+    params: SideConversationParams, workspace_id: int
+) -> Generator[ChatStreamEvent]:
+    # Do not enter the durable tool/goal loop, even on errors or cancellation.
+    run_id = uuid4().hex
+    try:
+        cancellation = run_controls.start(run_id, workspace_id=workspace_id)
+    except RunCapacityError as error:
+        yield ChatStreamEvent("error", {"message": str(error)})
+        yield ChatStreamEvent("done", {"chat_id": None})
+        return
+
+    ids = {"run_id": run_id, "chat_id": None}
+    try:
+        run_controls.seal(run_id)
+        yield ChatStreamEvent("run_started", ids)
+        settings = UserSettingsService.get_or_create_workspace_settings_by_id(workspace_id)
+        online = settings.default_agent_type == "online"
+        if online and (
+            params.local_only
+            or settings.privacy_mode == "local_only"
+            or _side_source_is_restricted(workspace_id, params.source_chat_id)
+        ):
+            yield ChatStreamEvent(
+                "error", {"message": "Choose a local model for this local-only conversation."}
+            )
+            yield ChatStreamEvent("done", ids)
+            return
+        config = ModelRequestConfig(
+            max_tokens=settings.default_max_tokens,
+            temperature=settings.default_temperature,
+            top_p=settings.default_top_p,
+            frequency_penalty=settings.default_frequency_penalty,
+            presence_penalty=settings.default_presence_penalty,
+        )
+        messages = [
+            ChatMessage(
+                role="system",
+                content=chat_system_prompt(False)
+                + "\n\nThis is a temporary side conversation. Use prior messages only as "
+                "context. Answer the latest question directly without resuming the main "
+                "task or claiming to perform actions. No tools are available.",
+            )
+        ]
+        # Preserve unanswered questions without sending adjacent user roles.
+        pending: list[str] = []
+        for pair in params.context:
+            if not pair.user.strip():
+                continue
+            if not pair.ai.strip():
+                pending.append(f"Earlier unanswered question: {pair.user}")
+                continue
+            messages.append(ChatMessage(role="user", content="\n\n".join([*pending, pair.user])))
+            pending.clear()
+            messages.append(ChatMessage(role="assistant", content=pair.ai))
+        messages.append(ChatMessage(role="user", content="\n\n".join([*pending, params.prompt])))
+
+        if cancellation.is_set():
+            yield ChatStreamEvent("cancelled", ids)
+            yield ChatStreamEvent("done", ids)
+            return
+
+        answer = ""
+        with media.text_turn(not online):
+            agent = get_active_agent(AgentType.HTTPAGENT if online else AgentType.LOCALAGENT)
+            # Loading may block. Do not start inference after a stop during the load.
+            if cancellation.is_set():
+                yield ChatStreamEvent("cancelled", ids)
+                yield ChatStreamEvent("done", ids)
+                return
+            events = (
+                agent.stream_model_turn(messages, [], config, cancellation=cancellation)
+                if isinstance(agent, OnlineAgent)
+                else agent.stream_model_turn(messages, [], config)
+            )
+            try:
+                while not cancellation.is_set():
+                    event = next(events, None)
+                    if event is None or cancellation.is_set():
+                        break
+                    if event.kind == "text_delta":
+                        yield ChatStreamEvent("delta", {"text": event.text})
+                    elif event.kind == "turn_complete":
+                        if event.turn and not event.turn.tool_calls:
+                            answer = event.turn.text
+                        break
+            finally:
+                close = getattr(events, "close", None)
+                if callable(close):
+                    close()
+        if cancellation.is_set():
+            yield ChatStreamEvent("cancelled", ids)
+        elif answer.strip():
+            yield ChatStreamEvent("final", {**ids, "message": [answer]})
+        else:
+            yield ChatStreamEvent("error", {"message": "Side reply incomplete. Try again."})
+    except ModelMemoryError as error:
+        yield ChatStreamEvent("error", {"message": str(error), "model_load": error.to_status()})
+    except (media.MediaBusyError, LocalModelBusyError) as error:
+        yield ChatStreamEvent("error", {"message": str(error)})
+    except Exception as error:
+        # Provider exceptions may contain private prompts or response bodies.
+        logger.error("Side conversation %s failed (%s)", run_id, type(error).__name__)
+        yield ChatStreamEvent("error", {"message": "Side conversation failed. Check your model."})
+    finally:
+        run_controls.finish(run_id)
+    yield ChatStreamEvent("done", ids)
+
+
+async def async_stream_chat_completion(
+    params: CompleteTextParams | SideConversationParams, chat_id: int | None = None
+):
     run_id: str | None = None
     completed = False
     workspace = await run_in_threadpool(get_default_workspace)
     workspace_id = workspace.workspace_id
+    events = (
+        stream_side_conversation(params, workspace_id)
+        if isinstance(params, SideConversationParams)
+        else stream_chat_events(params, chat_id, yield_approval_wait=True)
+    )
     try:
         async for event in iterate_in_threadpool(events):
             if event.event == "run_started":
@@ -661,6 +913,11 @@ def run_routine(routine, cancellation: threading.Event | None = None) -> None:
     immediately instead of waiting for a user who is not present. The run
     persists as a normal chat session, so results are visible in the UI.
     """
+    with media.text_turn(default_agent_type in _LOCAL_AGENT_TYPES):
+        _run_routine(routine, cancellation)
+
+
+def _run_routine(routine, cancellation: threading.Event | None) -> None:
     workspace_id = int(routine.user_id)
     if get_default_workspace().workspace_id != workspace_id:
         raise ValueError("Routine owner is not the active workspace")
@@ -708,20 +965,34 @@ def create_app(
 ):
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        from app.models.database import database
+        from app.services.recall_runtime import RecallRuntime
+
+        app.state.recall = RecallRuntime(database.Engine)
         try:
+            await run_in_threadpool(app.state.recall.start)
             chat_orchestrator.registry.startup()
             app.state.job_worker = start_worker()
+            media.start()
             routine_scheduler.start()
             app.state.ready = True
             yield
         finally:
             app.state.ready = False
+            try:
+                await run_in_threadpool(app.state.recall.shutdown)
+            except Exception:
+                logger.exception("Failed to stop conversation recall")
+            media.stop()
             _stop_runtime_services()
 
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(OperatorAuthenticationMiddleware)
     if loopback_only:
         install_loopback_security(app)
+        from app.inference_desktop import router as inference_client_router
+
+        app.include_router(inference_client_router, prefix="/api/v1/inference-hosts")
     app.state.ready = False
     app.state.job_worker = None
     app.state.routine_scheduler = routine_scheduler
@@ -733,8 +1004,9 @@ def create_app(
 
     # Agent routes using agent_router
     @agent_router.post("/complete_text_new")
-    def complete_text_new_agents(params: CompleteTextParams) -> AgentCompletion:
+    def complete_text_new_agents(params: CompleteTextParams, request: Request) -> AgentCompletion:
         """Complete text using new agent architecture (LocalAgent/OnlineAgent)."""
+        authorize_requested_workspace_root(params, request)
         from app.models.user_settings import AgentConfigRequest
 
         # Create agent config overrides from params
@@ -757,11 +1029,21 @@ def create_app(
         return run_chat_completion(params, agent=agent)
 
     @agent_router.post("/complete_text")
-    def complete_text_endpoint(params: CompleteTextParams) -> AgentCompletion:
+    def complete_text_endpoint(params: CompleteTextParams, request: Request) -> AgentCompletion:
+        authorize_requested_workspace_root(params, request)
         return run_chat_completion(params)
 
+    @agent_router.post("/side_conversation")
+    async def side_conversation(params: SideConversationParams):
+        return StreamingResponse(
+            async_stream_chat_completion(params),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
     @agent_router.post("/complete_text_stream")
-    async def complete_text_stream_endpoint(params: CompleteTextParams):
+    async def complete_text_stream_endpoint(params: CompleteTextParams, request: Request):
+        await run_in_threadpool(authorize_requested_workspace_root, params, request)
         return StreamingResponse(
             async_stream_chat_completion(params),
             media_type="text/event-stream",
@@ -770,8 +1052,9 @@ def create_app(
 
     @agent_router.post("/complete_text_stream/{session_id}")
     async def update_chat_session_and_stream_complete_text(
-        params: CompleteTextParams, session_id: int
+        params: CompleteTextParams, session_id: int, request: Request
     ):
+        await run_in_threadpool(authorize_requested_workspace_root, params, request)
         return StreamingResponse(
             async_stream_chat_completion(params, chat_id=session_id),
             media_type="text/event-stream",
@@ -779,7 +1062,10 @@ def create_app(
         )
 
     @agent_router.post("/complete_text/{session_id}")
-    def update_chat_session_and_complete_text(params: CompleteTextParams, session_id: int):
+    def update_chat_session_and_complete_text(
+        params: CompleteTextParams, session_id: int, request: Request
+    ):
+        authorize_requested_workspace_root(params, request)
         return run_chat_completion(params, chat_id=session_id)
 
     @agent_router.post("/runs/{run_id}/cancel")
@@ -818,6 +1104,31 @@ def create_app(
             "decision": params.decision,
         }
 
+    @agent_router.post("/runs/{run_id}/revert")
+    def revert_run_file_edits(
+        run_id: str,
+        params: FileRevertParams,
+        operator: OperatorPrincipal = Depends(_require_tool_operator),
+    ):
+        from app.services.file_revert_service import (
+            FileRevertConflictError,
+            file_revert_registry,
+        )
+
+        try:
+            return file_revert_registry.revert(
+                operator.workspace_id,
+                run_id,
+                call_id=params.call_id,
+                force=params.force,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except FileRevertConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
     @agent_router.post("/runs/{run_id}/instructions")
     def add_run_instruction(
         run_id: str,
@@ -851,6 +1162,31 @@ def create_app(
         chat_sessions = get_all_chat_history()
         return chat_sessions
 
+    @agent_router.post("/chat_sessions/search")
+    def search_sessions(
+        params: ChatSearchParams,
+        operator: OperatorPrincipal = Depends(
+            require_operator_capability(OperatorCapability.WORKSPACE_READ)
+        ),
+    ) -> SearchPage:
+        return search_chat_messages(operator.workspace_id, params)
+
+    @agent_router.post("/chat_sessions/citations/resolve", response_model=CitationPreview)
+    def citation_preview(
+        params: CitationRequest,
+        operator: OperatorPrincipal = Depends(
+            require_operator_capability(OperatorCapability.WORKSPACE_READ)
+        ),
+    ) -> JSONResponse:
+        try:
+            match = resolve_citation(operator.workspace_id, params)
+        except DecryptionError:
+            match = None
+        headers = {"Cache-Control": "no-store"}
+        if match is None:
+            raise HTTPException(status_code=404, detail="Source unavailable", headers=headers)
+        return JSONResponse(match.model_dump(mode="json"), headers=headers)
+
     @agent_router.get("/chat_sessions/paginated")
     async def get_paginated_sessions_endpoint(page: int = 1, page_size: int = 20):
         chat_sessions = get_paginated_chat_sessions(page, page_size)
@@ -858,50 +1194,122 @@ def create_app(
 
     @agent_router.get("/tools")
     async def get_chat_tool_catalog(
+        chat_id: int | None = None,
         operator: OperatorPrincipal = Depends(_require_tool_operator),
     ):
+        from app.services.agent_permissions import load_agent_permissions
+
+        active_workspace_root, _source = workspace_root_registry.resolve_workspace_root(
+            operator.workspace_id, chat_id=chat_id
+        )
         context = ToolContext(
             workspace_id=operator.workspace_id,
-            chat_id=None,
+            chat_id=chat_id,
             run_id="catalog",
+            workspace_root=active_workspace_root,
         )
         catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
+        permissions = await run_in_threadpool(load_agent_permissions, operator.workspace_id)
         image_configuration = ImageGenerationAdapter()
+
+        def serialize_tool(tool):
+            available = chat_orchestrator.registry.is_enabled(tool) and (
+                tool.availability is None or tool.availability(context)
+            )
+            user_disabled = tool.name in permissions.disabled_tools
+            return {
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters_schema(),
+                "enabled": available and not user_disabled,
+                "available": available,
+                "user_disabled": user_disabled,
+                "enabled_by_default": tool.enabled_by_default,
+                "requires_approval": tool.requires_approval,
+                "requires_per_call_approval": tool.requires_per_call_approval,
+                "allows_standing_grant": tool.allows_standing_grant,
+                "side_effect": tool.side_effect,
+                "source_adapter": tool.source_adapter,
+                "semantic_tags": sorted(tool.semantic_tags),
+                "configuration": (
+                    {
+                        "kind": "environment",
+                        "provider": "OpenAI-compatible image API",
+                        "api_key_configured": bool(image_configuration.api_key),
+                        "base_url": image_configuration.base_url,
+                        "model": image_configuration.model,
+                        "environment_variables": {
+                            "api_key": "OPENAI_API_KEY",
+                            "base_url": "OPENAI_IMAGE_BASE_URL",
+                            "model": "OPENAI_IMAGE_MODEL",
+                        },
+                    }
+                    if tool.name == "image.generate"
+                    else None
+                ),
+            }
+
         return {
             "tools": [
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.parameters_schema(),
-                    "enabled": chat_orchestrator.registry.is_enabled(tool)
-                    and (tool.availability is None or tool.availability(context)),
-                    "enabled_by_default": tool.enabled_by_default,
-                    "requires_approval": tool.requires_approval,
-                    "requires_per_call_approval": tool.requires_per_call_approval,
-                    "allows_standing_grant": tool.allows_standing_grant,
-                    "side_effect": tool.side_effect,
-                    "source_adapter": tool.source_adapter,
-                    "semantic_tags": sorted(tool.semantic_tags),
-                    "configuration": (
-                        {
-                            "kind": "environment",
-                            "provider": "OpenAI-compatible image API",
-                            "api_key_configured": bool(image_configuration.api_key),
-                            "base_url": image_configuration.base_url,
-                            "model": image_configuration.model,
-                            "environment_variables": {
-                                "api_key": "OPENAI_API_KEY",
-                                "base_url": "OPENAI_IMAGE_BASE_URL",
-                                "model": "OPENAI_IMAGE_MODEL",
-                            },
-                        }
-                        if tool.name == "image.generate"
-                        else None
-                    ),
-                }
+                serialize_tool(tool)
                 for tool in catalog
                 if not tool.approval_exempt and tool.name not in UI_HIDDEN_TOOL_NAMES
             ]
+        }
+
+    @agent_router.put("/tools/{tool_name}")
+    async def toggle_chat_tool(
+        tool_name: str,
+        params: ToolToggleParams,
+        chat_id: int | None = None,
+        operator: OperatorPrincipal = Depends(_require_tools_manage_operator),
+    ):
+        from app.services.agent_permissions import set_tool_disabled
+
+        active_workspace_root, _source = workspace_root_registry.resolve_workspace_root(
+            operator.workspace_id, chat_id=chat_id
+        )
+        context = ToolContext(
+            workspace_id=operator.workspace_id,
+            chat_id=chat_id,
+            run_id="catalog",
+            workspace_root=active_workspace_root,
+        )
+        catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
+        tool = next(
+            (
+                candidate
+                for candidate in catalog
+                if candidate.name == tool_name
+                and not candidate.approval_exempt
+                and candidate.name not in UI_HIDDEN_TOOL_NAMES
+            ),
+            None,
+        )
+        if tool is None:
+            raise HTTPException(status_code=404, detail=f"Unknown tool: {tool_name}")
+
+        available = chat_orchestrator.registry.is_enabled(tool) and (
+            tool.availability is None or tool.availability(context)
+        )
+        try:
+            permissions = await run_in_threadpool(
+                set_tool_disabled,
+                operator.workspace_id,
+                tool.name,
+                disabled=not params.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        user_disabled = tool.name in permissions.disabled_tools
+        return {
+            "name": tool.name,
+            "enabled": available and not user_disabled,
+            "available": available,
+            "user_disabled": user_disabled,
         }
 
     @agent_router.post("/initialize_task_and_tick")
@@ -942,15 +1350,20 @@ def create_app(
     app.include_router(files_router, prefix="/api/v1/files", tags=["files"])
     app.include_router(user_settings_router, prefix="/api/v1/user-settings", tags=["user-settings"])
     app.include_router(voice_router, prefix="/api/v1/voice", tags=["voice"])
+    app.include_router(media_router, prefix="/api/v1/media", tags=["media"])
     app.include_router(models_router, prefix="/api/v1/models", tags=["models"])
     app.include_router(jobs_router, prefix="/api/v1/jobs", tags=["jobs"])
     app.include_router(memory_router, prefix="/api/v1/memory", tags=["memory"])
+    app.include_router(memory_sync_router, prefix="/api/v1/internal/memory-sync", tags=["memory"])
+    app.include_router(recall_router, prefix="/api/v1/recall", tags=["recall"])
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
+    app.include_router(security_router, prefix="/api/v1/security", tags=["security"])
     from app.api.v1.endpoints.mcp_oauth import router as mcp_oauth_router
 
     app.include_router(mcp_oauth_router, prefix="/api/v1/mcp", tags=["mcp"])
     app.include_router(plugins_router, prefix="/api/v1/plugins", tags=["plugins"])
+    app.include_router(workspace_router, prefix="/api/v1/workspace", tags=["workspace"])
     app.include_router(
         provider_credentials_router,
         prefix="/api/v1/credentials",
@@ -958,6 +1371,10 @@ def create_app(
     )
 
     from app.services.privacy_policy import PrivacyPolicyError
+
+    @app.exception_handler(media.MediaBusyError)
+    async def media_busy_handler(_request, exc: media.MediaBusyError):
+        return JSONResponse(status_code=409, content={"code": "media_busy", "detail": str(exc)})
 
     @app.exception_handler(PrivacyPolicyError)
     async def privacy_policy_error_handler(_request, exc: PrivacyPolicyError):

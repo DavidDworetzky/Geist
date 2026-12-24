@@ -96,7 +96,7 @@ def test_memory_event_migration_upgrade_and_downgrade(tmp_path):
     config = _alembic_config()
 
     try:
-        command.stamp(config, "d2e5f8a1b4c7")
+        command.stamp(config, "c9f42a1e80bd")
         command.upgrade(config, "head")
 
         engine = create_engine(database_url)
@@ -136,7 +136,7 @@ def test_memory_event_migration_upgrade_and_downgrade(tmp_path):
             assert EXPECTED_SQLITE_TRIGGERS.issubset(triggers)
         engine.dispose()
 
-        command.downgrade(config, "d2e5f8a1b4c7")
+        command.downgrade(config, "c9f42a1e80bd")
         engine = create_engine(database_url)
         assert MEMORY_EVENT_TABLE_NAMES.isdisjoint(inspect(engine).get_table_names())
         with engine.connect() as conn:
@@ -167,7 +167,7 @@ def test_memory_event_constraints_and_companion_tables(tmp_path, mode):
         configured_engine = configure_database(DatabaseConfig(provider="sqlite", database_url=database_url))
         try:
             config = _alembic_config()
-            command.stamp(config, "d2e5f8a1b4c7")
+            command.stamp(config, "c9f42a1e80bd")
             command.upgrade(config, "head")
         finally:
             Session.remove()

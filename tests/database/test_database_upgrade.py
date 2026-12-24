@@ -305,6 +305,11 @@ def test_upgrade_adopts_combined_unversioned_legacy_schema(tmp_path):
             connection.execute(text("ALTER TABLE user_settings DROP COLUMN llama_backend"))
             connection.execute(text("ALTER TABLE user_settings DROP COLUMN llama_gpu_device_ids"))
             connection.execute(text("DROP TABLE mcp_server"))
+            connection.execute(text("DROP TABLE media_job"))
+            connection.execute(text("ALTER TABLE user_settings DROP COLUMN image_model"))
+            connection.execute(text("ALTER TABLE user_settings DROP COLUMN video_model"))
+            connection.execute(text("ALTER TABLE memory_record DROP COLUMN source_message_id"))
+            connection.execute(text("ALTER TABLE memory_record DROP COLUMN user_edited"))
             connection.execute(text("DROP INDEX ix_geist_user_workspace_key"))
             connection.execute(text("ALTER TABLE geist_user DROP COLUMN workspace_key"))
             connection.execute(
@@ -326,6 +331,9 @@ def test_upgrade_adopts_combined_unversioned_legacy_schema(tmp_path):
                 "e3f6a9b2c5d8"
             }
             assert connection.execute(text("SELECT COUNT(*) FROM mcp_server")).scalar_one() == 0
+            assert connection.execute(text("SELECT COUNT(*) FROM media_job")).scalar_one() == 0
+            connection.execute(text("SELECT image_model, video_model FROM user_settings"))
+            connection.execute(text("SELECT source_message_id, user_edited FROM memory_record"))
             row = connection.execute(
                 text(
                     "SELECT user_id, workspace_key, email, password "
@@ -612,15 +620,31 @@ def test_legacy_adoption_preserves_data_and_backup(
         assert connection.execute(text("SELECT COUNT(*) FROM agent_goal")).scalar_one() == 1
 
 
-@pytest.mark.parametrize("unsupported_gap", ["llama_backend", "agent_goal"])
+def test_adopts_complete_unversioned_pre_media_database(legacy_database):
+    _, engine = legacy_database
+    Base.metadata.create_all(engine)
+    config = _alembic_config()
+    command.stamp(config, "head")
+    command.downgrade(config, "b5d7f9a1c3e6")
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE alembic_version"))
+    assert _classify_legacy_schema(Base.metadata, engine) == "current"
+    upgrade_database()
+    with engine.connect() as connection:
+        connection.execute(text("SELECT id FROM media_job"))
+        connection.execute(text("SELECT image_model, video_model FROM user_settings"))
+        connection.execute(text("SELECT source_message_id, user_edited FROM memory_record"))
+
+
+@pytest.mark.parametrize("unsupported_gap", ["llama_backend", "agent_goal", "media_job"])
 def test_legacy_adoption_rejects_unrecognized_gaps_without_mutating(
     legacy_database, unsupported_gap
 ):
     path, engine = legacy_database
     with engine.begin() as connection:
         connection.execute(text("ALTER TABLE user_settings DROP COLUMN default_local_artifact_id"))
-        if unsupported_gap == "agent_goal":
-            connection.execute(text("DROP TABLE agent_goal"))
+        if unsupported_gap in {"agent_goal", "media_job"}:
+            connection.execute(text(f"DROP TABLE {unsupported_gap}"))
         else:
             connection.execute(text(f"ALTER TABLE user_settings DROP COLUMN {unsupported_gap}"))
     with sqlite3.connect(path) as connection:

@@ -1,3 +1,4 @@
+import { MediaSettings, OnlineImageSetting } from './Media';
 import React, { useCallback, useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import './Settings.css';
@@ -7,8 +8,10 @@ import ProviderCredentialsSection from './Components/ProviderCredentialsSection'
 import { LLAMA_COMPUTE_VALIDATION_MESSAGE_ID } from './Components/LlamaComputeSection';
 import GenerationParamsSection from './Components/GenerationParamsSection';
 import RAGSettingsSection from './Components/RAGSettingsSection';
+import SecuritySettingsSection from './Components/SecuritySettingsSection';
 import AgentPermissionsSection from './Components/AgentPermissionsSection';
 import PrivacySettingsSection from './Components/PrivacySettingsSection';
+import RecallSettingsSection from './Components/RecallSettingsSection';
 import RoutinesSection from './Components/RoutinesSection';
 import UIPreferencesSection from './Components/UIPreferencesSection';
 import SettingsSelect from './Components/SettingsSelect';
@@ -20,7 +23,7 @@ import {
   useHostDevelopmentEnabled,
 } from './plugins/runtime';
 
-type Tab = 'general' | 'models' | 'generation' | 'rag' | 'permissions' | 'privacy' | 'routines' | 'ui' | 'developer' | 'about';
+type Tab = 'general' | 'models' | 'generation' | 'rag' | 'security' | 'permissions' | 'privacy' | 'routines' | 'ui' | 'developer' | 'about';
 
 const agentTypeOptions = [
   { value: 'local', label: 'Local' },
@@ -86,8 +89,9 @@ const Settings: React.FC = () => {
       ?? pendingCurrentLlamaComputeValidity?.valid
       ?? fallbackLlamaComputeValidity(localSettings);
   const llamaComputeSaveBlocked = llamaComputeDirty && !llamaComputeValid;
-  const llamaComputeSectionMounted = activeTab === 'models'
-    && localSettings?.default_agent_type === 'local';
+  const [modelView, setModelView] = useState<'local' | 'online'>();
+  const modelSource = modelView ?? localSettings?.default_agent_type;
+  const llamaComputeSectionMounted = activeTab === 'models' && modelSource === 'local';
   const handleLlamaComputeValidityChange = useCallback((
     valid: boolean,
     settled: boolean,
@@ -219,6 +223,8 @@ const Settings: React.FC = () => {
         default_agent_type: localSettings.default_agent_type,
         default_local_model: localSettings.default_local_model,
         default_local_artifact_id: localSettings.default_local_artifact_id,
+        ...(dirtyKeys.has('image_model') ? {image_model: localSettings.image_model} : {}),
+        ...(dirtyKeys.has('video_model') ? {video_model: localSettings.video_model} : {}),
         ...(dirtyKeys.has('llama_backend')
           ? { llama_backend: localSettings.llama_backend }
           : {}),
@@ -241,7 +247,12 @@ const Settings: React.FC = () => {
         backup_providers: localSettings.backup_providers,
         ui_preferences: localSettings.ui_preferences,
         ...(dirtyKeys.has('agent_permissions')
-          ? { agent_permissions: localSettings.agent_permissions }
+          ? {
+              agent_permissions: {
+                mode: localSettings.agent_permissions.mode,
+                always_allow: localSettings.agent_permissions.always_allow,
+              },
+            }
           : {}),
         ...(dirtyKeys.has('privacy_mode')
           ? { privacy_mode: localSettings.privacy_mode }
@@ -303,6 +314,7 @@ const Settings: React.FC = () => {
     { id: 'models' as Tab, label: 'Models and Providers' },
     { id: 'generation' as Tab, label: 'Generation' },
     { id: 'rag' as Tab, label: 'Files and RAG' },
+    { id: 'security' as Tab, label: 'Security' },
     { id: 'permissions' as Tab, label: 'Permissions' },
     { id: 'privacy' as Tab, label: 'Privacy & Data Protection' },
     { id: 'routines' as Tab, label: 'Routines' },
@@ -412,8 +424,18 @@ const Settings: React.FC = () => {
 
           {activeTab === 'models' && (
             <>
+              <div className="settings-tabs models-tabs" role="group" aria-label="Model location">
+                {(['local', 'online'] as const).map(source => (
+                  <button type="button" key={source}
+                    className={modelSource === source ? 'settings-tab active' : 'settings-tab'}
+                    aria-pressed={modelSource === source}
+                    onClick={() => setModelView(source)}>
+                    {source === 'local' ? 'Local' : 'Online'}
+                  </button>
+                ))}
+              </div>
               <AgentConfigSection
-                agentType={localSettings.default_agent_type}
+                agentType={modelSource}
                 localModel={localSettings.default_local_model}
                 onlineProvider={localSettings.default_online_provider}
                 onlineModel={localSettings.default_online_model}
@@ -437,7 +459,16 @@ const Settings: React.FC = () => {
                 onLlamaAllowSystemRamChange={(value) => updateLocalSetting('llama_allow_system_ram', value)}
                 onLlamaComputeValidityChange={handleLlamaComputeValidityChange}
               />
-              <ProviderCredentialsSection />
+              {modelSource === 'local' ? (
+                <MediaSettings defaults={localSettings} change={updateLocalSetting} />
+              ) : (
+                <>
+                  <OnlineImageSetting current={localSettings.image_model}
+                    disabled={localSettings.privacy_mode === 'local_only'}
+                    change={value => updateLocalSetting('image_model', value)} />
+                  <ProviderCredentialsSection />
+                </>
+              )}
             </>
           )}
 
@@ -484,7 +515,11 @@ const Settings: React.FC = () => {
             />
           )}
 
+          {activeTab === 'privacy' && <RecallSettingsSection />}
+
           {activeTab === 'routines' && <RoutinesSection />}
+
+          {activeTab === 'security' && <SecuritySettingsSection />}
 
           {activeTab === 'ui' && (
             <UIPreferencesSection

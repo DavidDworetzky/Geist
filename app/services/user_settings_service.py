@@ -174,10 +174,21 @@ class UserSettingsService:
 
         if "agent_permissions" in update_dict:
             # Canonicalize (dedupe/sort/strip tool names) before hitting the
-            # JSON column; raises ValueError -> 422 on malformed payloads.
-            update_dict["agent_permissions"] = normalize_agent_permissions(
-                update_dict["agent_permissions"]
-            )
+            # JSON column while preserving stored disabled_tools managed by the
+            # Tools catalogue endpoint; raises ValueError -> 422 on malformed payloads.
+            submitted_permissions = normalize_agent_permissions(update_dict["agent_permissions"])
+            try:
+                existing_permissions = normalize_agent_permissions(
+                    current_settings.agent_permissions or {}
+                )
+            except ValueError:
+                existing_permissions = normalize_agent_permissions({})
+            preserved_disabled = existing_permissions.get("disabled_tools", [])
+            if preserved_disabled:
+                submitted_permissions["disabled_tools"] = preserved_disabled
+            else:
+                submitted_permissions.pop("disabled_tools", None)
+            update_dict["agent_permissions"] = submitted_permissions
         if "backup_providers" in update_dict and isinstance(update_dict["backup_providers"], list):
             from app.services.provider_credentials import ProviderCredentialService
 
@@ -249,6 +260,10 @@ class UserSettingsService:
 
         settings_model = update_user_settings(workspace_id, update_dict)
         if settings_model:
+            if {"default_online_model", "default_online_provider"}.intersection(update_dict):
+                from app.online_configuration import invalidate_online_agent
+
+                invalidate_online_agent()
             return _to_user_settings_response(settings_model)
         return None
 

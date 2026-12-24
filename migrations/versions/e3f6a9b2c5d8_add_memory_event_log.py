@@ -1,7 +1,7 @@
 """Add immutable memory event-log tables and append-only triggers.
 
 Revision ID: e3f6a9b2c5d8
-Revises: d2e5f8a1b4c7
+Revises: c9f42a1e80bd
 Create Date: 2026-12-02 23:15:00.000000
 """
 
@@ -12,7 +12,7 @@ from alembic import op
 
 
 revision: str = "e3f6a9b2c5d8"
-down_revision: str | Sequence[str] | None = "d2e5f8a1b4c7"
+down_revision: str | Sequence[str] | None = "c9f42a1e80bd"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
