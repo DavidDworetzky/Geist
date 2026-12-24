@@ -507,11 +507,15 @@ export default function useChatCollaboration(
   const sendTyping = useCallback(
     async (isTyping: boolean): Promise<void> => {
       if (validChatId === null) return;
-      await fetch(`/api/v1/chats/${validChatId}/presence`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ is_typing: isTyping }),
-      }).catch(() => undefined);
+      try {
+        await fetch(`/api/v1/chats/${validChatId}/presence`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_typing: isTyping }),
+        });
+      } catch {
+        // Presence updates are best-effort.
+      }
     },
     [validChatId]
   );
