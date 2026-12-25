@@ -737,6 +737,7 @@ class ChatOrchestrator:
         agentic_mode: bool = False,
         yield_approval_wait: bool = False,
         cancellation: threading.Event | None = None,
+        operator_capabilities: frozenset[str] = frozenset(),
     ) -> Iterator[ChatStreamEvent]:
         conversation = ConversationState(chat_id=chat_id, user_id=workspace_id)
         conversation.add_system_prompt(system_prompt)
@@ -770,6 +771,7 @@ class ChatOrchestrator:
             permissions=permissions,
             cancellation=cancellation,
             agentic_mode=goal_loop_enabled,
+            operator_capabilities=operator_capabilities,
             workspace_root=workspace_root,
         )
         from agents.local_agent import LocalAgent

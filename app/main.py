@@ -105,7 +105,7 @@ from app.services.memory_context import build_memory_context
 from app.services.memory_scheduler import MEMORY_JOB_KIND  # noqa: F401
 from app.services.memory_service import get_chat_memory_settings
 from app.services.plugin_context import build_plugin_skills_context, install_plugin_support
-from app.services.routine_scheduler import RoutineScheduler
+from app.services.routine_scheduler import RoutineExecutionError, RoutineScheduler
 from app.services.tool_approvals import approval_registry as tool_approval_registry
 from app.services.tool_intent_router import ToolIntentRouter
 from app.services.tool_registry import build_default_tool_registry
@@ -576,12 +576,22 @@ def run_chat_completion(
     params: CompleteTextParams,
     chat_id: int | None = None,
     agent=None,
+    *,
+    operator_capabilities: frozenset[str] = frozenset(),
 ) -> AgentCompletion:
     with media.text_turn(resolve_agent_type(params.agent_type) in _LOCAL_AGENT_TYPES):
-        return _run_chat_completion(params, chat_id, agent)
+        return _run_chat_completion(
+            params, chat_id, agent, operator_capabilities=operator_capabilities
+        )
 
 
-def _run_chat_completion(params: CompleteTextParams, chat_id: int | None, agent) -> AgentCompletion:
+def _run_chat_completion(
+    params: CompleteTextParams,
+    chat_id: int | None,
+    agent,
+    *,
+    operator_capabilities: frozenset[str] = frozenset(),
+) -> AgentCompletion:
     active_agent = agent or get_active_agent(resolve_agent_type(params.agent_type))
     workspace_id = get_default_workspace().workspace_id
     agentic_mode = resolved_agentic_mode(params, workspace_id)
@@ -630,16 +640,26 @@ def _run_chat_completion(params: CompleteTextParams, chat_id: int | None, agent)
         memory_enabled=memory_enabled,
         memory_mode=memory_mode,
         folder_id=folder_id,
+        operator_capabilities=operator_capabilities,
         workspace_root=workspace_root,
     )
 
 
 def stream_chat_events(
-    params: CompleteTextParams, chat_id: int | None = None, *, yield_approval_wait: bool = False
+    params: CompleteTextParams,
+    chat_id: int | None = None,
+    *,
+    yield_approval_wait: bool = False,
+    operator_capabilities: frozenset[str] = frozenset(),
 ):
     try:
         with media.text_turn(resolve_agent_type(params.agent_type) in _LOCAL_AGENT_TYPES):
-            yield from _stream_chat_events(params, chat_id, yield_approval_wait=yield_approval_wait)
+            yield from _stream_chat_events(
+                params,
+                chat_id,
+                yield_approval_wait=yield_approval_wait,
+                operator_capabilities=operator_capabilities,
+            )
     except media.MediaBusyError:
         yield ChatStreamEvent(
             "error",
@@ -653,7 +673,11 @@ def stream_chat_events(
 
 
 def _stream_chat_events(
-    params: CompleteTextParams, chat_id: int | None, *, yield_approval_wait: bool
+    params: CompleteTextParams,
+    chat_id: int | None,
+    *,
+    yield_approval_wait: bool,
+    operator_capabilities: frozenset[str] = frozenset(),
 ):
     try:
         agent = get_active_agent(resolve_agent_type(params.agent_type))
@@ -691,6 +715,7 @@ def _stream_chat_events(
                 folder_id=folder_id,
                 workspace_root=workspace_root,
                 yield_approval_wait=yield_approval_wait,
+                operator_capabilities=operator_capabilities,
             )
             return
 
@@ -746,8 +771,13 @@ def _stream_chat_events(
         yield ChatStreamEvent("done", {"run_id": None, "chat_id": chat_id})
 
 
-def stream_chat_completion(params: CompleteTextParams, chat_id: int | None = None):
-    for event in stream_chat_events(params, chat_id):
+def stream_chat_completion(
+    params: CompleteTextParams,
+    chat_id: int | None = None,
+    *,
+    operator_capabilities: frozenset[str] = frozenset(),
+):
+    for event in stream_chat_events(params, chat_id, operator_capabilities=operator_capabilities):
         yield sse_event(event.event, event.payload)
 
 
@@ -875,7 +905,10 @@ def stream_side_conversation(
 
 
 async def async_stream_chat_completion(
-    params: CompleteTextParams | SideConversationParams, chat_id: int | None = None
+    params: CompleteTextParams | SideConversationParams,
+    chat_id: int | None = None,
+    *,
+    operator_capabilities: frozenset[str] = frozenset(),
 ):
     run_id: str | None = None
     completed = False
@@ -884,7 +917,12 @@ async def async_stream_chat_completion(
     events = (
         stream_side_conversation(params, workspace_id)
         if isinstance(params, SideConversationParams)
-        else stream_chat_events(params, chat_id, yield_approval_wait=True)
+        else stream_chat_events(
+            params,
+            chat_id,
+            yield_approval_wait=True,
+            operator_capabilities=operator_capabilities,
+        )
     )
     try:
         async for event in iterate_in_threadpool(events):
@@ -906,29 +944,167 @@ async def async_stream_chat_completion(
             await run_in_threadpool(events.close)
 
 
-def run_routine(routine, cancellation: threading.Event | None = None) -> None:
+def _operator_capabilities(operator: OperatorPrincipal) -> frozenset[str]:
+    return frozenset(capability.value for capability in operator.capabilities)
+
+
+def _extract_event_chat_id(event: ChatStreamEvent) -> int | None:
+    payload = event.payload
+    raw = payload.get("chat_id") if isinstance(payload, dict) else getattr(payload, "chat_id", None)
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
+
+
+def _extract_event_error_message(event: ChatStreamEvent) -> str:
+    payload = event.payload
+    for key in ("error", "message", "detail"):
+        raw = payload.get(key) if isinstance(payload, dict) else getattr(payload, key, None)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if event.event == "cancelled":
+        return "Routine run was cancelled."
+    return "Routine did not complete successfully"
+
+
+def _effective_routine_agent_type(routine, settings) -> str:
+    routine_agent_type = getattr(routine, "agent_type", None)
+    if isinstance(routine_agent_type, str) and routine_agent_type in {"local", "online"}:
+        return routine_agent_type
+    routine_model = getattr(routine, "model", None)
+    if isinstance(routine_model, str) and routine_model:
+        from agents.architectures.registry import get_model_by_id, provider_to_string
+
+        model_spec = get_model_by_id(routine_model)
+        if model_spec is not None:
+            model_provider = provider_to_string(model_spec.provider)
+            return "local" if model_spec.local or model_provider == "offline" else "online"
+    default_type = getattr(settings, "default_agent_type", None)
+    if isinstance(default_type, str) and default_type in {"local", "online"}:
+        return default_type
+    return "local" if default_agent_type in _LOCAL_AGENT_TYPES else "online"
+
+
+def _resolve_routine_agent(routine, settings, workspace_id: int):
+    """Resolve the agent for one routine run while sharing the active/local cache.
+
+    Defaults to the workspace's active agent without configuration. Explicit
+    online overrides route through UserSettingsService so privacy_mode is
+    enforced; local routines always reuse the active workspace local agent
+    without evicting or reloading cached weights.
+    """
+    routine_agent_type = getattr(routine, "agent_type", None)
+    routine_model = getattr(routine, "model", None)
+
+    if routine_agent_type is None and routine_model is None:
+        if getattr(settings, "default_agent_type", None) == "online":
+            return UserSettingsService.create_agent_from_workspace_settings(
+                workspace_id,
+                get_default_agent_context(),
+                AgentConfigRequest(agent_type="online"),
+            )
+        return get_active_agent(default_agent_type)
+
+    from agents.architectures.registry import get_model_by_id, provider_to_string
+    from agents.model_catalog import get_provider_endpoint
+    from agents.model_ids import canonicalize_local_model_id
+
+    model_spec = get_model_by_id(routine_model) if routine_model else None
+    model_provider = provider_to_string(model_spec.provider) if model_spec is not None else None
+    effective_agent_type = routine_agent_type
+    if effective_agent_type is None:
+        if model_spec is not None:
+            effective_agent_type = (
+                "local" if model_spec.local or model_provider == "offline" else "online"
+            )
+        else:
+            effective_agent_type = getattr(settings, "default_agent_type", "local") or "local"
+
+    if effective_agent_type == "local":
+        if routine_model is None:
+            return get_active_agent(AgentType.LOCALAGENT)
+        if model_spec is not None and not (model_spec.local or model_provider == "offline"):
+            raise RoutineExecutionError(
+                f"Routine model '{routine_model}' is an online model and cannot run locally."
+            )
+        default_local = canonicalize_local_model_id(
+            (getattr(settings, "default_local_model", None) or "").strip() or DEFAULT_LOCAL_MODEL
+        )
+        requested_local = canonicalize_local_model_id(routine_model)
+        if requested_local == default_local:
+            return get_active_agent(AgentType.LOCALAGENT)
+        raise RoutineExecutionError(
+            f"Local routine model '{routine_model}' does not match the active workspace local "
+            f"model '{default_local}'. Switch the workspace default local model or leave the "
+            "routine model unset to use the active local model."
+        )
+
+    override_endpoint: str | None = None
+    if routine_model is not None:
+        if model_spec is not None:
+            if model_spec.local or model_provider in {None, "offline"}:
+                raise RoutineExecutionError(
+                    f"Routine model '{routine_model}' is a local model and cannot run online."
+                )
+            if model_provider == "anthropic":
+                override_endpoint = "https://api.anthropic.com/v1/messages"
+            else:
+                catalog_provider = "xai" if model_provider == "grok" else model_provider
+                if catalog_provider is not None:
+                    override_endpoint = get_provider_endpoint(catalog_provider)
+            if not override_endpoint:
+                raise RoutineExecutionError(
+                    f"Unable to resolve a provider endpoint for online routine model '{routine_model}'."
+                )
+        else:
+            workspace_online_default = (
+                getattr(settings, "default_online_model", None) or ""
+            ).strip()
+            if routine_model != workspace_online_default:
+                raise RoutineExecutionError(
+                    f"Online routine model '{routine_model}' was not found in the model catalog "
+                    "and cannot be routed to a provider."
+                )
+
+    overrides = AgentConfigRequest(
+        agent_type="online",
+        model=routine_model,
+        endpoint=override_endpoint,
+    )
+    return UserSettingsService.create_agent_from_workspace_settings(
+        workspace_id,
+        get_default_agent_context(),
+        overrides,
+    )
+
+
+def run_routine(routine, cancellation: threading.Event | None = None) -> int | None:
     """Execute one scheduled routine through the orchestrator, unattended.
 
     interactive=False makes the orchestrator deny approval-gated tools
     immediately instead of waiting for a user who is not present. The run
     persists as a normal chat session, so results are visible in the UI.
     """
-    with media.text_turn(default_agent_type in _LOCAL_AGENT_TYPES):
-        _run_routine(routine, cancellation)
-
-
-def _run_routine(routine, cancellation: threading.Event | None) -> None:
     workspace_id = int(routine.user_id)
     if get_default_workspace().workspace_id != workspace_id:
         raise ValueError("Routine owner is not the active workspace")
     settings = UserSettingsService.get_or_create_workspace_settings_by_id(workspace_id)
-    agent = get_active_agent(default_agent_type)
+    uses_local = _effective_routine_agent_type(routine, settings) == "local"
+    with media.text_turn(uses_local):
+        return _run_routine(routine, settings, workspace_id, cancellation)
+
+
+def _run_routine(
+    routine,
+    settings,
+    workspace_id: int,
+    cancellation: threading.Event | None,
+) -> int | None:
+    agent = _resolve_routine_agent(routine, settings, workspace_id)
     if not hasattr(agent, "stream_model_turn"):
         logger.warning(
             "Routine %s skipped: active agent has no native tool loop",
             routine.routine_id,
         )
-        return
+        return None
     params = CompleteTextParams(
         prompt=f"[Scheduled routine #{routine.routine_id}: {routine.name}]\n\n{routine.prompt}",
         max_tokens=settings.default_max_tokens,
@@ -938,6 +1114,7 @@ def _run_routine(routine, cancellation: threading.Event | None) -> None:
         presence_penalty=settings.default_presence_penalty,
         enable_tools=True,
     )
+    chat_id: int | None = None
     for event in chat_orchestrator.stream(
         backend=agent,
         prompt=params.prompt,
@@ -950,8 +1127,15 @@ def _run_routine(routine, cancellation: threading.Event | None) -> None:
         interactive=False,
         cancellation=cancellation,
     ):
+        event_chat_id = _extract_event_chat_id(event)
+        if event_chat_id is not None:
+            chat_id = event_chat_id
         if event.event in {"error", "cancelled"}:
-            raise RuntimeError("Routine did not complete successfully")
+            raise RoutineExecutionError(
+                _extract_event_error_message(event),
+                chat_id=chat_id,
+            )
+    return chat_id
 
 
 routine_scheduler = RoutineScheduler(run_routine)
@@ -1004,7 +1188,11 @@ def create_app(
 
     # Agent routes using agent_router
     @agent_router.post("/complete_text_new")
-    def complete_text_new_agents(params: CompleteTextParams, request: Request) -> AgentCompletion:
+    def complete_text_new_agents(
+        params: CompleteTextParams,
+        request: Request,
+        operator: OperatorPrincipal = Depends(get_operator_principal),
+    ) -> AgentCompletion:
         """Complete text using new agent architecture (LocalAgent/OnlineAgent)."""
         authorize_requested_workspace_root(params, request)
         from app.models.user_settings import AgentConfigRequest
@@ -1026,12 +1214,23 @@ def create_app(
         # Create agent using user settings
         agent = UserSettingsService.create_agent_from_default_workspace(agent_context, overrides)
 
-        return run_chat_completion(params, agent=agent)
+        return run_chat_completion(
+            params,
+            agent=agent,
+            operator_capabilities=_operator_capabilities(operator),
+        )
 
     @agent_router.post("/complete_text")
-    def complete_text_endpoint(params: CompleteTextParams, request: Request) -> AgentCompletion:
+    def complete_text_endpoint(
+        params: CompleteTextParams,
+        request: Request,
+        operator: OperatorPrincipal = Depends(get_operator_principal),
+    ) -> AgentCompletion:
         authorize_requested_workspace_root(params, request)
-        return run_chat_completion(params)
+        return run_chat_completion(
+            params,
+            operator_capabilities=_operator_capabilities(operator),
+        )
 
     @agent_router.post("/side_conversation")
     async def side_conversation(params: SideConversationParams):
@@ -1042,31 +1241,52 @@ def create_app(
         )
 
     @agent_router.post("/complete_text_stream")
-    async def complete_text_stream_endpoint(params: CompleteTextParams, request: Request):
+    async def complete_text_stream_endpoint(
+        params: CompleteTextParams,
+        request: Request,
+        operator: OperatorPrincipal = Depends(get_operator_principal),
+    ):
         await run_in_threadpool(authorize_requested_workspace_root, params, request)
         return StreamingResponse(
-            async_stream_chat_completion(params),
+            async_stream_chat_completion(
+                params,
+                operator_capabilities=_operator_capabilities(operator),
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     @agent_router.post("/complete_text_stream/{session_id}")
     async def update_chat_session_and_stream_complete_text(
-        params: CompleteTextParams, session_id: int, request: Request
+        params: CompleteTextParams,
+        session_id: int,
+        request: Request,
+        operator: OperatorPrincipal = Depends(get_operator_principal),
     ):
         await run_in_threadpool(authorize_requested_workspace_root, params, request)
         return StreamingResponse(
-            async_stream_chat_completion(params, chat_id=session_id),
+            async_stream_chat_completion(
+                params,
+                chat_id=session_id,
+                operator_capabilities=_operator_capabilities(operator),
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     @agent_router.post("/complete_text/{session_id}")
     def update_chat_session_and_complete_text(
-        params: CompleteTextParams, session_id: int, request: Request
+        params: CompleteTextParams,
+        session_id: int,
+        request: Request,
+        operator: OperatorPrincipal = Depends(get_operator_principal),
     ):
         authorize_requested_workspace_root(params, request)
-        return run_chat_completion(params, chat_id=session_id)
+        return run_chat_completion(
+            params,
+            chat_id=session_id,
+            operator_capabilities=_operator_capabilities(operator),
+        )
 
     @agent_router.post("/runs/{run_id}/cancel")
     def cancel_chat_run(
@@ -1206,6 +1426,7 @@ def create_app(
             workspace_id=operator.workspace_id,
             chat_id=chat_id,
             run_id="catalog",
+            operator_capabilities=_operator_capabilities(operator),
             workspace_root=active_workspace_root,
         )
         catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)

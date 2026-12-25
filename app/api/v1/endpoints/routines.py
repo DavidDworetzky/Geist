@@ -1,20 +1,28 @@
 """API endpoints for scheduled agent routines."""
 
+from __future__ import annotations
+
 import datetime
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.api.utils import get_current_workspace
 from app.models.database.agent_routine import (
     create_routine,
     delete_routine,
     get_routine,
+    list_routine_runs,
     list_routines,
     schedule_routine_once,
     update_routine,
 )
-from app.schemas.routine import RoutineCreate, RoutineResponse, RoutineUpdate
+from app.schemas.routine import (
+    RoutineCreate,
+    RoutineResponse,
+    RoutineRunResponse,
+    RoutineUpdate,
+)
 from app.security.operator import OperatorCapability, require_operator_capability
 
 
@@ -22,6 +30,10 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 _require_execution = require_operator_capability(OperatorCapability.TOOLS_EXECUTE)
+_OUTCOME_UNKNOWN_MESSAGE = (
+    "No confirmed outcome within the execution budget. "
+    "The server may have restarted; check the chat or logs before retrying."
+)
 
 
 def _owned_routine_or_404(routine_id: int, user_id: int):
@@ -48,7 +60,7 @@ def get_routines(request: Request, current_workspace=Depends(get_current_workspa
                 and routine.last_run_at < cutoff
             ):
                 response.last_status = "outcome_unknown"
-                response.last_error = "No confirmed outcome within the execution budget. The server may have restarted; check the chat or logs before retrying."
+                response.last_error = _OUTCOME_UNKNOWN_MESSAGE
             result.append(response)
         return result
     except Exception as error:
@@ -67,7 +79,13 @@ def create_routine_endpoint(
             prompt=params.prompt,
             interval_minutes=params.interval_minutes,
             enabled=params.enabled,
+            cron_expression=params.cron_expression,
+            timezone=params.timezone,
+            agent_type=params.agent_type,
+            model=params.model,
         )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except Exception as error:
         logger.error(f"Error creating routine: {error}")
         raise HTTPException(status_code=500, detail="Internal server error") from error
@@ -108,3 +126,33 @@ def run_routine_now(routine_id: int, current_workspace=Depends(get_current_works
     if updated is None:
         raise HTTPException(status_code=404, detail="Routine not found")
     return updated
+
+
+@router.get("/{routine_id}/runs", response_model=list[RoutineRunResponse])
+def get_routine_runs(
+    routine_id: int,
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=100),
+    current_workspace=Depends(get_current_workspace),
+):
+    """Return recorded runs for one workspace-owned routine, newest first."""
+    _owned_routine_or_404(routine_id, current_workspace.workspace_id)
+    try:
+        scheduler = request.app.state.routine_scheduler
+        cutoff = datetime.datetime.utcnow() - datetime.timedelta(
+            seconds=scheduler.run_timeout_seconds
+        )
+        runs = list_routine_runs(routine_id, current_workspace.workspace_id, limit=limit)
+        result = []
+        for run in runs:
+            response = RoutineRunResponse.model_validate(run)
+            if run.chat_id is not None:
+                response.chat_url = f"/chat/{run.chat_id}"
+            if run.status == "running" and run.started_at < cutoff:
+                response.status = "outcome_unknown"
+                response.error = _OUTCOME_UNKNOWN_MESSAGE
+            result.append(response)
+        return result
+    except Exception as error:
+        logger.error(f"Error listing runs for routine {routine_id}: {error}")
+        raise HTTPException(status_code=500, detail="Internal server error") from error

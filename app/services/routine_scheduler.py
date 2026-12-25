@@ -1,7 +1,7 @@
 """Background scheduler that runs due agent routines.
 
-A routine is a stored prompt run through the chat orchestrator on a fixed
-interval with nobody watching. Runs are therefore non-interactive: the
+A routine is a stored prompt run through the chat orchestrator on an interval
+or cron schedule with nobody watching. Runs are therefore non-interactive: the
 orchestrator is invoked with ``interactive=False``, so any tool call that
 would normally wait for user approval is denied immediately (the Hermes
 ``cron_mode: deny`` posture) instead of blocking on a user who is not there.
@@ -28,14 +28,24 @@ from app.models.database.agent_routine import (
     get_due_routines,
 )
 from app.services.media import MediaBusyError
+from app.services.privacy_policy import PrivacyPolicyError
 
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_POLL_INTERVAL_SECONDS = 60.0
+MAX_ROUTINE_ERROR_LENGTH = 500
 
-RoutineRunner = Callable[[AgentRoutineModel, threading.Event], None]
+RoutineRunner = Callable[[AgentRoutineModel, threading.Event], int | None]
 RoutineClaimer = Callable[[AgentRoutineModel], bool]
+
+
+class RoutineExecutionError(RuntimeError):
+    """Raised when a routine run fails after optionally persisting a chat session."""
+
+    def __init__(self, message: str, *, chat_id: int | None = None) -> None:
+        super().__init__(message)
+        self.chat_id = chat_id
 
 
 class RoutineScheduler:
@@ -94,10 +104,14 @@ class RoutineScheduler:
         )
 
     def _record_outcome(
-        self, routine: AgentRoutineModel, status: str, error: str | None = None
+        self,
+        routine: AgentRoutineModel,
+        status: str,
+        error: str | None = None,
+        chat_id: int | None = None,
     ) -> None:
         try:
-            finish_routine_run(routine, status, error)
+            finish_routine_run(routine, status, error, chat_id=chat_id)
         except Exception:
             logger.exception("Could not record outcome for routine %s", routine.routine_id)
 
@@ -109,19 +123,43 @@ class RoutineScheduler:
 
         def execute() -> None:
             try:
-                self.runner(routine, cancellation)
+                result_chat_id = self.runner(routine, cancellation)
                 if not cancellation.is_set():
                     succeeded.append(True)
-                    self._record_outcome(routine, "succeeded")
+                    chat_id = (
+                        result_chat_id
+                        if isinstance(result_chat_id, int) and not isinstance(result_chat_id, bool)
+                        else None
+                    )
+                    if chat_id is None:
+                        self._record_outcome(routine, "succeeded")
+                    else:
+                        self._record_outcome(routine, "succeeded", None, chat_id)
             except MediaBusyError as exc:
                 if not cancellation.is_set():
-                    self._record_outcome(routine, "failed", str(exc))
-            except Exception:
+                    self._record_outcome(routine, "failed", str(exc)[:MAX_ROUTINE_ERROR_LENGTH])
+            except Exception as error:
                 logger.exception("Routine %s failed", routine.routine_id)
                 if not cancellation.is_set():
-                    self._record_outcome(
-                        routine, "failed", "Routine failed; check its chat history or server logs."
+                    error_chat_id = getattr(error, "chat_id", None)
+                    chat_id = (
+                        error_chat_id
+                        if isinstance(error_chat_id, int) and not isinstance(error_chat_id, bool)
+                        else None
                     )
+                    if isinstance(error, PrivacyPolicyError | RoutineExecutionError):
+                        raw_message = str(error).strip()
+                        message = (
+                            raw_message[:MAX_ROUTINE_ERROR_LENGTH]
+                            if raw_message
+                            else "Routine failed; check its chat history or server logs."
+                        )
+                    else:
+                        message = "Routine failed; check its chat history or server logs."
+                    if chat_id is None:
+                        self._record_outcome(routine, "failed", message)
+                    else:
+                        self._record_outcome(routine, "failed", message, chat_id)
             finally:
                 finished.set()
 

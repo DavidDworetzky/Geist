@@ -102,3 +102,134 @@ def test_routine_http_ownership_validation_and_disabled_run_now(workspace_client
     assert [entry["routine_id"] for entry in listed] == [routine["routine_id"]]
     assert listed[0]["last_status"] is None
     assert workspace_client.delete(path).status_code == 200
+
+
+def test_routine_cron_validation_model_choice_and_runs_endpoint(workspace_client):
+    from app.models.database.agent_routine import (
+        AgentRoutineRun,
+        claim_routine_run,
+        create_routine,
+        finish_routine_run,
+        schedule_routine_once,
+    )
+    from app.models.database.chat_session import ChatSession
+
+    # Impossible calendar date (Feb 30), sub-5-minute cron, invalid syntax, unknown timezone,
+    # and mismatched agent_type/model return 422.
+    for bad_payload in (
+        {"name": "Feb30", "prompt": "Work", "cron_expression": "0 9 30 2 *", "enabled": False},
+        {"name": "Apr31", "prompt": "Work", "cron_expression": "0 9 31 4 *"},
+        {"name": "TooFast", "prompt": "Work", "cron_expression": "* * * * *"},
+        {"name": "BadCron", "prompt": "Work", "cron_expression": "not a cron"},
+        {"name": "BadTz", "prompt": "Work", "cron_expression": "0 9 * * *", "timezone": "Mars/Phobos"},
+        {
+            "name": "Mismatch",
+            "prompt": "Work",
+            "agent_type": "local",
+            "model": "gpt-4o-mini",
+        },
+        {
+            "name": "UnknownOnline",
+            "prompt": "Work",
+            "agent_type": "online",
+            "model": "nonexistent-online-model",
+        },
+    ):
+        assert workspace_client.post("/api/v1/routines/", json=bad_payload).status_code == 422
+
+    # Empty/whitespace cron_expression normalizes cleanly to None (interval mode).
+    blank_cron = workspace_client.post(
+        "/api/v1/routines/",
+        json={
+            "name": "Interval with blank cron",
+            "prompt": "Work",
+            "interval_minutes": 30,
+            "cron_expression": "   ",
+            "enabled": False,
+        },
+    )
+    assert blank_cron.status_code == 200
+    assert blank_cron.json()["cron_expression"] is None
+    assert workspace_client.delete(f"/api/v1/routines/{blank_cron.json()['routine_id']}").status_code == 200
+
+    created = workspace_client.post(
+        "/api/v1/routines/",
+        json={
+            "name": "Weekday briefing",
+            "prompt": "Summarize priorities",
+            "cron_expression": "0 9 * * 1-5",
+            "timezone": "America/Chicago",
+            "agent_type": "online",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert created.status_code == 200
+    body = created.json()
+    assert body["cron_expression"] == "0 9 * * 1-5"
+    assert body["timezone"] == "America/Chicago"
+    assert body["agent_type"] == "online"
+    assert body["model"] == "gpt-4o-mini"
+    assert body["next_run_at"] is not None
+
+    path = f"/api/v1/routines/{body['routine_id']}"
+    # Renaming without changing schedule preserves next_run_at even if same timing is resent.
+    renamed = workspace_client.put(
+        path,
+        json={
+            "name": "Morning briefing",
+            "cron_expression": "0 9 * * 1-5",
+            "timezone": "America/Chicago",
+        },
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["next_run_at"] == body["next_run_at"]
+
+    assert workspace_client.put(path, json={"cron_expression": "0 9 30 2 *"}).status_code == 422
+    assert workspace_client.put(path, json={"cron_expression": "* * * * *"}).status_code == 422
+    assert workspace_client.put(path, json={"agent_type": "local"}).status_code == 422
+    switched = workspace_client.put(
+        path,
+        json={"cron_expression": "  ", "interval_minutes": 45, "agent_type": None, "model": None},
+    )
+    assert switched.status_code == 200
+    assert switched.json()["cron_expression"] is None
+    assert switched.json()["interval_minutes"] == 45
+    assert switched.json()["agent_type"] is None
+    assert switched.json()["model"] is None
+
+    with SessionLocal() as session:
+        session.add(ChatSession(chat_session_id=55, user_id=1, chat_history="[]"))
+        session.commit()
+
+    scheduled = schedule_routine_once(body["routine_id"])
+    assert scheduled is not None
+    assert claim_routine_run(scheduled) is True
+    finish_routine_run(scheduled, "succeeded", chat_id=55)
+
+    # Also add an overdue running row to verify outcome_unknown projection on read.
+    with SessionLocal() as session:
+        session.add(
+            AgentRoutineRun(
+                routine_id=body["routine_id"],
+                user_id=1,
+                trigger_type="schedule",
+                scheduled_for=datetime.datetime(2000, 1, 1),
+                started_at=datetime.datetime(2000, 1, 1),
+                status="running",
+            )
+        )
+        session.commit()
+
+    runs_response = workspace_client.get(f"{path}/runs")
+    assert runs_response.status_code == 200
+    runs = runs_response.json()
+    assert len(runs) == 2
+    assert runs[0]["status"] == "succeeded"
+    assert runs[0]["trigger_type"] == "manual"
+    assert runs[0]["chat_id"] == 55
+    assert runs[0]["chat_url"] == "/chat/55"
+    assert runs[1]["status"] == "outcome_unknown"
+    assert runs[1]["error"] is not None
+
+    foreign = create_routine(2, "Foreign", "Private", 60)
+    assert workspace_client.get(f"/api/v1/routines/{foreign.routine_id}/runs").status_code == 404

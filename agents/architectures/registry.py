@@ -1542,6 +1542,13 @@ def get_model_by_id(model_id: str) -> ModelInfo | None:
         for model in models:
             if model.id == model_id:
                 matches.append(model)
+    # A persisted selection may outlive the provider's current discovery list.
+    # Retain its static metadata so callers can still recover the right provider.
+    if not matches:
+        for models in STATIC_MODELS.values():
+            for model in models:
+                if model.id == model_id:
+                    matches.append(model)
     if not matches:
         return None
     return max(

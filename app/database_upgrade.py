@@ -68,7 +68,7 @@ def upgrade_database() -> None:
         _complete_legacy_settings_columns(Engine)
         schema_kind = _classify_legacy_schema(Base.metadata, Engine)
         revisions = [LEGACY_AGENTIC_REVISION]
-        if schema_kind in {"current", "pre_routines", "pre_oauth"}:
+        if schema_kind in {"current", "pre_routines", "pre_oauth", "pre_routine_run_history"}:
             revisions.append(OAUTH_REVISION if OAUTH_TABLE in table_names else MCP_REVISION)
         elif schema_kind == "pre_mcp":
             revisions.append(PRE_MCP_REVISION)
@@ -113,6 +113,7 @@ def _classify_legacy_schema(metadata, engine) -> str:
     schema_kind, problems = _inspect_legacy_schema(metadata, engine)
     if schema_kind in {
         "current",
+        "pre_routine_run_history",
         "pre_routines",
         "pre_oauth",
         "pre_permissions",
@@ -204,6 +205,21 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
     oauth_missing = OAUTH_TABLE in missing_tables
     missing_tables.discard(OAUTH_TABLE)
     missing_tables.discard("provider_credential")
+    # A pre-run-history database lacks the entire routine run-history migration.
+    # Reject partial gaps and never classify a schema missing these objects as current.
+    routine_history_columns = {
+        ("agent_routine", "cron_expression"),
+        ("agent_routine", "timezone"),
+        ("agent_routine", "agent_type"),
+        ("agent_routine", "model"),
+    }
+    routine_history_missing = False
+    if "agent_routine_run" in missing_tables and (
+        "agent_routine" in missing_tables or routine_history_columns <= missing_column_gaps
+    ):
+        missing_tables.remove("agent_routine_run")
+        missing_column_gaps.difference_update(routine_history_columns)
+        routine_history_missing = True
     # A pre-media database lacks the entire migration. Reject partial gaps.
     media_columns = {("user_settings", "image_model"), ("user_settings", "video_model")}
     if "media_job" in missing_tables and media_columns <= missing_column_gaps:
@@ -228,7 +244,11 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
     if not missing_tables and not missing_column_gaps:
         if oauth_missing:
             return "pre_oauth", problems
-        return "pre_routines" if routine_missing else "current", problems
+        if routine_missing:
+            return "pre_routines", problems
+        if routine_history_missing:
+            return "pre_routine_run_history", problems
+        return "current", problems
     if PERMISSIONS_GAP in missing_column_gaps:
         missing_column_gaps.remove(PERMISSIONS_GAP)
         if not missing_tables and not missing_column_gaps:
