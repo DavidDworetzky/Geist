@@ -967,18 +967,25 @@ def create_app(
     async def lifespan(_app: FastAPI):
         from app.models.database import database
         from app.services.recall_runtime import RecallRuntime
+        from app.services.relay.manager import RelayManager
 
         app.state.recall = RecallRuntime(database.Engine)
+        app.state.relay_manager = RelayManager.from_env()
         try:
             await run_in_threadpool(app.state.recall.start)
             chat_orchestrator.registry.startup()
             app.state.job_worker = start_worker()
             media.start()
             routine_scheduler.start()
+            await app.state.relay_manager.start()
             app.state.ready = True
             yield
         finally:
             app.state.ready = False
+            try:
+                await app.state.relay_manager.stop()
+            except Exception:
+                logger.exception("Failed to stop mobile relay manager")
             try:
                 await run_in_threadpool(app.state.recall.shutdown)
             except Exception:

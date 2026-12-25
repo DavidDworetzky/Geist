@@ -25,6 +25,7 @@ ToolCallStatus = Literal[
     "cancelled",
 ]
 ToolSideEffect = Literal["read", "external_write", "filesystem_write", "process"]
+ToolOrigin = Literal["local", "relay", "routine"]
 ToolIntent = Literal[
     "answer",
     "sensitive_answer",
@@ -188,6 +189,7 @@ class ToolContext:
     invocation_approval: InvocationApproval | None = None
     disabled_tools: frozenset[str] = frozenset()
     local_operator: bool = False
+    origin: ToolOrigin = "local"
     local_video_library: bool = False
     video_stacks: dict[str, list[dict[str, Any]] | None] = field(default_factory=dict, repr=False)
     video_argument_errors: dict[str, str] = field(default_factory=dict, repr=False)
@@ -315,12 +317,15 @@ class ToolDefinition:
 def tool_requires_approval(definition: ToolDefinition, context: ToolContext) -> bool:
     """Effective approval requirement for one call under the user's permissions.
 
-    Fresh per-call approval cannot be waived by any mode or standing grant.
+    Fresh per-call approval and the relay-origin floor for non-read tools
+    cannot be waived by any mode, approval_exempt flag, or standing grant.
     Otherwise, auto-approve waives approval. Eligible static built-in
     grants skip approval; require_approval asks for remaining tools; default
     falls back to the tool's flag. Mutable sources cannot redeem name-only grants.
     """
     if definition.requires_per_call_approval:
+        return True
+    if context.origin == "relay" and definition.side_effect != "read":
         return True
     if context.workspace_root and definition.side_effect in {"filesystem_write", "process"}:
         return True

@@ -26,6 +26,7 @@ from agents.models.tool_calling import (
     ModelRequestConfig,
     ToolCall,
     ToolContext,
+    ToolOrigin,
     ToolResult,
     tool_requires_approval,
 )
@@ -125,6 +126,7 @@ class _RunControl:
     count_toward_capacity: bool = True
     enqueue_lock: threading.Lock = field(default_factory=threading.Lock)
     pending_accepts: int = 0
+    origin: ToolOrigin = "local"
 
 
 class RunAlreadyActiveError(RuntimeError):
@@ -171,6 +173,7 @@ class RunControlRegistry:
         chat_id: int | None = None,
         on_instruction: Callable[[dict[str, str]], None] | None = None,
         count_toward_capacity: bool = True,
+        origin: ToolOrigin = "local",
     ) -> threading.Event:
         cancellation = cancellation or threading.Event()
         with self._lock:
@@ -193,6 +196,7 @@ class RunControlRegistry:
                 chat_id=chat_id,
                 on_instruction=on_instruction,
                 count_toward_capacity=count_toward_capacity,
+                origin=origin,
             )
         return cancellation
 
@@ -200,8 +204,19 @@ class RunControlRegistry:
         with self._lock:
             return bool(self._runs)
 
+    def origin(self, run_id: str) -> ToolOrigin:
+        with self._lock:
+            control = self._runs.get(run_id)
+            return control.origin if control is not None else "local"
+
     def enqueue(
-        self, run_id: str, workspace_id: int, instruction_id: str, text: str
+        self,
+        run_id: str,
+        workspace_id: int,
+        instruction_id: str,
+        text: str,
+        *,
+        origin: ToolOrigin = "local",
     ) -> dict[str, str] | None:
         with self._lock:
             control = self._runs.get(run_id)
@@ -219,6 +234,8 @@ class RunControlRegistry:
                 if existing:
                     if existing["text"] != text:
                         raise ValueError("Instruction ID was already used for different text")
+                    if origin == "relay":
+                        control.origin = "relay"
                     return existing
                 if len(control.inbox) >= 20:
                     raise ValueError(
@@ -230,6 +247,10 @@ class RunControlRegistry:
                 if control.on_instruction:
                     control.on_instruction(instruction)
                 with self._lock:
+                    if origin == "relay":
+                        # Sticky promotion: once a relay principal steers a run,
+                        # subsequent tool calls must satisfy the relay approval floor.
+                        control.origin = "relay"
                     control.inbox.append(instruction)
                     control.received[instruction_id] = instruction
                     control.input_pending.set()
@@ -734,6 +755,7 @@ class ChatOrchestrator:
         workspace_root: str | None = None,
         interactive: bool = True,
         local_operator: bool = False,
+        origin: ToolOrigin = "local",
         agentic_mode: bool = False,
         yield_approval_wait: bool = False,
         cancellation: threading.Event | None = None,
@@ -775,6 +797,7 @@ class ChatOrchestrator:
         from agents.local_agent import LocalAgent
 
         context.local_operator = local_operator
+        context.origin = origin
         context.local_video_library = local_operator and isinstance(backend, LocalAgent)
         if not interactive or not memory_enabled:
             context = replace(context, disabled_tools=context.disabled_tools | {HISTORY_SEARCH})
@@ -904,6 +927,7 @@ class ChatOrchestrator:
                 chat_id=chat_id,
                 on_instruction=receive_instruction,
                 count_toward_capacity=interactive,
+                origin=origin,
             )
         except RunCapacityError as error:
             yield ChatStreamEvent(
@@ -1250,13 +1274,26 @@ class ChatOrchestrator:
                             f"{doom_count} times in a row with identical arguments"
                         )
 
+                    effective_origin = self.run_controls.origin(run.run_id)
+                    if effective_origin == "relay" and context.origin != "relay":
+                        context = replace(
+                            context,
+                            origin="relay",
+                            local_operator=False,
+                            local_video_library=False,
+                        )
+
                     definition = self.registry.get(call.name, context)
                     invocation_approval = None
                     pending = None
+                    relay_non_read = bool(
+                        definition and context.origin == "relay" and definition.side_effect != "read"
+                    )
                     requires_per_call_approval = bool(
                         definition
                         and (
                             definition.requires_per_call_approval
+                            or relay_non_read
                             or (
                                 context.workspace_root
                                 and definition.side_effect in {"filesystem_write", "process"}
@@ -1267,10 +1304,13 @@ class ChatOrchestrator:
                     can_grant = bool(
                         definition
                         and not requires_per_call_approval
+                        and not relay_non_read
                         and definition.allows_standing_grant
                     )
-                    session_approved = can_grant and self.grants.allows(
-                        grant_scope, call.name, fingerprint
+                    session_approved = (
+                        not relay_non_read
+                        and can_grant
+                        and self.grants.allows(grant_scope, call.name, fingerprint)
                     )
                     video_error = context.video_argument_errors.get(call.id)
                     if call.id in context.video_stacks and context.video_stacks[call.id] is None:
@@ -1383,6 +1423,7 @@ class ChatOrchestrator:
                                 ),
                                 definition_fingerprint=fingerprint,
                                 can_grant=can_grant,
+                                side_effect=definition.side_effect,
                                 timeout_seconds=self.approval_timeout_seconds,
                             )
                             awaiting = self._tool_state(
