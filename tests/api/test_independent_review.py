@@ -13,6 +13,7 @@ from agents.models.tool_calling import (
 )
 from app.models.database.chat_session import ChatSession, get_chat_history, update_chat_history
 from app.models.database.database import SessionLocal
+from app.services.agent_permissions import AgentPermissions
 from app.services.chat_orchestrator import ChatOrchestrator
 from app.services.tool_registry import ToolRegistry
 
@@ -169,6 +170,30 @@ def test_read_subset_blocks_writes_and_only_real_results_count_as_evidence(revie
         result = _events(client.post(endpoint, json=payload))[-1]
         assert seen == ["read"]
         assert result["reports"][0]["source"].startswith("documents.search")
+    finally:
+        registry.shutdown()
+
+
+def test_disabled_read_is_neither_offered_nor_accepted_in_independent_review(review):
+    client, endpoint, payload, _, model, _ = review
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="documents.search",
+            description="Search",
+            arguments_schema={},
+            handler=lambda *_: pytest.fail("A disabled tool must not run"),
+        )
+    )
+    try:
+        permissions = AgentPermissions(disabled_tools=frozenset({"documents.search"}))
+        client.app.state.reviewer = ChatOrchestrator(
+            registry, permissions_loader=lambda owner: permissions
+        )
+        assert "documents.search" not in client.get(endpoint).json()["tools"]
+        result = client.post(endpoint, json={**payload, "tools": ["documents.search"]})
+        assert result.status_code == 409
+        assert not model.messages
     finally:
         registry.shutdown()
 

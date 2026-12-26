@@ -8,10 +8,9 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from agents.models.tool_calling import ToolContext
 from app.security.operator import OperatorCapability, OperatorPrincipal, get_operator_principal
 from app.services import project_checkpoints, project_guidance
-from app.services.agent_permissions import load_execution_permissions
+from app.services.agent_permissions import build_tool_context, load_execution_permissions
 from app.services.execution.process_launch import ProcessError, supported
 from app.services.execution.processes import Owner, process_manager
 from app.services.project_scope import Project, ProjectError, project_lock
@@ -91,10 +90,19 @@ def _project(owner: Owner, expected: str | None = None) -> Project:
 def _backend(request: Request, owner: Owner, root: str | None) -> str | None:
     workspace = getattr(request.app.state, "coding_workspace", None)
     if workspace is not None and workspace.environment is not None:
-        context = ToolContext(owner.workspace_id, owner.chat_id, "project", workspace_root=root)
+        context = build_tool_context(
+            owner.workspace_id,
+            chat_id=owner.chat_id,
+            run_id="project",
+            workspace_root=root,
+            permissions=load_execution_permissions(owner.workspace_id),
+        )
         backend = workspace._execution_environment_for_context(context)
-        disabled = load_execution_permissions(owner.workspace_id).disabled_tools
-        if backend and supported(backend) and not {"terminal.start", "terminal.run"} & disabled:
+        if (
+            backend
+            and supported(backend)
+            and not {"terminal.start", "terminal.run"} & context.disabled_tools
+        ):
             return str(backend.name)
     return None
 

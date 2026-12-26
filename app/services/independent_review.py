@@ -17,7 +17,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from agents.models.tool_calling import ModelRequestConfig, ToolContext, tool_requires_approval
+from agents.models.tool_calling import ModelRequestConfig, tool_requires_approval
 from app.models.database.chat_session import ChatSession, update_chat_history
 from app.models.database.database import SessionLocal
 from app.models.database.session_control import SessionControl
@@ -33,6 +33,7 @@ from app.schemas.review import (
 )
 from app.schemas.run_options import RunOptions
 from app.services import media
+from app.services.agent_permissions import build_tool_context
 from app.services.chat_orchestrator import ChatOrchestrator, RunControlRegistry
 from app.services.conversation_search import conversation_history
 from app.services.privacy_policy import is_openrouter_endpoint
@@ -171,15 +172,13 @@ def review_options(parent: ChatOrchestrator, owner: int, chat_id: int) -> Review
     root, _ = workspace_root_registry.resolve_workspace_root(owner, chat_id)
     permissions = parent.permissions_loader(owner)
     policy = _read_policy(parent, READS)
-    context = ToolContext(
+    context = build_tool_context(
         owner,
-        None,
-        "review-preview",
+        chat_id=None,
+        run_id="review-preview",
         workspace_root=root,
         task_policy=policy,
-        permission_mode=permissions.mode,
-        disabled_tools=permissions.disabled_tools,
-        always_allow_tools=permissions.always_allow,
+        permissions=permissions,
         local_operator=True,
     )
     tools = [

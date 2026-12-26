@@ -22,6 +22,7 @@ from app.security.operator import (
     get_operator_principal,
 )
 from app.services import project_checkpoints, project_guidance
+from app.services.agent_permissions import AgentPermissions
 from app.services.chat_orchestrator import ChatOrchestrator
 from app.services.coding_workspace import CodingWorkspace
 from app.services.project_scope import Project, ProjectError
@@ -81,6 +82,29 @@ def setup(tmp_path, monkeypatch):
     finally:
         workspace_root_registry.clear_all_in_memory()
         configure_database(original)
+
+
+def test_project_backend_receives_the_owning_agents_disabled_tools(setup, monkeypatch):
+    from app.api.v1.endpoints import projects
+
+    client, _, _ = setup
+    observed = []
+    backend = SimpleNamespace(name="local")
+
+    def resolve(context):
+        observed.append((context.workspace_id, context.chat_id, context.disabled_tools))
+        return backend
+
+    client.app.state.coding_workspace = SimpleNamespace(
+        environment=backend, _execution_environment_for_context=resolve
+    )
+    disabled = frozenset({"terminal.run"})
+    monkeypatch.setattr(projects, "supported", lambda _: True)
+    monkeypatch.setattr(
+        projects, "load_execution_permissions", lambda _: AgentPermissions(disabled_tools=disabled)
+    )
+    assert client.get(URL).json()["backend"] is None
+    assert observed == [(1, 7, disabled)]
 
 
 def trust(client, directory="src"):
