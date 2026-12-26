@@ -12,8 +12,9 @@ const root = ReactDOM.createRoot(
 );
 // The desktop's identity and sync surfaces must mount even for a stale local profile.
 // The data-bearing application still waits for server verification.
+const profileReady = installProfileScope();
 installGeistPluginRuntime();
-installProfileScope().then(profiles => {
+profileReady.then(profiles => {
   root.render(
     <React.StrictMode>
       <Profiles.Provider value={profiles}><App /></Profiles.Provider>

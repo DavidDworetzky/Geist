@@ -60,6 +60,11 @@ export async function installProfileScope(): Promise<Profile[]> {
   if (url.searchParams.has(routeKey)) {
     sessionStorage.setItem(storage, selected);
     url.searchParams.delete(routeKey);
+  }
+  // Resolve the landing page before profile verification yields to the host.
+  // A deferred root redirect could otherwise overwrite an incoming tray link.
+  if (url.pathname === '/') url.pathname = '/chat';
+  if (url.href !== window.location.href) {
     window.history.replaceState(window.history.state, '', url);
   }
   window.fetch = profileFetch(window.fetch.bind(window), selected);

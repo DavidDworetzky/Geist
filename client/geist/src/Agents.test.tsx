@@ -2,7 +2,7 @@ import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import Agents from './Agents';
-import { initialSelection, profileFetch, profileUrl, personal } from './agentProfiles';
+import { initialSelection, installProfileScope, profileFetch, profileUrl, personal } from './agentProfiles';
 import ProfileSwitcher, { Profiles } from './Components/ProfileSwitcher';
 
 const key = 'a'.repeat(32);
@@ -15,6 +15,30 @@ it('accepts only one well-formed selection, overriding an old tab on a notificat
   expect(initialSelection(new URL('?agentProfile=default', activity), key)).toBe('default');
   expect(() => initialSelection(new URL('?agentProfile=&agentProfile=default', activity), key)).toThrow();
   expect(() => initialSelection(activity, '2')).toThrow();
+});
+
+it('settles the root path before profile verification so a tray navigation wins', async () => {
+  const previous = window.fetch;
+  const original = window.location.href;
+  const storage = 'geist.localProfile.v1';
+  const saved = sessionStorage.getItem(storage);
+  window.fetch = jest.fn().mockResolvedValue({
+    ok: true, json: async () => ({ active: personal.key, profiles: [personal] }),
+  });
+  try {
+    window.history.replaceState(null, '', '/?agentProfile=default');
+    const verification = installProfileScope();
+    expect(window.location.pathname).toBe('/chat');
+    expect(window.location.search).toBe('');
+    window.history.pushState(null, '', '/activity');
+    await verification;
+    expect(window.location.pathname).toBe('/activity');
+  } finally {
+    window.history.replaceState(null, '', original);
+    if (saved === null) sessionStorage.removeItem(storage);
+    else sessionStorage.setItem(storage, saved);
+    window.fetch = previous;
+  }
 });
 
 it('carries profile identity on local API and media requests only', async () => {
