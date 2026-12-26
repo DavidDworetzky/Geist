@@ -26,7 +26,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from agents.model_catalog import PROVIDERS
 from app.environment import operator_credentials_available
@@ -784,6 +784,15 @@ class ProviderCredentialService:
             workspace_id=workspace_id,
             backend=backend,
         )
+
+    @staticmethod
+    def hugging_face_download_token() -> str | Literal[False] | None:
+        # Hub clients treat an omitted token or None as permission to use a
+        # machine-wide saved login. False explicitly requests anonymous access.
+        token = ProviderCredentialService.resolve_hugging_face_token()
+        if token is None and not operator_credentials_available():
+            return False
+        return token
 
     @staticmethod
     def scrub_backup_provider_secrets(

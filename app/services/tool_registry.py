@@ -760,7 +760,6 @@ def build_default_tool_registry(
     }
     registry = ToolRegistry(explicitly_enabled=explicitly_enabled)
     search_adapter = SearchAdapter(base_url=os.getenv("WEB_SEARCH_BASE_URL"))
-    image_adapter = ImageGenerationAdapter()
     markdown_adapter = MarkdownFileAdapter(file_root=str(default_markdown_root()))
     try:
         execution_environment = create_execution_environment()
@@ -939,7 +938,7 @@ def build_default_tool_registry(
     def image_generate(
         context: ToolContext, arguments: ImageGenerationArguments
     ) -> ToolExecutionOutput:
-        result = image_adapter.generate_image(**arguments.model_dump(exclude_none=True))
+        result = ImageGenerationAdapter().generate_image(**arguments.model_dump(exclude_none=True))
         artifact = result.get("artifact")
         artifacts = [artifact] if artifact is not None else []
         return ToolExecutionOutput(
@@ -1182,8 +1181,8 @@ def build_default_tool_registry(
             side_effect="external_write",
             timeout_seconds=120,
             source_adapter="ImageGenerationAdapter.generate_image",
-            availability=lambda context: bool(image_adapter.api_key)
-            and media.available(context.workspace_id, "online"),
+            availability=lambda context: media.available(context.workspace_id, "online")
+            and bool(provider_setting("OPENAI_API_KEY")),
             semantic_tags=frozenset({"image_generation"}),
         )
     )

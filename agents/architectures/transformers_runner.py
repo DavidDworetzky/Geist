@@ -125,8 +125,8 @@ class TransformersRunner(BaseRunner):
         common_kwargs: dict[str, Any] = {"trust_remote_code": self.trust_remote_code}
         from app.services.provider_credentials import ProviderCredentialService
 
-        token = ProviderCredentialService.resolve_hugging_face_token()
-        if token:
+        token = ProviderCredentialService.hugging_face_download_token()
+        if token is not None:
             common_kwargs["token"] = token
         for option in ("revision", "cache_dir", "local_files_only", "subfolder"):
             if option in device_config:

@@ -228,7 +228,7 @@ class TestQwen3RunnerLoadLocal:
         mock_tok_cls.from_pretrained.return_value = _mock_tokenizer()
         mock_model_cls.from_pretrained.return_value = _mock_model()
 
-        weights_dir = "app/model_weights/Qwen_Qwen3-8B"
+        weights_dir = os.path.join("app/model_weights", "Qwen_Qwen3-8B")
 
         with patch(
             "agents.architectures.vllm_runner.os.path.exists",
