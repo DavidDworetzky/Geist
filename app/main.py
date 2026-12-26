@@ -37,6 +37,7 @@ from agents.models.tool_calling import ChatMessage, ModelRequestConfig, ToolCont
 from agents.online_agent import OnlineAgent
 from agents.prompt.prompt import AGENT_PROMPTS, TOOL_USE_PROMPT
 from app.api.v1.endpoints.activity import router as activity_router
+from app.api.v1.endpoints.agent_archives import router as agent_archives_router
 from app.api.v1.endpoints.connections import problem_handler
 from app.api.v1.endpoints.connections import router as connections_router
 from app.api.v1.endpoints.desktop_work import router as desktop_work_router
@@ -1875,6 +1876,7 @@ def create_app(
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
     app.include_router(profiles_router, prefix="/api/v1/profiles", tags=["profiles"])
     app.include_router(reviews_router, prefix="/api/v1/reviews", tags=["reviews"])
+    app.include_router(agent_archives_router, prefix="/api/v1/agent-archives", tags=["profiles"])
     app.include_router(activity_router, prefix="/api/v1/activity", tags=["activity"])
     app.include_router(
         desktop_work_router, prefix="/api/v1/activity/notifications/device", tags=["desktop"]
