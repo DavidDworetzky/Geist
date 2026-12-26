@@ -2,11 +2,20 @@
 
 import datetime
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from agents.models.tool_calling import InvocationApproval, ToolCall, ToolContext
 from app.models.database.mcp_server import McpServerModel
-from app.services.mcp_client import McpError
+from app.schemas.run_options import RunOptions
+from app.services.agent_permissions import AgentPermissions
+from app.services.mcp_client import McpClientManager, McpError
 from app.services.mcp_tool_source import McpToolSource, config_from_model
+from app.services.task_policy import TaskPolicy
 from app.services.tool_registry import ToolRegistry
 
 
@@ -52,8 +61,10 @@ class FakeManager:
         self.tools_by_server = tools_by_server or {}
         self.errors_by_server = errors_by_server or {}
         self.calls = []
+        self.discovered = []
 
     def list_tools(self, config):
+        self.discovered.append(config.server_id)
         if config.name in self.errors_by_server:
             raise McpError(self.errors_by_server[config.name])
         return self.tools_by_server.get(config.name, [])
@@ -69,6 +80,11 @@ def _context() -> ToolContext:
     return ToolContext(workspace_id=1, chat_id=None, run_id="run-test")
 
 
+def _scoped(**limits) -> ToolContext:
+    policy = TaskPolicy(lambda _: AgentPermissions()).restrict(RunOptions(**limits))
+    return replace(_context(), task_policy=policy)
+
+
 def _approved_context(call: ToolCall) -> ToolContext:
     return ToolContext(
         workspace_id=1,
@@ -76,6 +92,21 @@ def _approved_context(call: ToolCall) -> ToolContext:
         run_id="run-test",
         invocation_approval=InvocationApproval(call),
     )
+
+
+def test_changed_connection_blocks_discovery_without_poisoning_another_tasks_cache():
+    manager = FakeManager(tools_by_server={"fake": [ECHO_TOOL]})
+    source = McpToolSource(manager, servers_loader=lambda _: [_server_model()])
+    current = _scoped(allowed_accounts=[1])
+
+    def revoked():
+        raise ValueError("Account selection expired")
+
+    denied = replace(current, task_policy=replace(current.task_policy, check_access=revoked))
+    assert source.definitions(denied) == []
+    assert manager.discovered == []
+    assert [item.name for item in source.definitions(current)] == ["mcp.fake.echo"]
+    assert manager.discovered == [1]
 
 
 def test_definitions_namespace_and_schema_passthrough():
@@ -211,7 +242,9 @@ def test_definitions_cache_and_loading_are_scoped_per_workspace():
 
     def loader(workspace_id=None):
         loaded_workspace_ids.append(workspace_id)
-        return [_server_model(workspace_id or 0, f"workspace-{workspace_id}")]
+        server = _server_model(workspace_id or 0, f"workspace-{workspace_id}")
+        server.workspace_id = workspace_id
+        return [server]
 
     manager = FakeManager(tools_by_server={"workspace-1": [ECHO_TOOL], "workspace-2": [ECHO_TOOL]})
     source = McpToolSource(manager, servers_loader=loader, cache_ttl_seconds=3600)
@@ -222,6 +255,185 @@ def test_definitions_cache_and_loading_are_scoped_per_workspace():
     assert source.definitions(workspace_2)[0].name == "mcp.workspace-2.echo"
     source.definitions(workspace_1)
     assert loaded_workspace_ids == [1, 2]
+
+
+def test_task_discovery_scopes_names_accounts_and_cache_before_contacting_servers():
+    servers = [
+        _server_model(1, "one"),
+        _server_model(2, "two"),
+        _server_model(-1, "plugin.srv"),
+        replace(_server_model(3, "foreign"), workspace_id=2),
+        replace(_server_model(4, "disabled"), enabled=False),
+    ]
+    manager = FakeManager(
+        {server.name: [ECHO_TOOL, {**ECHO_TOOL, "name": "extra"}] for server in servers}
+    )
+    loads = []
+    source = McpToolSource(manager, servers_loader=lambda ws: loads.append(ws) or servers)
+    for limits in [
+        {"profile": "no_tools"},
+        {"allowed_tools": ["look"]},
+        {"allowed_accounts": []},
+    ]:
+        assert source.definitions(_scoped(**limits)) == []
+    assert loads == []
+    one = _scoped(allowed_accounts=[1], allowed_tools=["mcp.one.echo", "mcp.two.echo"])
+    two = _scoped(allowed_accounts=[2])
+    assert [tool.name for tool in source.definitions(one)] == ["mcp.one.echo"]
+    assert manager.discovered == [1]
+    assert [tool.name for tool in source.definitions(two)] == ["mcp.two.echo", "mcp.two.extra"]
+    assert manager.discovered == [1, 2]
+    assert len(source.definitions(_scoped())) == 6
+    assert sorted(manager.discovered[2:]) == [-1, 1, 2]
+    assert [tool.name for tool in source.definitions(one)] == ["mcp.one.echo"]
+    assert len(source.definitions(two)) == 2
+    assert len(loads) == 3
+    plugin = _scoped(allowed_tools=["mcp.plugin.srv.echo"])
+    assert [tool.name for tool in source.definitions(plugin)] == ["mcp.plugin.srv.echo"]
+    assert manager.discovered[5:] == [-1]
+    source.invalidate()
+    assert [tool.name for tool in source.definitions(one)] == ["mcp.one.echo"]
+    assert manager.discovered[6:] == [1]
+
+
+def test_read_only_discovery_skips_unclassified_servers_and_excluded_mail_tools():
+    mail = _server_model(2, "mail")
+    mail.managed_email = {"credential_id": "a" * 32}
+    manager = FakeManager(
+        {"mail": [{"name": "read_message"}, {"name": "send_message"}], "fake": [ECHO_TOOL]}
+    )
+    source = McpToolSource(manager, servers_loader=lambda _: [_server_model(), mail])
+    assert (
+        source.definitions(_scoped(profile="read_only", allowed_tools=["mcp.mail.send_message"]))
+        == []
+    )
+    assert manager.discovered == []
+    for context in [_scoped(profile="read_only"), _scoped(allowed_recipients=[])]:
+        assert [tool.name for tool in source.definitions(context)] == ["mcp.mail.read_message"]
+    assert manager.discovered == [2]
+
+
+def test_deadline_caps_mcp_operations_without_shortening_a_cached_definition(monkeypatch):
+    from app.services.mcp_security import McpWritePolicy, security_inspector
+
+    monkeypatch.setattr(security_inspector, "write_policy", McpWritePolicy())
+    timeouts = []
+
+    class TimedManager(FakeManager):
+        def list_tools(self, config):
+            timeouts.append(config.timeout_seconds)
+            return [ECHO_TOOL]
+
+        def call_tool(self, config, *args, **kwargs):
+            timeouts.append(config.timeout_seconds)
+            return super().call_tool(config, *args, **kwargs)
+
+    registry = ToolRegistry()
+    registry.add_source(McpToolSource(TimedManager(), servers_loader=lambda _: [_server_model()]))
+    call = ToolCall.create("mcp.fake.echo", {"text": "hello"})
+    try:
+        for limits in [{"timeout_seconds": 5}, {}]:
+            context = replace(_scoped(**limits), invocation_approval=InvocationApproval(call))
+            assert registry.execute(call, context).succeeded
+        discovery, first, second = timeouts
+        assert 0 < first <= discovery <= 5
+        assert second == 10
+    finally:
+        registry.shutdown()
+
+
+def test_account_scopes_do_not_join_each_others_inflight_discovery():
+    first_started = threading.Event()
+    release = threading.Event()
+
+    class BlockingManager(FakeManager):
+        def list_tools(self, config):
+            if config.server_id == 1:
+                first_started.set()
+                assert release.wait(3)
+            return [ECHO_TOOL]
+
+    servers = [_server_model(1, "one"), _server_model(2, "two")]
+    source = McpToolSource(BlockingManager(), servers_loader=lambda _: servers)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(source.definitions, _scoped(allowed_accounts=[1]))
+        try:
+            assert first_started.wait(2)
+            second = pool.submit(source.definitions, _scoped(allowed_accounts=[2]))
+            assert [tool.name for tool in second.result(2)] == ["mcp.two.echo"]
+        finally:
+            release.set()
+        assert [tool.name for tool in first.result(2)] == ["mcp.one.echo"]
+
+
+@pytest.mark.parametrize(
+    "change", [{"mcp_server_id": 2}, {"max_writes_per_hour": 1}, {"trusted": True}]
+)
+def test_approval_binds_account_identity_and_write_policy(change):
+    server = _server_model()
+    manager = FakeManager({"fake": [ECHO_TOOL]})
+    source = McpToolSource(manager, servers_loader=lambda _: [server])
+    registry = ToolRegistry()
+    registry.add_source(source)
+    call = ToolCall.create("mcp.fake.echo", {"text": "hello"})
+    try:
+        approved = registry.get(call.name, _context()).approval_fingerprint()
+        server = replace(server, **change)
+        source.invalidate()
+        result = registry.execute(
+            call, _approved_context(call), expected_approval_fingerprint=approved
+        )
+        assert result.error == "approval_stale"
+        assert manager.calls == []
+    finally:
+        registry.shutdown()
+
+
+@pytest.mark.parametrize("phase", ["queued", "connecting"])
+def test_revoked_account_blocks_queued_or_connecting_dispatch(monkeypatch, phase):
+    servers = [_server_model()]
+    manager = McpClientManager()
+    calls, connections = [], []
+    connection = SimpleNamespace(
+        call_tool=lambda *args, **kwargs: calls.append(args) or "ok",
+        list_tools=lambda **kwargs: [ECHO_TOOL],
+    )
+
+    def connect(config, **kwargs):
+        connections.append(config.server_id)
+        if phase == "connecting" and len(connections) == 2:
+            servers.clear()
+        return connection
+
+    monkeypatch.setattr(manager, "_connection", connect)
+    registry = ToolRegistry(max_concurrent_executions=1)
+    registry.add_source(McpToolSource(manager, servers_loader=lambda _: servers))
+    call = ToolCall.create("mcp.fake.echo", {"text": "hello"})
+    context = replace(_scoped(allowed_accounts=[1]), invocation_approval=InvocationApproval(call))
+    release, queued = threading.Event(), threading.Event()
+    registry._executor.submit(release.wait, 5)
+    submit = registry._executor.submit
+
+    def observe(*args, **kwargs):
+        future = submit(*args, **kwargs)
+        queued.set()
+        return future
+
+    monkeypatch.setattr(registry._executor, "submit", observe)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(registry.execute, call, context)
+            assert queued.wait(2)
+            if phase == "queued":
+                servers[0].recipient_allowlist = ["updated@example.test"]
+            release.set()
+            assert job.result(3).error == "task_denied"
+            assert len(connections) == (1 if phase == "queued" else 2)
+            assert calls == []
+    finally:
+        release.set()
+        registry.shutdown()
+        manager.shutdown()
 
 
 def test_invalidation_prevents_stale_discovery_from_repopulating_cache():
@@ -327,9 +539,6 @@ def test_invalidation_discards_in_flight_discovery():
 
 
 def test_quota_is_reserved_only_for_approved_valid_unique_dispatches(monkeypatch, caplog):
-    from types import SimpleNamespace
-
-    from app.services.mcp_client import McpClientManager
     from app.services.mcp_security import McpWritePolicy, security_inspector
 
     policy = McpWritePolicy()
@@ -363,9 +572,6 @@ def test_quota_is_reserved_only_for_approved_valid_unique_dispatches(monkeypatch
 
 
 def test_failed_dispatch_releases_its_own_quota_reservation(monkeypatch, caplog):
-    from types import SimpleNamespace
-
-    from app.services.mcp_client import McpClientManager
     from app.services.mcp_security import McpWritePolicy, security_inspector
 
     monkeypatch.setattr(security_inspector, "write_policy", McpWritePolicy())
@@ -405,7 +611,7 @@ def test_bundled_email_has_fixed_command_and_conservative_tool_classification():
     server.env = {"UNTRUSTED": "value"}
     config = config_from_model(server)
     assert config.command != server.command
-    assert config.args[0].endswith("app/services/email_mcp.py")
+    assert Path(config.args[0]).parts[-3:] == ("app", "services", "email_mcp.py")
     assert config.env == {}
     manager = FakeManager(tools_by_server={"fake": TOOLS + [ECHO_TOOL]})
     source = McpToolSource(manager, servers_loader=lambda workspace_id=None: [server])

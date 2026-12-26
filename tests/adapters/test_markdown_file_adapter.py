@@ -234,7 +234,7 @@ class TestMarkdownFileAdapter:
     def test_get_full_path_subdirectory(self):
         """Test _get_full_path with subdirectory"""
         filename = "docs/subdir/test.md"
-        expected_path = os.path.join(self.temp_dir, filename)
+        expected_path = os.path.join(self.temp_dir, "docs", "subdir", "test.md")
 
         result = self.adapter._get_full_path(filename)
         assert result == expected_path

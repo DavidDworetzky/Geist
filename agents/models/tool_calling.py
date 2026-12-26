@@ -9,11 +9,15 @@ import uuid
 from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic import BaseModel
 
 from agents.models.chat_result import WorkArtifact
+
+
+if TYPE_CHECKING:
+    from app.services.task_policy import TaskPolicy
 
 
 ToolCallStatus = Literal[
@@ -197,6 +201,7 @@ class ToolContext:
     disabled_tools: frozenset[str] = frozenset()
     local_operator: bool = False
     local_video_library: bool = False
+    task_policy: TaskPolicy | None = None
     video_stacks: dict[str, list[dict[str, Any]] | None] = field(default_factory=dict, repr=False)
     video_argument_errors: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -330,6 +335,8 @@ def tool_requires_approval(definition: ToolDefinition, context: ToolContext) -> 
     """
     if definition.requires_per_call_approval:
         return True
+    if context.task_policy and context.task_policy.unattended and definition.requires_approval:
+        return True
     if context.workspace_root and definition.side_effect in {"filesystem_write", "process"}:
         return True
     if definition.approval_exempt:
@@ -367,6 +374,40 @@ class ToolResult:
         )
 
 
+@dataclass(frozen=True)
+class ModelUsage:
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost_microusd: int | None = None
+
+    @classmethod
+    def from_provider(cls, data: Any, *, reported_usd: bool = False) -> ModelUsage:
+        if not isinstance(data, dict):
+            return cls()
+
+        def count(*keys: str) -> int | None:
+            for key in keys:
+                n = data.get(key)
+                if type(n) is int and 0 <= n <= 2**31 - 1:
+                    return n
+            return None
+
+        price = data.get("cost")
+        cost = None
+        if (
+            reported_usd
+            and isinstance(price, int | float)
+            and not isinstance(price, bool)
+            and 0 <= price <= 1_000_000
+        ):
+            cost = round(price * 1_000_000)
+        return cls(
+            count("input_tokens", "prompt_tokens"),
+            count("output_tokens", "completion_tokens", "generation_tokens"),
+            cost,
+        )
+
+
 @dataclass
 class ModelTurn:
     text: str = ""
@@ -375,6 +416,7 @@ class ModelTurn:
     reasoning_details: list[dict[str, Any]] = field(default_factory=list, repr=False)
     reasoning_model: str | None = None
     reasoning_endpoint: str | None = None
+    usage: ModelUsage = field(default_factory=ModelUsage)
 
 
 @dataclass

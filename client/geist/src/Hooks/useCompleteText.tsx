@@ -8,7 +8,9 @@ import {
   ModelLoadStatus,
   OrchestrationState,
   PlanTask,
+  SkillPin,
   ToolCallResult,
+  TurnOptions,
   WorkArtifact,
   UserInstruction,
 } from '../chatTypes';
@@ -598,6 +600,8 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
     },
     execution?: {
       attachments?: ChatImageRequest;
+      skills?: SkillPin[];
+      runOptions?: TurnOptions;
       signal?: AbortSignal;
       agenticMode?: boolean;
       sideContext?: {
@@ -606,6 +610,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
         source_chat_id?: number;
       };
       onFinal?: (response: CompleteTextResponse) => void;
+      onRejected?: () => void;
     },
   ) => {
     if (execution?.signal?.aborted) return;
@@ -646,6 +651,10 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
           ...params,
           ...memorySettings,
           ...execution?.attachments,
+          ...(execution?.skills?.length ? {
+            skills: execution.skills.map(({ skill_id, revision }) => ({ skill_id, revision })),
+          } : {}),
+          ...(execution?.runOptions ? { run_options: execution.runOptions } : {}),
           ...(execution?.agenticMode === undefined ? {} : { agentic_mode: execution.agenticMode }),
         }),
         signal: abortController.signal,
@@ -654,12 +663,19 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
       if (!ownsStream()) return;
 
       if (!response.ok) {
-        if (execution?.attachments) {
+        if (execution?.attachments || execution?.skills?.length || execution?.runOptions) {
           const failure = await response.json().catch(() => null);
           if (!ownsStream()) return;
+          // Only a pre-stream client rejection can safely return an unsent draft.
+          // A network failure or a stream error may follow a completed action.
+          if (!sideContext && response.status >= 400 && response.status < 500) {
+            execution.onRejected?.();
+          }
           throw new Error(typeof failure?.detail === 'string'
             ? failure.detail
-            : 'Could not send screenshots. Check the images and your selected vision model.');
+            : execution?.attachments
+              ? 'Could not send screenshots. Check the images and your selected vision model.'
+              : 'Could not start this request. Check the selected skills and run options.');
         }
         throw new Error('Failed to complete text');
       }

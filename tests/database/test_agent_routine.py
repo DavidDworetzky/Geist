@@ -355,3 +355,436 @@ def test_manual_runs_never_collide_with_scheduled_run_at_same_timestamp(sqlite_d
     runs = list_routine_runs(routine.routine_id, user_id=41)
     assert len(runs) == 3
     assert [run.trigger_type for run in runs] == ["manual", "manual", "schedule"]
+
+
+def test_manual_claim_preserves_future_one_shot_and_exhaustion_survives_restart(sqlite_database):
+    now = datetime.datetime(2027, 2, 4, 18)
+    run_at = datetime.datetime(
+        2027, 2, 4, 14, tzinfo=datetime.timezone(datetime.timedelta(hours=-6))
+    )
+    routine = create_routine(41, "One shot", "Check reports", run_at=run_at, now=now)
+    assert routine.next_run_at == datetime.datetime(2027, 2, 4, 20)
+    assert routine.repeat_count == 1
+
+    queued = schedule_routine_once(routine.routine_id, now=now)
+    duplicate = schedule_routine_once(routine.routine_id, now=now + datetime.timedelta(minutes=1))
+    assert duplicate.next_run_at == queued.next_run_at
+    assert queued.scheduled_resume_at == routine.next_run_at
+    assert claim_routine_run(queued, now=now + datetime.timedelta(seconds=1))
+    assert finish_routine_run(queued, "succeeded")
+    restored = get_routine(routine.routine_id)
+    assert restored.next_run_at == routine.next_run_at and restored.scheduled_count == 0
+    assert not claim_routine_run(restored, now=now)
+    assert claim_routine_run(restored, now=restored.next_run_at)
+    assert finish_routine_run(restored, "failed", "Stopped")
+    assert not finish_routine_run(restored, "succeeded")
+    ended = get_routine(routine.routine_id)
+    assert not ended.enabled and ended.next_run_at is None and ended.scheduled_count == 1
+    assert get_due_routines(now + datetime.timedelta(days=90)) == []
+    with pytest.raises(ValueError, match="complete"):
+        update_routine(routine.routine_id, {"enabled": True}, now=now)
+    assert [row.trigger_type for row in list_routine_runs(routine.routine_id, 41)] == [
+        "schedule",
+        "manual",
+    ]
+
+
+@pytest.mark.parametrize("schedule", [{"interval_minutes": 60}, {"cron_expression": "0 9 * * *"}])
+def test_convert_one_shot_to_single_repeat_preserves_manual_test_and_limit(
+    sqlite_database, schedule
+):
+    now = datetime.datetime(2028, 1, 1)
+    item = create_routine(41, "Review", "Check", run_at="2028-03-04T13:00Z", now=now)
+    schedule_routine_once(item.routine_id, now=now)
+    manual = update_routine(
+        item.routine_id, {"run_at": None, "repeat_count": 1, **schedule}, now=now
+    )
+    assert manual.repeat_count == 1 and manual.scheduled_count == 0
+    assert claim_routine_run(manual, now=now + datetime.timedelta(seconds=1))
+    assert finish_routine_run(manual, "succeeded")
+    scheduled = get_routine(item.routine_id)
+    assert scheduled.next_run_at == manual.scheduled_resume_at
+    assert claim_routine_run(scheduled, now=scheduled.next_run_at)
+    assert finish_routine_run(scheduled, "succeeded")
+    ended = get_routine(item.routine_id)
+    assert ended.scheduled_count == 1 and not ended.enabled
+    assert get_due_routines(now + datetime.timedelta(days=365)) == []
+
+
+def test_two_scheduled_runs_across_dst_have_distinct_results_and_no_third_claim(sqlite_database):
+    from app.models.database.agent_routine import preview_routine
+    from app.schemas.routine import RoutineSchedule
+
+    current = datetime.datetime(2027, 3, 13, 14, 59)
+    opts = {"cron_expression": "0 9 * * *", "timezone": "America/Chicago", "repeat_count": 2}
+    expected = [datetime.datetime(2027, 3, 13, 15), datetime.datetime(2027, 3, 14, 14)]
+    assert preview_routine(RoutineSchedule(**opts), now=current) == expected
+    routine = create_routine(41, "Morning", "Review", **opts, now=current)
+    for index, scheduled_for in enumerate(expected):
+        with SessionLocal() as session:
+            session.add(ChatSession(chat_session_id=10 + index, user_id=41, chat_history="[]"))
+            session.commit()
+        [due] = get_due_routines(scheduled_for)
+        stale = get_routine(routine.routine_id)
+        assert claim_routine_run(due, now=scheduled_for)
+        assert not claim_routine_run(stale, now=scheduled_for)
+        finish_routine_run(due, "succeeded", chat_id=10 + index)
+    assert not get_due_routines(expected[-1] + datetime.timedelta(weeks=3))
+    assert get_routine(routine.routine_id).scheduled_count == 2
+    runs = list_routine_runs(routine.routine_id, 41)
+    assert [(run.scheduled_for, run.chat_id) for run in runs] == [
+        (expected[1], 11),
+        (expected[0], 10),
+    ]
+
+
+def test_claim_coalesces_long_absence_and_records_missed_range(sqlite_database):
+    current = datetime.datetime(2027, 1, 1)
+    routine = create_routine(41, "Digest", "Review", 5, now=current, repeat_count=2)
+    wake = current + datetime.timedelta(days=200, minutes=12)
+    assert claim_routine_run(routine, now=wake)
+    assert not get_due_routines(wake)
+    [run] = list_routine_runs(routine.routine_id, 41)
+    assert run.scheduled_for == wake - datetime.timedelta(minutes=2)
+    assert run.missed_from == current + datetime.timedelta(minutes=5)
+    assert run.missed_through == wake - datetime.timedelta(minutes=7)
+    assert get_routine(routine.routine_id).scheduled_count == 1
+
+
+def test_skip_records_expiry_and_still_honors_latest_in_grace_period(sqlite_database):
+    now = datetime.datetime(2027, 1, 1, 8)
+    cron = create_routine(
+        41,
+        "Daily",
+        "Review",
+        now=now,
+        cron_expression="0 9 * * *",
+        missed_policy="skip",
+        repeat_count=1,
+    )
+    one_shot = create_routine(
+        41, "Once", "Review", now=now, run_at="2027-01-01T09:00Z", missed_policy="skip"
+    )
+    wake = datetime.datetime(2027, 1, 3, 10)
+    for routine in (cron, one_shot):
+        assert not claim_routine_run(routine, now=wake)
+        assert not claim_routine_run(routine, now=wake)
+        [run] = list_routine_runs(routine.routine_id, 41)
+        assert run.status == "skipped" and run.finished_at == wake
+        assert run.missed_from == routine.next_run_at and run.missed_through == run.scheduled_for
+    assert not get_routine(one_shot.routine_id).enabled
+    remaining = get_routine(cron.routine_id)
+    assert remaining.scheduled_count == 0
+    assert remaining.next_run_at == datetime.datetime(2027, 1, 4, 9)
+    wake = datetime.datetime(2027, 1, 6, 9, 1)
+    assert claim_routine_run(remaining, now=wake)
+    latest = list_routine_runs(cron.routine_id, 41)[0]
+    assert latest.scheduled_for == datetime.datetime(2027, 1, 6, 9)
+    assert latest.missed_from == datetime.datetime(2027, 1, 4, 9)
+    assert latest.missed_through == datetime.datetime(2027, 1, 5, 9)
+    assert not get_routine(cron.routine_id).enabled
+
+
+def test_pin_is_resolved_exactly_and_revocation_pauses_before_spending_a_slot(
+    sqlite_database, monkeypatch
+):
+    import sys
+    from types import SimpleNamespace
+
+    skill_id = "e" * 32
+    available = {1: "Approved revision", 2: "Updated instructions"}
+
+    def resolve(owner, requested_id, revision):
+        assert (owner, requested_id) == (41, skill_id)
+        if revision not in available:
+            raise ValueError("Skill disabled")
+        return available[revision]
+
+    monkeypatch.setitem(
+        sys.modules, "app.services.user_skills", SimpleNamespace(resolve_skill=resolve)
+    )
+    routine = create_routine(
+        41, "Digest", "Review", skill_id=skill_id, skill_revision=1, repeat_count=2
+    )
+    assert claim_routine_run(routine, now=routine.next_run_at)
+    assert routine.skill_instructions == "Approved revision"
+    [run] = list_routine_runs(routine.routine_id, 41)
+    assert (run.skill_id, run.skill_revision) == (skill_id, 1)
+    finish_routine_run(routine, "succeeded")
+    del available[1]
+    due = get_routine(routine.routine_id)
+    assert not claim_routine_run(due, now=due.next_run_at)
+    paused = get_routine(routine.routine_id)
+    assert not paused.enabled and paused.last_status == "paused"
+    assert paused.scheduled_count == 1 and paused.skill_revision == 1
+    with pytest.raises(ValueError, match="Pinned skill"):
+        update_routine(routine.routine_id, {"enabled": True})
+    with pytest.raises(ValueError, match="Pinned skill"):
+        schedule_routine_once(routine.routine_id)
+    resumed = update_routine(
+        routine.routine_id, {"skill_id": skill_id, "skill_revision": 2, "enabled": True}
+    )
+    assert resumed.enabled and resumed.skill_revision == 2 and resumed.last_error is None
+
+
+@pytest.fixture
+def pinned_skill(sqlite_database, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.schemas.user_skill import SkillCreate
+    from app.services.user_skills import create_skill
+
+    monkeypatch.setattr(
+        "app.services.user_skills.get_plugin_registry",
+        lambda: SimpleNamespace(skills=lambda: ()),
+    )
+    skill = create_skill(
+        41, SkillCreate(name="Digest", instructions="List decisions first.", approved=True)
+    )
+    return {"skill_id": skill.skill_id, "skill_revision": 1}
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_skill_revocation_pauses_queued_and_enabled_routines_without_spending_a_slot(
+    pinned_skill, delete
+):
+    from app.services.user_skills import delete_skill, set_enabled
+
+    now = datetime.datetime(2028, 1, 1)
+    recurring = create_routine(41, "Daily", "Review", now=now, repeat_count=2, **pinned_skill)
+    disabled = create_routine(41, "Test", "Review", now=now, enabled=False, **pinned_skill)
+    manual = schedule_routine_once(disabled.routine_id, now=now)
+    other = create_routine(41, "Unrelated", "Review", now=now)
+    if delete:
+        delete_skill(41, pinned_skill["skill_id"])
+    else:
+        set_enabled(41, pinned_skill["skill_id"], False)
+        set_enabled(41, pinned_skill["skill_id"], True)
+    for snapshot in (recurring, manual):
+        stored = get_routine(snapshot.routine_id)
+        assert not stored.enabled and not stored.run_once_requested
+        assert stored.next_run_at is None and stored.scheduled_resume_at is None
+        assert stored.last_status == "paused" and stored.scheduled_count == 0
+        assert not claim_routine_run(snapshot, now=other.next_run_at)
+        assert list_routine_runs(snapshot.routine_id, 41) == []
+    assert [row.routine_id for row in get_due_routines(other.next_run_at)] == [other.routine_id]
+
+
+@pytest.mark.parametrize("provider_failed", [False, True])
+def test_skill_reenable_cannot_restore_an_in_flight_grant(pinned_skill, provider_failed):
+    from app.services.routine_access import RoutineSkillRevokedError, check_routine_access
+    from app.services.routine_scheduler import RoutineExecutionError, RoutineScheduler
+    from app.services.user_skills import set_enabled
+
+    now = datetime.datetime.utcnow()
+    item = create_routine(
+        41,
+        "Daily",
+        "Review",
+        5,
+        now=now - datetime.timedelta(minutes=6),
+        repeat_count=2,
+        **pinned_skill,
+    )
+    blocked = []
+    finalized = []
+
+    def runner(row, cancellation):
+        check_routine_access(row)
+        set_enabled(41, row.skill_id, False)
+        set_enabled(41, row.skill_id, True)
+        try:
+            check_routine_access(row)
+        except RoutineSkillRevokedError:
+            blocked.append(row.active_run_id)
+        if provider_failed:
+            raise RoutineExecutionError("Generic provider error")
+
+    scheduler = RoutineScheduler(runner, enabled=True, on_finalized=finalized.append)
+    assert scheduler.run_due_once() == 0
+    [run] = list_routine_runs(item.routine_id, 41)
+    assert blocked == finalized == [run.run_id]
+    assert run.status == "paused" and run.finished_at
+    stored = get_routine(item.routine_id)
+    assert stored.last_status == "paused" and stored.scheduled_count == 1
+    assert not stored.enabled and not get_due_routines(now + datetime.timedelta(days=1))
+    resumed = update_routine(item.routine_id, {"enabled": True})
+    assert resumed.enabled and resumed.scheduled_count == 1
+    assert claim_routine_run(resumed, now=resumed.next_run_at)
+    check_routine_access(resumed)
+    assert finish_routine_run(resumed, "succeeded")
+    assert get_routine(item.routine_id).scheduled_count == 2
+
+
+def test_concurrent_policy_edit_wins_before_claim_and_finite_progress_survives_edits(
+    sqlite_database,
+):
+    created = create_routine(41, "Daily", "Review", repeat_count=2)
+    revised = update_routine(created.routine_id, {"allowed_tools": [], "max_tool_calls": 0})
+    assert not claim_routine_run(created, now=created.next_run_at)
+    assert claim_routine_run(revised, now=revised.next_run_at)
+    finish_routine_run(revised, "timed_out")
+    updated = update_routine(created.routine_id, {"interval_minutes": 30, "name": "Renamed"})
+    assert updated.allowed_tools == [] and updated.max_tool_calls == 0
+    assert updated.scheduled_count == 1 and updated.repeat_count == 2
+    assert claim_routine_run(updated, now=updated.next_run_at)
+    assert get_routine(created.routine_id).next_run_at is None
+
+
+def test_pending_suggestions_are_not_schedulable_or_mutable_before_acceptance(sqlite_database):
+    from app.models.database.agent_routine import (
+        accept_suggestion,
+        dismiss_suggestion,
+        list_routines,
+    )
+
+    now = datetime.datetime(2027, 5, 8, 8)
+    proposed = create_routine(41, "Idea", "Review", suggestion=True, now=now)
+    assert proposed.approval_status == "pending" and not proposed.enabled
+    assert list_routines(41) == [] and list_routines(41, suggestions=True) == [proposed]
+    assert get_due_routines(now + datetime.timedelta(weeks=8)) == []
+    assert update_routine(proposed.routine_id, {"enabled": True}) is None
+    assert schedule_routine_once(proposed.routine_id) is None
+    assert accept_suggestion(99, proposed.routine_id) is None
+    assert not dismiss_suggestion(99, proposed.routine_id)
+    accepted_at = now + datetime.timedelta(days=1)
+    accepted = accept_suggestion(41, proposed.routine_id, now=accepted_at)
+    assert accepted.enabled and accepted.next_run_at == accepted_at + datetime.timedelta(hours=1)
+    assert not dismiss_suggestion(41, proposed.routine_id)
+    assert accept_suggestion(41, proposed.routine_id) is None
+
+    expired = create_routine(
+        41, "Expired proposal", "Review", suggestion=True, now=now, run_at="2027-05-08T09:00Z"
+    )
+    with pytest.raises(ValueError, match="future"):
+        accept_suggestion(41, expired.routine_id, now=accepted_at)
+    assert dismiss_suggestion(41, expired.routine_id)
+    assert accept_suggestion(41, expired.routine_id) is None
+    assert list_routines(41, suggestions=True) == []
+
+
+def test_source_review_does_not_apply_to_a_different_receiving_model(sqlite_database):
+    original = create_routine(41, "Original", "Check")
+    updated = update_routine(original.routine_id, {"agent_type": "local"})
+    assert updated.source_revision > original.source_revision
+    with pytest.raises(ValueError, match="sources or model changed"):
+        update_routine(
+            original.routine_id,
+            {
+                "page_url": "https://example.org/",
+                "page_approved": True,
+                "expected_source_revision": original.source_revision,
+            },
+        )
+    assert get_routine(original.routine_id).page_url is None
+
+
+def test_deleted_run_cannot_be_reused_by_a_stale_cancel_button(sqlite_database):
+    def new_run():
+        item = create_routine(41, "digest", "Report", 60)
+        run = schedule_routine_once(item.routine_id)
+        assert run is not None and claim_routine_run(run)
+        return run
+
+    old = new_run()
+    finish_routine_run(old, "succeeded")
+    assert delete_routine(old.routine_id)
+    assert new_run().active_run_id > old.active_run_id
+
+
+def test_deleted_routine_id_cannot_be_reused_by_a_new_proposal(sqlite_database):
+    from app.models.database.agent_routine import accept_suggestion
+
+    original = create_routine(41, "Original", "Confidential text", suggestion=True)
+    assert accept_suggestion(41, original.routine_id)
+    assert delete_routine(original.routine_id)
+    assert get_routine(original.routine_id) is None
+    other = create_routine(41, "Another", "Other", suggestion=True)
+    assert other.routine_id != original.routine_id
+    assert accept_suggestion(41, original.routine_id) is None
+    with SessionLocal() as db:
+        stored = db.get(AgentRoutine, original.routine_id)
+        assert not stored.name and not stored.prompt and not stored.enabled
+
+
+def test_simultaneous_claims_leave_one_durable_occurrence(sqlite_database):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    routine = create_routine(41, "Once", "Review", repeat_count=1)
+    barrier = Barrier(2)
+
+    def compete():
+        snapshot = get_routine(routine.routine_id)
+        barrier.wait(timeout=3)
+        return claim_routine_run(snapshot, now=routine.next_run_at)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(compete) for _ in range(2)]
+    assert sorted(attempt.result() for attempt in attempts) == [False, True]
+    assert len(list_routine_runs(routine.routine_id, 41)) == 1
+
+
+@pytest.mark.parametrize("microsecond", [1, 123456, 999999])
+def test_manual_at_latest_missed_interval_does_not_steal_the_occurrence(
+    sqlite_database, microsecond
+):
+    current = datetime.datetime(2028, 9, 5, 8, microsecond=microsecond)
+    routine = create_routine(41, "Review", "Check", 15, now=current, repeat_count=1)
+    latest = current + datetime.timedelta(hours=1)
+    wake = latest + datetime.timedelta(seconds=1)
+    manual = schedule_routine_once(routine.routine_id, now=latest)
+    assert claim_routine_run(manual, now=wake)
+    assert finish_routine_run(manual, "succeeded")
+    [due] = get_due_routines(wake)
+    assert due.scheduled_count == 0 and due.next_run_at == routine.next_run_at
+    assert claim_routine_run(due, now=wake)
+    assert finish_routine_run(due, "succeeded")
+    scheduled, test = list_routine_runs(routine.routine_id, 41)
+    assert test.trigger_type == "manual" and test.scheduled_for != latest
+    assert scheduled.trigger_type == "schedule" and scheduled.scheduled_for == latest
+    assert scheduled.missed_through == latest - datetime.timedelta(minutes=15)
+    assert get_routine(routine.routine_id).scheduled_count == 1
+    assert not get_due_routines(wake + datetime.timedelta(days=1))
+
+
+def test_total_can_be_extended_but_cannot_drop_below_spent_runs(sqlite_database):
+    now = datetime.datetime(2028, 9, 5, 8)
+    routine = create_routine(41, "Review", "Check", 15, now=now, repeat_count=2)
+    for _ in range(2):
+        now += datetime.timedelta(minutes=15)
+        [due] = get_due_routines(now)
+        assert claim_routine_run(due, now=now)
+        finish_routine_run(due, "succeeded")
+    with pytest.raises(ValueError, match="already claimed"):
+        update_routine(routine.routine_id, {"repeat_count": 1}, now=now)
+    extended = update_routine(routine.routine_id, {"repeat_count": 3, "enabled": True}, now=now)
+    assert extended.scheduled_count == 2 and extended.next_run_at == now + datetime.timedelta(
+        minutes=15
+    )
+    assert claim_routine_run(extended, now=extended.next_run_at)
+    assert not get_routine(routine.routine_id).enabled
+
+
+def test_finalization_callback_reads_committed_run_history_once(sqlite_database):
+    from app.services.routine_scheduler import RoutineScheduler
+
+    routine = create_routine(41, "Once", "Check", enabled=False)
+    queued = schedule_routine_once(routine.routine_id)
+    dispatched = []
+    notifications = []
+
+    def runner(item, cancellation):
+        dispatched.append(item.active_run_id)
+
+    def finalized(run_id):
+        [run] = list_routine_runs(routine.routine_id, 41)
+        notifications.append((run_id, run.run_id, run.status))
+
+    scheduler = RoutineScheduler(
+        runner, enabled=True, due_loader=lambda: [queued], on_finalized=finalized
+    )
+    assert scheduler.run_due_once() == 1
+    assert scheduler.run_due_once() == 0
+    [claimed] = dispatched
+    assert notifications == [(claimed, claimed, "succeeded")]

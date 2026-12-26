@@ -225,8 +225,52 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
     if "media_job" in missing_tables and media_columns <= missing_column_gaps:
         missing_tables.remove("media_job")
         missing_column_gaps.difference_update(media_columns)
-    # The independent image table is created by the final additive revision.
-    missing_tables.discard("chat_image")
+    # These revisions add independent feature tables and routine controls.
+    # Accept a missing table only when a migration can create it in full.
+    missing_tables.difference_update(
+        {
+            "chat_image",
+            "user_skill",
+            "user_skill_revision",
+            "user_skill_source",
+            "run_usage",
+            "routine_delivery",
+            "page_version",
+        }
+    )
+    missing_column_gaps.difference_update(
+        ("agent_routine", name)
+        for name in (
+            "run_at",
+            "repeat_count",
+            "scheduled_count",
+            "missed_policy",
+            "scheduled_resume_at",
+            "approval_status",
+            "skill_id",
+            "skill_revision",
+            "max_turns",
+            "max_tool_calls",
+            "timeout_seconds",
+            "allowed_tools",
+            "access_policy",
+            "page_url",
+            "source_revision",
+            "predecessor_routine_id",
+        )
+    )
+    missing_column_gaps.difference_update(
+        ("agent_routine_run", name)
+        for name in (
+            "deadline_at",
+            "page_status",
+            "source_revision",
+            "skill_id",
+            "skill_revision",
+            "missed_from",
+            "missed_through",
+        )
+    )
     routine_gap = ("agent_routine", "run_once_requested")
     missing_column_gaps.difference_update(
         {

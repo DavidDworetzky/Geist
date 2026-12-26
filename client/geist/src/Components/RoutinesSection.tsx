@@ -1,117 +1,290 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+import RoutineEditor from './RoutineEditor';
+import { PageHistory } from './RoutineSources';
 import SettingsToggle from './SettingsToggle';
+import SkillPicker from './SkillPicker';
+import {
+  formatTimestamp, normalNextRun, requestRoutine, Routine, RoutineRun, SchedulerHealth,
+} from './routineApi';
+import './RoutinesSection.css';
 
-export interface Routine {
-  routine_id: number;
-  name: string;
-  prompt: string;
-  interval_minutes: number;
-  cron_expression?: string | null;
-  timezone?: string;
-  agent_type?: 'local' | 'online' | null;
-  model?: string | null;
-  enabled: boolean;
-  last_run_at: string | null;
-  next_run_at: string | null;
-  run_once_requested?: boolean;
-  last_status?: string | null;
-  last_error?: string | null;
-  scheduler_blocked?: boolean;
-}
+export type { Routine, RoutineRun } from './routineApi';
 
-export interface RoutineRun {
-  run_id: number;
-  routine_id: number;
-  trigger_type: string;
-  scheduled_for: string;
-  started_at: string;
-  finished_at: string | null;
-  status: string;
-  error: string | null;
-  chat_id: number | null;
-  chat_url: string | null;
-}
+const secondary = 'button button-secondary button-small';
 
-interface CatalogModel {
-  id: string;
-  name: string;
-  provider: string;
-  local?: boolean;
-}
+function SchedulerControls({ refresh }: { refresh: number }) {
+  const [status, setStatus] = useState<SchedulerHealth | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const sequence = useRef(0);
 
-type ScheduleMode = 'interval' | 'cron';
-type AgentTypeChoice = '' | 'local' | 'online';
-
-const NON_ONLINE_PROVIDERS = new Set(['offline', 'huggingface', 'self-hosted']);
-const COMMON_TIMEZONES = [
-  'UTC',
-  'America/New_York',
-  'America/Chicago',
-  'America/Denver',
-  'America/Los_Angeles',
-  'Europe/London',
-  'Europe/Berlin',
-  'Asia/Tokyo',
-  'Australia/Sydney',
-];
-
-function defaultTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
-}
-
-async function extractErrorMessage(response: Response, fallback: string): Promise<string> {
-  const payload = await response.json().catch(() => null);
-  if (payload && typeof payload === 'object') {
-    if (Array.isArray(payload.detail) && payload.detail[0]?.msg) {
-      return String(payload.detail[0].msg);
+  const load = useCallback(async (action = 'health') => {
+    const current = ++sequence.current;
+    if (action !== 'health') setBusy(true);
+    try {
+      const data = await requestRoutine<SchedulerHealth>(
+        'scheduler/' + action, action === 'health' ? 'GET' : 'POST'
+      );
+      if (current === sequence.current) {
+        setStatus(data);
+        setFailed(false);
+      }
+    } catch {
+      if (current === sequence.current) setFailed(true);
+    } finally {
+      if (current === sequence.current) setBusy(false);
     }
-    if (typeof payload.detail === 'string' && payload.detail) {
-      return payload.detail;
+  }, []);
+
+  useEffect(() => {
+    if (refresh > 0) void load();
+  }, [refresh, load]);
+  if (failed) return (
+    <div className="routine-bar">
+      <span className="settings-description">Scheduler status unavailable.</span>
+      <button type="button" className={secondary} onClick={() => load()}>Refresh status</button>
+    </div>
+  );
+  if (!status) return null;
+  const state = !status.enabled ? 'Disabled on server' : status.blocked ? 'Waiting for worker'
+    : status.draining ? 'Draining' : status.paused ? 'Paused' : status.healthy ? 'Running' : 'Unavailable';
+
+  return (
+    <div className="routine-bar">
+      <div className="settings-field">
+        <strong className="settings-label" role="status">Scheduler · {state}</strong>
+        {status.active_run_id != null && <span className="settings-description">
+          Active run #{status.active_run_id}
+        </span>}
+        {status.next_due_at && <span className="settings-description">
+          Next due {formatTimestamp(status.next_due_at)}
+        </span>}
+        {status.paused && <span className="settings-description">New runs wait until you resume.</span>}
+      </div>
+      {status.enabled && status.running && (
+        <div className="settings-inline-actions">
+          <button className={secondary} type="button" disabled={busy || status.draining}
+            onClick={() => load(status.paused ? 'resume' : 'pause')}>
+            {status.paused ? 'Resume scheduler' : 'Pause scheduler'}
+          </button>
+          {status.active_run_id != null && (
+            <button type="button" className="button button-danger button-small"
+              disabled={busy || status.blocked}
+              onClick={() => load('cancel?run_id=' + status.active_run_id)}>
+              Cancel active run
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ScheduleSummary({ routine }: { routine: Routine }) {
+  const runtime = [routine.agent_type, routine.model].filter(Boolean).join(' · ');
+  return (
+    <>
+      <div className="routine-row">
+        <strong>{routine.name}</strong>
+        <span className="settings-description">
+          {routine.run_at ? 'Once · ' + formatTimestamp(routine.run_at)
+            : routine.cron_expression ? <><code>{routine.cron_expression}</code> ({routine.timezone || 'UTC'})</>
+              : 'every ' + routine.interval_minutes + ' min'}
+        </span>
+        {runtime && <span className="settings-description">{runtime}</span>}
+      </div>
+      <p className="settings-description routine-prompt" dir="auto">{routine.prompt}</p>
+    </>
+  );
+}
+
+function Suggestion({ routine, routines, onChange }: {
+  routine: Routine;
+  routines: Routine[];
+  onChange: () => void;
+}) {
+  const [page, setPage] = useState(false);
+  const [predecessor, setPredecessor] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const source = routines.find(item => item.routine_id === routine.predecessor_routine_id);
+  const expired = Boolean(routine.run_at && new Date(routine.run_at).getTime() <= Date.now());
+  const ready = (!routine.page_url || page) && (!routine.predecessor_routine_id || (predecessor && source));
+
+  async function decide(action: 'accept' | 'dismiss') {
+    setBusy(true);
+    setError('');
+    try {
+      await requestRoutine('suggestions/' + routine.routine_id + '/' + action, 'POST',
+        action === 'accept' ? { page_approved: page, predecessor_approved: predecessor } : undefined);
+      onChange();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not review this suggestion.');
+      setBusy(false);
     }
   }
-  return response.statusText || fallback;
+
+  return (
+    <article className="routine-card">
+      <ScheduleSummary routine={routine} />
+      <p className="settings-description">
+        {routine.repeat_count ? routine.repeat_count + (routine.repeat_count === 1 ? ' scheduled run' : ' scheduled runs') : 'Repeats indefinitely'}
+        {' · '}{routine.missed_policy === 'skip' ? 'Skip if over two minutes late' : 'Catch up once'}
+        {!routine.model && !routine.agent_type && ' · Workspace model'}
+      </p>
+      <p className="settings-description">
+        Up to {routine.max_turns} model turns, {routine.max_tool_calls} tool calls and {routine.timeout_seconds} s.
+        {' '}{routine.predecessor_routine_id || routine.page_url ? 'Tools disabled for external inputs.'
+          : routine.allowed_tools == null ? 'Workspace tool permissions apply.'
+            : routine.allowed_tools.length ? 'Selected tools · ' + routine.allowed_tools.join(', ') : 'No tools.'}
+      </p>
+      {routine.access && <p className="settings-description">
+        {routine.access.profile === 'read_only' && 'Read-only tools. '}
+        {routine.access.accounts != null && (routine.access.accounts.length
+          ? 'Selected connections · ' + routine.access.accounts.map(item => '#' + item.id).join(', ') + '. '
+          : 'All connections blocked. ')}
+        {routine.access.recipients != null && (routine.access.recipients.length
+          ? 'Allowed recipients · ' + routine.access.recipients.join(', ')
+          : 'External writes blocked.')}
+      </p>}
+      {routine.skill_id && routine.skill_revision && (
+        <SkillPicker disabled value={{ skill_id: routine.skill_id, revision: routine.skill_revision }}
+          onChange={() => {}} />
+      )}
+      {routine.page_url && <label className="routine-source-approval">
+        <input type="checkbox" checked={page} onChange={event => setPage(event.target.checked)} />
+        Allow scheduled checks of {routine.page_url} and send changes to this model
+      </label>}
+      {routine.predecessor_routine_id && <label className="routine-source-approval">
+        <input type="checkbox" checked={predecessor} disabled={!source}
+          onChange={event => setPredecessor(event.target.checked)} />
+        Share the latest successful result from {source?.name ?? 'an unavailable routine'} with this model
+      </label>}
+      {expired && <span className="settings-description">This one-time suggestion has expired.</span>}
+      {error && <div className="notice notice-error" role="alert">{error}</div>}
+      <div className="routine-row">
+        <button type="button" className="button button-small" disabled={!ready || busy || expired}
+          onClick={() => decide('accept')}>Accept schedule</button>
+        <button type="button" className={secondary} disabled={busy}
+          onClick={() => decide('dismiss')}>Dismiss</button>
+      </div>
+    </article>
+  );
 }
 
-function formatTimestamp(value: string | null | undefined): string {
-  if (!value) return 'Not scheduled';
-  return new Date(value).toLocaleString();
+function History({ routine }: { routine: Routine }) {
+  const [runs, setRuns] = useState<RoutineRun[] | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const request = new AbortController();
+    const { signal } = request;
+    setError('');
+    requestRoutine<RoutineRun[]>(routine.routine_id + '/runs?limit=10', 'GET', undefined, signal)
+      .then(data => { if (!signal.aborted) setRuns(data); })
+      .catch(() => { if (!signal.aborted) setError('Could not load run history.'); });
+    return () => request.abort();
+  }, [routine.routine_id, routine.last_run_at, routine.last_status]);
+
+  return (
+    <div className="routine-history" data-testid={'routine-history-' + routine.routine_id}>
+      {routine.page_url && <PageHistory routineId={routine.routine_id} pageUrl={routine.page_url}
+        lastRunAt={routine.last_run_at} lastStatus={routine.last_status} />}
+      {error && <div role="alert">{error}</div>}
+      {!runs && !error && <p className="settings-description">Loading history...</p>}
+      {runs?.length === 0 && <p className="settings-description">No runs yet.</p>}
+      {runs?.map(run => (
+        <article key={run.run_id} className="settings-description">
+          <strong>{run.status}</strong> ({run.trigger_type}) · {formatTimestamp(run.scheduled_for)}
+          {run.chat_id !== null && <> · <a href={'/chat/' + run.chat_id}>Open chat</a></>}
+          {run.skill_id && <div>Skill {run.skill_id} · v{run.skill_revision}</div>}
+          {run.missed_from && <div>
+            Missed {formatTimestamp(run.missed_from)}
+            {run.missed_through && run.missed_through !== run.missed_from
+              ? ' through ' + formatTimestamp(run.missed_through) : ''}
+          </div>}
+          {run.error && <div>{run.error}</div>}
+        </article>
+      ))}
+    </div>
+  );
 }
 
-const RoutinesSection: React.FC = () => {
+function RoutineCard({ routine, onEdit, onChange }: {
+  routine: Routine;
+  onEdit: () => void;
+  onChange: (deleted: boolean) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const next = normalNextRun(routine);
+  const done = Boolean(routine.repeat_count && (routine.scheduled_count || 0) >= routine.repeat_count)
+    || Boolean(!routine.enabled && routine.run_at && new Date(routine.run_at).getTime() <= Date.now());
+
+  async function update(method: 'PUT' | 'DELETE' | 'POST', enabled?: boolean) {
+    if (method === 'DELETE' && !window.confirm('Delete routine "' + routine.name + '" and its run history?')) return;
+    try {
+      setError('');
+      setBusy(true);
+      await requestRoutine(String(routine.routine_id) + (method === 'POST' ? '/run_now' : ''),
+        method, method === 'PUT' ? { enabled } : undefined);
+      onChange(method === 'DELETE');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update routine.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <article className="routine-card" data-testid={'routine-' + routine.routine_id}>
+      <ScheduleSummary routine={routine} />
+      {routine.skill_id && <span className="settings-description">Skill pinned to v{routine.skill_revision}</span>}
+      {routine.page_url && <span className="settings-description">Monitoring {routine.page_url}</span>}
+      {routine.predecessor_routine_id && <span className="settings-description">
+        Uses the last successful result from routine #{routine.predecessor_routine_id}
+      </span>}
+      {(done || routine.repeat_count != null) && <span className="settings-description">
+        {done ? 'Schedule ended · ' : ''}{routine.scheduled_count ?? 0} of {routine.repeat_count} scheduled runs claimed
+      </span>}
+      {next && <p className="settings-description">Next run: {formatTimestamp(next)}</p>}
+      {routine.run_once_requested && (
+        <p className="settings-description">Queued for the next scheduler check.</p>
+      )}
+      {routine.last_status && <p className="settings-description">Last run: {routine.last_status}</p>}
+      {routine.last_error && <p className="settings-description">{routine.last_error}</p>}
+      {error && <div role="alert" className="notice notice-error">{error}</div>}
+      <div className="routine-row">
+        <SettingsToggle label="Enabled" checked={routine.enabled} disabled={done || busy}
+          onChange={enabled => update('PUT', enabled)} />
+        <button type="button" className={secondary} onClick={() => update('POST')}
+          disabled={busy || routine.run_once_requested}>Run Now</button>
+        <button type="button" className={secondary} onClick={onEdit}>Edit</button>
+        <button type="button" className={secondary} aria-expanded={expanded}
+          onClick={() => setExpanded(current => !current)}>
+          {expanded ? 'Hide History' : 'History'}
+        </button>
+        <button type="button" className="button button-danger button-small"
+          disabled={busy} onClick={() => update('DELETE')}>Delete</button>
+      </div>
+      {expanded && <History routine={routine} />}
+    </article>
+  );
+}
+
+export default function RoutinesSection() {
   const [routines, setRoutines] = useState<Routine[]>([]);
+  const [suggestions, setSuggestions] = useState<Routine[]>([]);
+  const [editing, setEditing] = useState<Routine | null>(null);
+  const [editorVersion, setEditorVersion] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [name, setName] = useState('');
-  const [prompt, setPrompt] = useState('');
-  const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('interval');
-  const [intervalMinutes, setIntervalMinutes] = useState(60);
-  const [cronExpression, setCronExpression] = useState('0 9 * * 1-5');
-  const [timezone, setTimezone] = useState(defaultTimeZone);
-  const [agentType, setAgentType] = useState<AgentTypeChoice>('');
-  const [model, setModel] = useState('');
-  const [saving, setSaving] = useState(false);
-
-  const [providers, setProviders] = useState<Record<string, CatalogModel[]>>({});
-  const [expandedHistory, setExpandedHistory] = useState<Record<number, boolean>>({});
-  const [runsByRoutine, setRunsByRoutine] = useState<Record<number, RoutineRun[]>>({});
-  const [loadingHistory, setLoadingHistory] = useState<Record<number, boolean>>({});
-
+  const [error, setError] = useState('');
+  const [refresh, setRefresh] = useState(0);
   const refreshing = useRef(false);
   const refreshPending = useRef(false);
 
-  const timezoneOptions = useMemo(() => {
-    const detected = defaultTimeZone();
-    return Array.from(new Set([detected, ...COMMON_TIMEZONES]));
-  }, []);
-
-  const fetchRoutines = useCallback(async (quiet = false): Promise<void> => {
-    if (!quiet) setError(null);
+  const fetchRoutines = useCallback(async () => {
     if (refreshing.current) {
       refreshPending.current = true;
       return;
@@ -120,549 +293,85 @@ const RoutinesSection: React.FC = () => {
     try {
       do {
         refreshPending.current = false;
-        const response = await fetch('/api/v1/routines/');
-        if (!response.ok) throw new Error(response.statusText);
-        setRoutines(await response.json());
+        const [items, proposals] = await Promise.allSettled([
+          requestRoutine<Routine[]>(''), requestRoutine<Routine[]>('suggestions'),
+        ]);
+        if (items.status === 'fulfilled') setRoutines(items.value);
+        if (proposals.status === 'fulfilled') {
+          setSuggestions(proposals.value.filter(item => item.approval_status === 'pending'));
+        }
+        setError(items.status === 'rejected' ? 'Could not load routines.'
+          : proposals.status === 'rejected' ? 'Could not refresh suggested routines.' : '');
       } while (refreshPending.current);
     } catch (err) {
-      if (!quiet) setError(err instanceof Error ? err.message : 'Failed to load routines');
+      setError(err instanceof Error ? err.message : 'Could not load routines.');
     } finally {
       refreshing.current = false;
       setLoading(false);
-      if (refreshPending.current) void fetchRoutines(true);
+      setRefresh(previous => previous + 1);
+      if (refreshPending.current) void fetchRoutines();
     }
   }, []);
 
   useEffect(() => {
     void fetchRoutines();
     const timer = window.setInterval(() => {
-      if (!document.hidden) void fetchRoutines(true);
+      if (!document.hidden) void fetchRoutines();
     }, 15000);
     return () => window.clearInterval(timer);
   }, [fetchRoutines]);
 
-  useEffect(() => {
-    let active = true;
-    fetch('/api/v1/models/')
-      .then((response) => (response.ok ? response.json() : null))
-      .then((data) => {
-        if (active && data?.providers && typeof data.providers === 'object') {
-          setProviders(data.providers);
-        }
-      })
-      .catch(() => {
-        // Optional catalog enhancement; default workspace model still works without it.
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const modelOptions = useMemo(() => {
-    const options: Array<{ value: string; label: string }> = [];
-    for (const [provider, models] of Object.entries(providers)) {
-      if (!Array.isArray(models)) continue;
-      const isLocalProvider = provider === 'offline';
-      const isOnlineProvider = !NON_ONLINE_PROVIDERS.has(provider);
-      if (agentType === 'local' && !isLocalProvider) continue;
-      if (agentType === 'online' && !isOnlineProvider) continue;
-      for (const entry of models) {
-        const suffix = isLocalProvider ? 'local' : provider;
-        options.push({
-          value: entry.id,
-          label: `${entry.name} (${suffix})`,
-        });
-      }
-    }
-    if (model && !options.some((opt) => opt.value === model)) {
-      options.unshift({ value: model, label: model });
-    }
-    return options;
-  }, [providers, agentType, model]);
-
-  const resetForm = () => {
-    setEditingId(null);
-    setName('');
-    setPrompt('');
-    setScheduleMode('interval');
-    setIntervalMinutes(60);
-    setCronExpression('0 9 * * 1-5');
-    setTimezone(defaultTimeZone());
-    setAgentType('');
-    setModel('');
-  };
-
-  const startEdit = (routine: Routine) => {
-    setEditingId(routine.routine_id);
-    setName(routine.name);
-    setPrompt(routine.prompt);
-    if (routine.cron_expression) {
-      setScheduleMode('cron');
-      setCronExpression(routine.cron_expression);
-      setTimezone(routine.timezone || defaultTimeZone());
-    } else {
-      setScheduleMode('interval');
-      setIntervalMinutes(routine.interval_minutes);
-      setTimezone(routine.timezone || defaultTimeZone());
-    }
-    setAgentType((routine.agent_type as AgentTypeChoice) || '');
-    setModel(routine.model || '');
-    setError(null);
-  };
-
-  const formValid = Boolean(
-    name.trim()
-      && prompt.trim()
-      && (scheduleMode === 'interval'
-        ? Number.isInteger(intervalMinutes) && intervalMinutes >= 5 && intervalMinutes <= 10080
-        : cronExpression.trim().length > 0 && timezone.trim().length > 0)
-  );
-
-  const saveRoutine = async () => {
-    if (!formValid) return;
-    try {
-      setSaving(true);
-      setError(null);
-      const isEditing = editingId !== null;
-      const original = isEditing
-        ? routines.find((item) => item.routine_id === editingId) || null
-        : null;
-      const payload: Record<string, unknown> = {
-        name: name.trim(),
-        prompt: prompt.trim(),
-      };
-      if (isEditing && original) {
-        if (scheduleMode === 'cron') {
-          const nextCron = cronExpression.trim();
-          const nextTz = timezone.trim();
-          if (nextCron !== (original.cron_expression || '')) {
-            payload.cron_expression = nextCron;
-          }
-          if (nextTz !== (original.timezone || 'UTC')) {
-            payload.timezone = nextTz;
-          }
-        } else {
-          if (original.cron_expression !== null) {
-            payload.cron_expression = null;
-          }
-          if (intervalMinutes !== original.interval_minutes) {
-            payload.interval_minutes = intervalMinutes;
-          }
-          if (original.cron_expression !== null && (original.timezone || 'UTC') !== 'UTC') {
-            payload.timezone = 'UTC';
-          }
-        }
-        const nextAgentType = agentType || null;
-        if (nextAgentType !== (original.agent_type ?? null)) {
-          payload.agent_type = nextAgentType;
-        }
-        const nextModel = model.trim() || null;
-        if (nextModel !== (original.model ?? null)) {
-          payload.model = nextModel;
-        }
-      } else {
-        if (scheduleMode === 'cron') {
-          payload.cron_expression = cronExpression.trim();
-          payload.timezone = timezone.trim();
-        } else {
-          payload.interval_minutes = intervalMinutes;
-          if (isEditing) {
-            payload.cron_expression = null;
-            payload.timezone = 'UTC';
-          }
-        }
-        if (agentType) {
-          payload.agent_type = agentType;
-        } else if (isEditing) {
-          payload.agent_type = null;
-        }
-        if (model.trim()) {
-          payload.model = model.trim();
-        } else if (isEditing) {
-          payload.model = null;
-        }
-      }
-
-      const response = await fetch(
-        isEditing ? `/api/v1/routines/${editingId}` : '/api/v1/routines/',
-        {
-          method: isEditing ? 'PUT' : 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        }
-      );
-      if (!response.ok) {
-        throw new Error(
-          await extractErrorMessage(
-            response,
-            isEditing ? 'Failed to update routine' : 'Failed to create routine'
-          )
-        );
-      }
-      resetForm();
-      await fetchRoutines();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save routine');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const toggleRoutine = async (routine: Routine, enabled: boolean) => {
-    try {
-      const response = await fetch(`/api/v1/routines/${routine.routine_id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled }),
-      });
-      if (!response.ok) {
-        throw new Error(await extractErrorMessage(response, 'Failed to update routine'));
-      }
-      await fetchRoutines();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update routine');
-    }
-  };
-
-  const removeRoutine = async (routine: Routine) => {
-    if (!window.confirm(`Delete routine "${routine.name}"?`)) return;
-    try {
-      const response = await fetch(`/api/v1/routines/${routine.routine_id}`, {
-        method: 'DELETE',
-      });
-      if (!response.ok) {
-        throw new Error(await extractErrorMessage(response, 'Failed to delete routine'));
-      }
-      if (editingId === routine.routine_id) {
-        resetForm();
-      }
-      await fetchRoutines();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete routine');
-    }
-  };
-
-  const runNow = async (routine: Routine) => {
-    try {
-      const response = await fetch(`/api/v1/routines/${routine.routine_id}/run_now`, {
-        method: 'POST',
-      });
-      if (!response.ok) {
-        throw new Error(await extractErrorMessage(response, 'Failed to schedule routine'));
-      }
-      await fetchRoutines();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to schedule routine');
-    }
-  };
-
-  const fetchRunHistory = async (routineId: number) => {
-    setLoadingHistory((prev) => ({ ...prev, [routineId]: true }));
-    try {
-      const response = await fetch(`/api/v1/routines/${routineId}/runs?limit=10`);
-      if (!response.ok) {
-        throw new Error(await extractErrorMessage(response, 'Failed to load run history'));
-      }
-      const runs: RoutineRun[] = await response.json();
-      setRunsByRoutine((prev) => ({ ...prev, [routineId]: runs }));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load run history');
-    } finally {
-      setLoadingHistory((prev) => ({ ...prev, [routineId]: false }));
-    }
-  };
-
-  const toggleHistory = (routineId: number) => {
-    const willOpen = !expandedHistory[routineId];
-    setExpandedHistory((prev) => ({ ...prev, [routineId]: willOpen }));
-    if (willOpen) {
-      void fetchRunHistory(routineId);
-    }
-  };
+  function resetEditor() {
+    setEditing(null);
+    setEditorVersion(version => version + 1);
+  }
 
   return (
-    <section className="settings-section">
+    <section className="settings-section routine-section">
       <header className="settings-section-header">
-        <h3>Scheduled Routines</h3>
-        <p>
-          Recurring prompts the agent runs unattended. Tools that require approval are
-          denied during routine runs; results appear as chat sessions.
-        </p>
+        <div className="settings-subsection-header">
+          <h3>Scheduled Routines</h3>
+          <a className="settings-description" href="/activity">Open results</a>
+        </div>
+        <p>Run a prompt or a saved skill when this server is available. Tools that require your
+          approval are denied. Run Now tests a routine without using a scheduled run.</p>
       </header>
-
-      {error && <div className="notice notice-error">{error}</div>}
-      {routines.some((routine) => routine.scheduler_blocked) && (
-        <div role="alert">
-          The scheduler is waiting for a stopped worker to exit. Further routines are paused.
+      {error && <div role="alert" className="notice notice-error">
+        {error}{' '}<button type="button" className={secondary} onClick={fetchRoutines}>Retry</button>
+      </div>}
+      {routines.some(item => item.scheduler_blocked) && (
+        <div role="alert">The scheduler is waiting for a stopped worker to exit. Further routines are paused.</div>
+      )}
+      <SchedulerControls refresh={refresh} />
+      {suggestions.length > 0 && (
+        <div className="settings-subsection">
+          <span className="settings-label">Suggested routines</span>
+          <p className="settings-description">Review the instructions and permissions. Nothing runs until you accept.</p>
+          {suggestions.map(item => (
+            <Suggestion key={item.routine_id} routine={item} routines={routines} onChange={() => {
+              setSuggestions(items => items.filter(entry => entry.routine_id !== item.routine_id));
+              void fetchRoutines();
+            }} />
+          ))}
         </div>
       )}
-
-      <div className="settings-subsection">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <span className="settings-label">
-            {editingId === null ? 'New Routine' : 'Edit Routine'}
-          </span>
-          {editingId !== null && (
-            <button
-              className="button button-secondary button-small"
-              type="button"
-              onClick={resetForm}
-            >
-              Cancel
-            </button>
-          )}
-        </div>
-        <div className="settings-field">
-          <label className="settings-label" htmlFor="routine-name">Name</label>
-          <input
-            id="routine-name"
-            className="form-control"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Morning digest"
-          />
-        </div>
-        <div className="settings-field">
-          <label className="settings-label" htmlFor="routine-prompt">Prompt</label>
-          <textarea
-            id="routine-prompt"
-            className="form-control"
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            placeholder="Summarize my uploaded documents that changed this week."
-            rows={3}
-          />
-        </div>
-        <div className="settings-field">
-          <label className="settings-label" htmlFor="routine-schedule-type">Schedule</label>
-          <select
-            id="routine-schedule-type"
-            className="form-control"
-            value={scheduleMode}
-            onChange={(e) => setScheduleMode(e.target.value as ScheduleMode)}
-          >
-            <option value="interval">Fixed interval</option>
-            <option value="cron">Cron expression</option>
-          </select>
-        </div>
-
-        {scheduleMode === 'interval' ? (
-          <div className="settings-field">
-            <label className="settings-label" htmlFor="routine-interval">Interval (minutes)</label>
-            <input
-              id="routine-interval"
-              className="form-control"
-              type="number"
-              min={5}
-              max={10080}
-              value={intervalMinutes}
-              onChange={(e) => setIntervalMinutes(Number(e.target.value) || 60)}
-            />
-          </div>
-        ) : (
-          <>
-            <div className="settings-field">
-              <label className="settings-label" htmlFor="routine-cron">Cron expression</label>
-              <input
-                id="routine-cron"
-                className="form-control"
-                value={cronExpression}
-                onChange={(e) => setCronExpression(e.target.value)}
-                placeholder="0 9 * * 1-5"
-              />
-              <span className="settings-description">
-                Five fields: minute hour day-of-month month day-of-week (e.g. 0 9 * * 1-5)
-              </span>
-            </div>
-            <div className="settings-field">
-              <label className="settings-label" htmlFor="routine-timezone">Time zone</label>
-              <input
-                id="routine-timezone"
-                className="form-control"
-                list="routine-timezone-options"
-                value={timezone}
-                onChange={(e) => setTimezone(e.target.value)}
-                placeholder="UTC"
-              />
-              <datalist id="routine-timezone-options">
-                {timezoneOptions.map((tz) => (
-                  <option key={tz} value={tz} />
-                ))}
-              </datalist>
-            </div>
-          </>
-        )}
-
-        <div className="settings-field">
-          <label className="settings-label" htmlFor="routine-agent-type">Runtime</label>
-          <select
-            id="routine-agent-type"
-            className="form-control"
-            value={agentType}
-            onChange={(e) => {
-              setAgentType(e.target.value as AgentTypeChoice);
-              setModel('');
-            }}
-          >
-            <option value="">Workspace default</option>
-            <option value="local">Local</option>
-            <option value="online">Online</option>
-          </select>
-        </div>
-
-        <div className="settings-field">
-          <label className="settings-label" htmlFor="routine-model">Model</label>
-          <select
-            id="routine-model"
-            className="form-control"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-          >
-            <option value="">Use workspace default</option>
-            {modelOptions.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <button
-          className="button"
-          onClick={saveRoutine}
-          disabled={saving || !formValid}
-        >
-          {saving
-            ? (editingId === null ? 'Creating...' : 'Saving...')
-            : (editingId === null ? 'Create Routine' : 'Save Changes')}
-        </button>
-      </div>
-
+      <RoutineEditor key={editing?.routine_id ?? 'new-' + editorVersion} original={editing}
+        routines={routines} onCancel={resetEditor} onSaved={() => {
+          resetEditor();
+          void fetchRoutines();
+        }} />
       <div className="settings-subsection">
         <span className="settings-label">Your Routines</span>
-        {loading ? (
-          <div className="empty-state compact">Loading routines...</div>
-        ) : routines.length === 0 ? (
-          <div className="empty-state compact">No routines yet.</div>
-        ) : (
-          routines.map((routine) => {
-            const historyOpen = Boolean(expandedHistory[routine.routine_id]);
-            const runs = runsByRoutine[routine.routine_id] || [];
-            const historyLoading = Boolean(loadingHistory[routine.routine_id]);
-            const runtimeLabel = [routine.agent_type, routine.model].filter(Boolean).join(' · ');
-
-            return (
-              <div
-                key={routine.routine_id}
-                data-testid={`routine-${routine.routine_id}`}
-                className="settings-field"
-                style={{
-                  border: '1px solid var(--geist-color-border)',
-                  borderRadius: 'var(--geist-radius-lg)',
-                  padding: '10px 12px',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <strong>{routine.name}</strong>
-                  {routine.cron_expression ? (
-                    <span className="settings-description">
-                      <code>{routine.cron_expression}</code> ({routine.timezone || 'UTC'})
-                    </span>
-                  ) : (
-                    <span className="settings-description">every {routine.interval_minutes} min</span>
-                  )}
-                  {runtimeLabel && (
-                    <span className="settings-description">{runtimeLabel}</span>
-                  )}
-                </div>
-                <p className="settings-description" style={{ marginTop: 4 }}>{routine.prompt}</p>
-                {routine.next_run_at && (
-                  <p className="settings-description">
-                    Next run: {formatTimestamp(routine.next_run_at)}
-                  </p>
-                )}
-                {routine.run_once_requested && (
-                  <p className="settings-description">Queued for the next scheduler check.</p>
-                )}
-                {routine.last_status && (
-                  <p className="settings-description">Last run: {routine.last_status}</p>
-                )}
-                {routine.last_error && (
-                  <p className="settings-description">{routine.last_error}</p>
-                )}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-                  <SettingsToggle
-                    label="Enabled"
-                    checked={routine.enabled}
-                    onChange={(value) => toggleRoutine(routine, value)}
-                  />
-                  <button
-                    className="button button-secondary button-small"
-                    onClick={() => runNow(routine)}
-                  >
-                    Run Now
-                  </button>
-                  <button
-                    className="button button-secondary button-small"
-                    onClick={() => startEdit(routine)}
-                  >
-                    Edit
-                  </button>
-                  <button
-                    className="button button-secondary button-small"
-                    onClick={() => toggleHistory(routine.routine_id)}
-                  >
-                    {historyOpen ? 'Hide History' : 'History'}
-                  </button>
-                  <button
-                    className="button button-danger button-small"
-                    onClick={() => removeRoutine(routine)}
-                  >
-                    Delete
-                  </button>
-                </div>
-
-                {historyOpen && (
-                  <div
-                    data-testid={`routine-history-${routine.routine_id}`}
-                    style={{
-                      marginTop: 10,
-                      paddingTop: 8,
-                      borderTop: '1px solid var(--geist-color-border)',
-                    }}
-                  >
-                    {historyLoading ? (
-                      <p className="settings-description">Loading history...</p>
-                    ) : runs.length === 0 ? (
-                      <p className="settings-description">No runs yet.</p>
-                    ) : (
-                      <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'grid', gap: 6 }}>
-                        {runs.map((run) => (
-                          <li key={run.run_id} className="settings-description">
-                            <span>
-                              <strong>{run.status}</strong> ({run.trigger_type}) ·{' '}
-                              {formatTimestamp(run.started_at)}
-                            </span>
-                            {run.chat_id !== null && (
-                              <>
-                                {' · '}
-                                <a href={run.chat_url || `/chat/${run.chat_id}`}>Open chat</a>
-                              </>
-                            )}
-                            {run.error && <div>{run.error}</div>}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })
-        )}
+        {loading ? <div className="empty-state compact">Loading routines...</div>
+          : routines.length === 0 ? <div className="empty-state compact">No routines yet.</div>
+            : routines.map(item => (
+              <RoutineCard key={item.routine_id} routine={item} onEdit={() => setEditing(item)}
+                onChange={deleted => {
+                  if (deleted && editing?.routine_id === item.routine_id) resetEditor();
+                  void fetchRoutines();
+                }} />
+            ))}
       </div>
     </section>
   );
-};
-
-export default RoutinesSection;
+}

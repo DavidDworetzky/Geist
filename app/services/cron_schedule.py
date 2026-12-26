@@ -27,7 +27,9 @@ def _has_minimum_interval(
 ) -> bool:
     """Return False if any two consecutive fire times can occur closer than min_minutes."""
     minutes = sorted(cron.minutes)
-    if any(later - earlier < min_minutes for earlier, later in zip(minutes, minutes[1:], strict=False)):
+    if any(
+        later - earlier < min_minutes for earlier, later in zip(minutes, minutes[1:], strict=False)
+    ):
         return False
 
     cross_hour_gap = (60 - minutes[-1]) + minutes[0]
@@ -238,3 +240,26 @@ def next_fire_after(
         current_day += datetime.timedelta(days=1)
 
     raise ValueError("Cron expression has no future occurrence within eight years")
+
+
+def last_fire_at_or_before(
+    expression: CronExpression | str,
+    at_utc: datetime.datetime,
+    timezone_name: str = "UTC",
+) -> datetime.datetime:
+    """Find the latest due occurrence without enumerating a long unattended period."""
+    cron = parse_cron(expression) if isinstance(expression, str) else expression
+    timezone = validate_timezone(timezone_name)
+    at = _as_utc(at_utc)
+    current_day = at.astimezone(timezone).date()
+    hours = sorted(cron.hours, reverse=True)
+    minutes = sorted(cron.minutes, reverse=True)
+    for _ in range(366 * _SEARCH_YEARS + 1):
+        if cron.matches_date(current_day):
+            for hour in hours:
+                for minute in minutes:
+                    candidate = _valid_local_candidate(current_day, hour, minute, timezone)
+                    if candidate is not None and candidate <= at:
+                        return candidate.replace(tzinfo=None)
+        current_day -= datetime.timedelta(days=1)
+    raise ValueError("Cron expression has no past occurrence within eight years")

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import inspect, text
+from sqlalchemy import column, inspect, select, table, text
+from sqlalchemy.orm import Session
 
 from app.models.database.database import SessionLocal
 from app.security.crypto import (
@@ -18,6 +19,42 @@ from app.security.storage_key import get_column_subkey, get_storage_master_key
 
 logger = logging.getLogger(__name__)
 
+_PROCEDURES = {
+    "agent_routine": (("routine_id",), ("page_url", "access_policy")),
+    "user_skill": (("skill_id",), ("name",)),
+    "user_skill_revision": (("skill_id", "revision"), ("instructions",)),
+    "user_skill_source": (("skill_id", "revision"), ("source_ids",)),
+    "page_version": (("run_id",), ("page_text", "source_url")),
+}
+
+
+def _encrypt_procedures(session: Session, counts: dict[str, int]) -> None:
+    # Read raw columns so the type decorators do not decrypt already migrated
+    # records or encrypt them twice. Recheck original values before replacing.
+    inspector = inspect(session.connection())
+    for name, (keys, fields) in _PROCEDURES.items():
+        if not inspector.has_table(name):
+            continue
+        present = {item["name"] for item in inspector.get_columns(name)}
+        if not set(keys + fields).issubset(present):
+            continue
+        data = table(name, *(column(field) for field in keys + fields))
+        rows = session.execute(select(data).execution_options(yield_per=100)).mappings()
+        for row in rows:
+            updates = {}
+            query = data.update().where(*(data.c[key] == row[key] for key in keys))
+            for field in fields:
+                value = row[field]
+                if isinstance(value, str) and not is_encrypted_text(value):
+                    aad = f"{name}.{field}"
+                    key = get_column_subkey(aad)
+                    assert key is not None
+                    updates[field] = encrypt_text(value, key, aad=aad)
+                    query = query.where(data.c[field] == value)
+            if updates:
+                result = session.connection().execute(query.values(**updates))
+                counts[name] += result.rowcount
+
 
 def encrypt_existing_records() -> dict[str, int]:
     """Re-encrypt legacy plaintext rows across sensitive SQLite tables.
@@ -25,10 +62,9 @@ def encrypt_existing_records() -> dict[str, int]:
     Returns:
         Mapping of table name to number of rows encrypted.
     """
+    counts = dict.fromkeys(("chat_session", "memory_record", "file_uploads", "media_job", *_PROCEDURES), 0)
     if get_storage_master_key() is None:
-        return {"chat_session": 0, "memory_record": 0, "file_uploads": 0, "media_job": 0}
-
-    counts = {"chat_session": 0, "memory_record": 0, "file_uploads": 0, "media_job": 0}
+        return counts
     with SessionLocal() as session:
         chat_subkey = get_column_subkey("chat_session.chat_history")
         assert chat_subkey is not None
@@ -108,6 +144,7 @@ def encrypt_existing_records() -> dict[str, int]:
                 )
                 counts["file_uploads"] += 1
 
+        _encrypt_procedures(session, counts)
         session.commit()
 
     if any(counts.values()):

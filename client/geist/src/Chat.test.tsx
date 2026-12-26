@@ -174,7 +174,7 @@ jest.mock('./Components/ChatTextArea', () => {
       const { chatHistory } = props;
       return <div ref={ref}>
         <span data-message-count={chatHistory.length}>Chat transcript</span>
-        {chatHistory.map((_, index) => <div key={index} className="chat-turn" data-index={index}><div className="chat-message-ai" /></div>)}
+        {chatHistory.map((_, index) => <div key={index} className="chat-turn" data-index={index}><div data-testid={`assistant-turn-${index}`} className="chat-message-ai" /></div>)}
       </div>;
     })
   };
@@ -267,6 +267,136 @@ describe('Chat history panel', () => {
 
   const response = (body: unknown, ok = true) => ({ ok, json: async () => body } as Response);
   const emptyHistory = { total_messages: 0, chat_history: [] };
+
+  it('reviews selected requests, then pins the approved revision to a fresh chat exactly once', async () => {
+    const source = { chat_id: 42, turn_ids: ['correct'], source_ids: ['f'.repeat(64)] };
+    const approved = { name: 'Write notes', instructions: 'Summarize in one paragraph.' };
+    const skill = {
+      skill_id: 'a'.repeat(32), name: approved.name, current_revision: 1, enabled: true, origin: 'chat',
+      revisions: [{ instructions: approved.instructions, revision: 1, has_source: true, origin: 'chat' }],
+    };
+    const request = jest.fn(async (url: RequestInfo | URL, options?: RequestInit) => {
+      if (String(url).includes('/chat_history/')) return response({ total_messages: 2, chat_history: [
+        { turn_id: 'skip', user: 'Unselected text', ai: 'Skip this' },
+        { turn_id: 'correct', user: 'Actually use a single paragraph', ai: 'Fixed' },
+      ] });
+      if (String(url).endsWith('/draft')) return response({ instructions: 'A single paragraph', source, omitted: 0 });
+      if (String(url).endsWith('/preflight')) return { ok: true, status: 204 } as Response;
+      return response(options?.method === 'POST' ? skill : []);
+    });
+    global.fetch = request;
+    openChat('/chat/42');
+    await screen.findByText('Fixed');
+    fireEvent.click(screen.getByRole('button', { name: 'Skills' }));
+    await screen.findByText('No saved skills yet.');
+    fireEvent.click(screen.getByRole('button', { name: 'Draft from chat' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Actually use a single paragraph' }));
+    fireEvent.click(screen.getByRole('button', { name: /Draft from selected turns/ }));
+    expect(await screen.findByLabelText('Instructions')).toHaveValue('A single paragraph');
+    expect(request).toHaveBeenCalledWith('/api/v1/skills/draft', expect.objectContaining({
+      body: JSON.stringify({ chat_id: 42, turn_ids: ['correct'] }),
+    }));
+    fireEvent.change(screen.getByLabelText('Skill name'), { target: { value: approved.name } });
+    fireEvent.change(screen.getByLabelText('Instructions'), { target: { value: approved.instructions } });
+    fireEvent.click(screen.getByText('Compare with original'));
+    expect(screen.getByText('A single paragraph')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Approve and save' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Test in a new chat' }));
+    expect(request).toHaveBeenCalledWith('/api/v1/skills/', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ ...approved, approved: true, source }),
+    }));
+    await waitFor(() => expect(mockPrepareNewChat).toHaveBeenCalledWith({ kind: 'disabled' }));
+    expect(screen.queryByText('Unselected text')).not.toBeInTheDocument();
+    expect(await screen.findByRole('group', { name: 'Selected skills' })).toHaveTextContent('Write notes · v1');
+    expect(mockCompleteText).not.toHaveBeenCalled();
+    send('Quarterly project');
+    await waitFor(() => expect(mockCompleteText).toHaveBeenCalledWith('Quarterly project', null, expect.anything(), {
+      skills: [{ skill_id: skill.skill_id, revision: 1 }],
+      onRejected: expect.any(Function),
+    }));
+    expect(screen.queryByRole('group', { name: 'Selected skills' })).not.toBeInTheDocument();
+    send('Another task');
+    await waitFor(() => expect(mockCompleteText).toHaveBeenLastCalledWith('Another task', null, expect.anything()));
+  });
+
+  it('keeps the current chat and its unsent text until a fresh test is checked and confirmed', async () => {
+    const skill = {
+      skill_id: 'b'.repeat(32), name: 'Review notes', current_revision: 2, enabled: true, origin: 'manual',
+      revisions: [{ instructions: 'Look for omissions.', revision: 2, has_source: false, origin: 'edit' }],
+    };
+    const confirm = jest.spyOn(window, 'confirm').mockReturnValue(false);
+    let approved = false;
+    global.fetch = jest.fn(async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/preflight')) {
+        return approved ? { ok: true, status: 204 } as Response : response({ detail: 'Skill unavailable.' }, false);
+      }
+      if (String(url).endsWith('/skills/')) return response([skill]);
+      if (String(url).endsWith(skill.skill_id)) return response(skill);
+      return response(emptyHistory);
+    });
+    openChat('/chat/42');
+    const message = screen.getByRole('textbox', { name: 'Message' });
+    fireEvent.change(message, { target: { value: 'My unsent message' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Skills' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Review notes/ }));
+    const test = await screen.findByRole('button', { name: 'Test in a new chat' });
+    fireEvent.click(test);
+    expect(await screen.findByText('Skill unavailable.')).toBeInTheDocument();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(mockPrepareNewChat).not.toHaveBeenCalled();
+    approved = true;
+    fireEvent.click(test);
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+    expect(mockPrepareNewChat).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Use for next message' }));
+    await screen.findByRole('group', { name: 'Selected skills' });
+    expect(message).toHaveValue('My unsent message');
+    expect(mockCompleteText).not.toHaveBeenCalled();
+
+    mockCompleteText.mockImplementationOnce(async (_text, _chatId, _memory, options) => options.onRejected());
+    send('My unsent message');
+    await waitFor(() => expect(mockCompleteText).toHaveBeenCalledTimes(1));
+    expect(mockCompleteText.mock.calls[0][1]).toBe(42);
+    expect(message).toHaveValue('My unsent message');
+    expect(screen.getByRole('group', { name: 'Selected skills' })).toHaveTextContent('Review notes · v2');
+
+    send('Another private draft');
+    await waitFor(() => expect(mockCompleteText).toHaveBeenCalledTimes(2));
+    const rejected = mockCompleteText.mock.calls[1][3].onRejected;
+    fireEvent.click(screen.getByText('Other chat'));
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/chat_history/99/')));
+    act(() => rejected());
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('');
+    expect(screen.queryByRole('group', { name: 'Selected skills' })).not.toBeInTheDocument();
+  });
+
+  it('applies capped tool permissions to one text request and drops them on navigation', async () => {
+    global.fetch = jest.fn().mockResolvedValue(response(emptyHistory));
+    openChat();
+    const configure = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Run options' }));
+      fireEvent.change(screen.getByLabelText('Tool access'), { target: { value: 'read_only' } });
+      fireEvent.change(screen.getByLabelText('Maximum turns'), { target: { value: '3' } });
+      fireEvent.change(screen.getByLabelText('Maximum tool calls'), { target: { value: '0' } });
+      fireEvent.change(screen.getByLabelText('Time limit (seconds)'), { target: { value: '120' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Apply to next turn' }));
+    };
+    configure();
+    expect(screen.getByRole('button', { name: /Read only/ })).toHaveAttribute('aria-pressed', 'true');
+    send('Plan a review');
+    await waitFor(() => expect(mockCompleteText).toHaveBeenCalledWith('Plan a review', null, expect.anything(), {
+      runOptions: { profile: 'read_only', max_turns: 3, max_tool_calls: 0, timeout_seconds: 120 },
+      onRejected: expect.any(Function),
+    }));
+    configure();
+    fireEvent.click(screen.getByText('Other chat'));
+    expect(await screen.findByRole('button', { name: 'Run options' })).toHaveAttribute('aria-pressed', 'false');
+    act(() => mockCompleteText.mock.calls[0][3].onRejected());
+    expect(screen.getByRole('button', { name: 'Run options' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('');
+    send('Ordinary request');
+    await waitFor(() => expect(mockCompleteText).toHaveBeenLastCalledWith('Ordinary request', 99, expect.anything()));
+  });
 
   it('blocks a text-only model before uploading any bytes and keeps the draft editable', async () => {
     mockUserSettings = { default_agent_type: 'online' };
@@ -506,8 +636,7 @@ describe('Chat history panel', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Expand chat history' }));
       fireEvent.change(screen.getByPlaceholderText('Search chats'), { target: { value: 'shipment' } });
       fireEvent.click(await screen.findByRole('button', { name: /Old chat.*shipment/ }));
-      await waitFor(() => expect(document.activeElement?.parentElement).toHaveAttribute('data-index', '1'));
-      expect(document.activeElement).toHaveClass('chat-message-ai');
+      await waitFor(() => expect(screen.getByTestId('assistant-turn-1')).toHaveFocus());
     } finally {
       global.fetch = originalFetch;
       HTMLElement.prototype.scrollIntoView = oldScroll;
@@ -982,18 +1111,15 @@ describe('Chat history panel', () => {
 
   it('only reserves the external scrollbar rail while the transcript overflows', () => {
     const resizeObserver = installResizeObserverMock();
-    const renderResult = render(
+    const { unmount } = render(
       <MemoryRouter initialEntries={['/chat']}>
         <Chat />
       </MemoryRouter>
     );
 
     try {
-      const { container } = renderResult;
-      const chat = container.querySelector<HTMLDivElement>('.ChatContainer');
-      const transcript = container.querySelector<HTMLDivElement>('.chat-history-scroll');
-      expect(chat).not.toBeNull();
-      expect(transcript).not.toBeNull();
+      const chat = screen.getByRole('group', { name: 'Chat workspace' });
+      const transcript = screen.getByRole('region', { name: 'Conversation history' });
       expect(chat).not.toHaveClass('chat-scrollbar-visible');
 
       let scrollHeight = 700;
@@ -1013,14 +1139,14 @@ describe('Chat history panel', () => {
       act(() => resizeObserver.trigger(transcript as HTMLDivElement));
       expect(chat).not.toHaveClass('chat-scrollbar-visible');
     } finally {
-      renderResult.unmount();
+      unmount();
       resizeObserver.restore();
     }
   });
 
   it('only adds an external scrollbar gap while the chat drawer overflows', () => {
     const resizeObserver = installResizeObserverMock();
-    const renderResult = render(
+    const { unmount } = render(
       <MemoryRouter initialEntries={['/chat']}>
         <Chat />
       </MemoryRouter>
@@ -1028,8 +1154,7 @@ describe('Chat history panel', () => {
 
     try {
       const drawer = screen.getByRole('complementary', { name: 'Chat sessions' });
-      const drawerScroll = drawer.querySelector<HTMLDivElement>('.stage-panel-surface');
-      expect(drawerScroll).not.toBeNull();
+      const drawerScroll = within(drawer).getByRole('group', { name: 'Session controls' });
       expect(drawer).not.toHaveClass('stage-panel-scrollbar-visible');
 
       fireEvent.click(within(drawer).getByRole('button', { name: 'Expand chat history' }));
@@ -1051,7 +1176,7 @@ describe('Chat history panel', () => {
       act(() => resizeObserver.trigger(drawerScroll as HTMLDivElement));
       expect(drawer).not.toHaveClass('stage-panel-scrollbar-visible');
     } finally {
-      renderResult.unmount();
+      unmount();
       resizeObserver.restore();
     }
   });

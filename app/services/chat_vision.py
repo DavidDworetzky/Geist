@@ -170,12 +170,18 @@ class Review:
             return False
         with SessionLocal() as session:
             chat = (
-                session.query(ChatSession.memory_enabled)
+                session.query(ChatSession.memory_enabled, ChatSession.local_only_taint)
                 .filter_by(user_id=self.workspace, chat_session_id=self.chat)
                 .first()
             )
             if chat is None:
                 raise HTTPException(404, "Chat unavailable")
+            if (
+                chat.local_only_taint
+                and self.route.grant is not None
+                and not is_local_loopback_endpoint(self.route.destination)
+            ):
+                raise HTTPException(403, "This chat is local-only. Choose a local model.")
             self.check_retention(chat.memory_enabled)
             grants = (
                 session.query(ChatImage.grants)

@@ -140,6 +140,38 @@ def test_chat_memory_and_file_columns_are_encrypted_at_rest_and_transparent_on_r
     assert secret_extracted not in raw_extracted
 
 
+def test_procedure_migration_encrypts_legacy_revisions_and_source_urls(encrypted_sqlite_db):
+    from app.models.database.agent_routine import create_routine, get_routine
+    from app.models.database.user_skill import UserSkillRevision
+
+    workspace, db_path, _ = encrypted_sqlite_db
+    page = "https://example.org/updates?project=private"
+    access = {"profile": "workspace", "accounts": [], "recipients": ["team@example.test"]}
+    procedure = create_routine(
+        workspace, "Review", "Review", page_url=page, page_approved=True, access=access
+    )
+    with sqlite3.connect(db_path) as conn:
+        assert is_encrypted_text(conn.execute("SELECT page_url FROM agent_routine").fetchone()[0])
+        assert is_encrypted_text(conn.execute("SELECT access_policy FROM agent_routine").fetchone()[0])
+        conn.execute("UPDATE agent_routine SET page_url = ?", (page,))
+        conn.execute(
+            "INSERT INTO user_skill VALUES ('skill', ?, 'Report', 'key', 1, 1, CURRENT_TIMESTAMP)",
+            (workspace,),
+        )
+        for revision in (1, 2):
+            conn.execute(
+                "INSERT INTO user_skill_revision VALUES ('skill', ?, 'manual', ?, NULL, CURRENT_TIMESTAMP)",
+                (revision, f"Revision {revision}"),
+            )
+    counts = encrypt_existing_records()
+    assert counts["agent_routine"] == 1 and counts["user_skill_revision"] == 2
+    assert get_routine(procedure.routine_id).page_url == page
+    assert get_routine(procedure.routine_id).access.model_dump() == access
+    with SessionLocal() as db:
+        assert db.get(UserSkillRevision, ("skill", 2)).instructions == "Revision 2"
+    assert not any(encrypt_existing_records().values())
+
+
 def test_tampered_ciphertext_in_sqlite_fails_closed(encrypted_sqlite_db) -> None:
     workspace_id, db_path, _key_b64 = encrypted_sqlite_db
     chat = update_chat_history(
@@ -194,7 +226,11 @@ def test_legacy_plaintext_rows_read_transparently_and_migrate_in_place(
         stored = conn.execute("SELECT recipe FROM media_job WHERE id = 'legacy'").fetchone()[0]
         assert is_encrypted_text(stored) and "legacy prompt" not in stored
     second_pass = encrypt_existing_records()
-    assert second_pass == {"chat_session": 0, "memory_record": 0, "file_uploads": 0, "media_job": 0}
+    assert set(second_pass) == {
+        "chat_session", "memory_record", "file_uploads", "media_job", "agent_routine",
+        "user_skill", "user_skill_revision", "user_skill_source", "page_version",
+    }
+    assert not any(second_pass.values())
 
     with sqlite3.connect(db_path) as conn:
         raw_after = conn.execute(

@@ -36,6 +36,7 @@ from agents.models.agent_completion import AgentCompletion
 from agents.models.tool_calling import ChatMessage, ModelRequestConfig, ToolContext
 from agents.online_agent import OnlineAgent
 from agents.prompt.prompt import AGENT_PROMPTS, TOOL_USE_PROMPT
+from app.api.v1.endpoints.activity import router as activity_router
 from app.api.v1.endpoints.files import router as files_router
 from app.api.v1.endpoints.jobs import router as jobs_router
 from app.api.v1.endpoints.mcp import router as mcp_router
@@ -45,10 +46,12 @@ from app.api.v1.endpoints.memory_sync import router as memory_sync_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
 from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
+from app.api.v1.endpoints.public_pages import router as public_pages_router
 from app.api.v1.endpoints.recall import router as recall_router
 from app.api.v1.endpoints.routines import router as routines_router
 from app.api.v1.endpoints.security import router as security_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
+from app.api.v1.endpoints.user_skills import router as user_skills_router
 from app.api.v1.endpoints.voice import router as voice_router
 from app.api.v1.endpoints.workflows import router as workflow_router
 from app.api.v1.endpoints.workspace import router as workspace_router
@@ -85,6 +88,8 @@ from app.schemas.conversation_search import (
     CitationRequest,
     SearchPage,
 )
+from app.schemas.run_options import RunOptions
+from app.schemas.user_skill import SkillPin
 from app.security.crypto import DecryptionError
 from app.security.middleware import OperatorAuthenticationMiddleware
 from app.security.operator import (
@@ -107,8 +112,16 @@ from app.services.mcp_tool_source import get_mcp_tool_source
 from app.services.memory_context import build_memory_context
 from app.services.memory_scheduler import MEMORY_JOB_KIND  # noqa: F401
 from app.services.memory_service import get_chat_memory_settings
-from app.services.plugin_context import build_plugin_skills_context, install_plugin_support
+from app.services.page_monitor import RoutineSources, prepare_routine_sources
+from app.services.plugin_context import (
+    build_plugin_skills_context,
+    install_plugin_support,
+    resolve_user_skills,
+)
+from app.services.routine_access import check_routine_access
 from app.services.routine_scheduler import RoutineExecutionError, RoutineScheduler
+from app.services.run_inbox import deliver_local
+from app.services.run_usage import save_usage
 from app.services.tool_approvals import approval_registry as tool_approval_registry
 from app.services.tool_intent_router import ToolIntentRouter
 from app.services.tool_registry import build_default_tool_registry
@@ -176,6 +189,7 @@ _tool_registry.add_source(get_mcp_tool_source())
 install_plugin_support(_tool_registry)
 chat_orchestrator = ChatOrchestrator(
     _tool_registry,
+    usage_writer=save_usage,
     run_controls=run_controls,
     security_policy_loader=get_or_create_mcp_security_policy,
     orchestration_runs=goal_runtime_registry,
@@ -546,6 +560,14 @@ def authorize_requested_workspace_root(params: CompleteTextParams, request: Requ
     """
     principal = get_operator_principal(request)
     params._local_operator = principal.is_local_operator
+    if params.skills:
+        if (not principal.has_capability(OperatorCapability.WORKSPACE_READ)
+                or get_default_workspace().workspace_id != principal.workspace_id):
+            raise HTTPException(403, "Workspace access required.")
+        try:
+            resolve_user_skills(principal.workspace_id, params.skills)
+        except ValueError as exc:
+            raise HTTPException(422, "Review the selected skills. One is unavailable or the selection is invalid.") from exc
     if params.images or params.image_ids:
         if not principal.has_capability(OperatorCapability.WORKSPACE_WRITE):
             raise HTTPException(403, "Workspace write access required")
@@ -593,6 +615,42 @@ def run_chat_completion(
         )
 
 
+def _chat_restricted(workspace_id: int, chat_id: int | None) -> bool:
+    """Check ownership before agent initialization, including text-only follow-ups."""
+    from app.models.database.user_settings import UserSettings
+
+    with SessionLocal() as session:
+        if chat_id is not None:
+            chat = (
+                session.query(ChatSession.user_id, ChatSession.local_only_taint)
+                .filter_by(chat_session_id=chat_id)
+                .first()
+            )
+            if chat is not None:
+                if chat.user_id not in (None, workspace_id):
+                    raise HTTPException(404, "Chat unavailable")
+                if chat.local_only_taint:
+                    return True
+        return bool(
+            session.query(UserSettings.privacy_mode).filter_by(user_id=workspace_id).scalar()
+            == "local_only"
+        )
+
+
+def _check_chat_route(restricted: bool, agent_type: AgentType, agent, vision=None) -> None:
+    from app.services.privacy_policy import is_local_loopback_endpoint
+
+    local = (
+        vision.request.route.grant is None
+        if vision is not None
+        else agent_type in _LOCAL_AGENT_TYPES
+    )
+    if restricted and not local and not is_local_loopback_endpoint(
+        getattr(agent, "base_url", "") or ""
+    ):
+        raise HTTPException(403, "This chat is local-only. Choose a local model to continue.")
+
+
 def _run_chat_completion(
     params: CompleteTextParams,
     chat_id: int | None,
@@ -600,9 +658,12 @@ def _run_chat_completion(
     *,
     operator_capabilities: frozenset[str] = frozenset(),
 ) -> AgentCompletion:
-    active_agent = agent or get_active_agent(resolve_agent_type(params.agent_type))
     workspace_id = get_default_workspace().workspace_id
+    restricted = _chat_restricted(workspace_id, chat_id)
+    agent_type = resolve_agent_type(params.agent_type)
+    active_agent = agent or get_active_agent(agent_type)
     vision = chat_vision.authorize(params, workspace_id, chat_id, active_agent)
+    _check_chat_route(restricted, agent_type, active_agent, vision)
     agentic_mode = resolved_agentic_mode(params, workspace_id)
     memory_enabled, memory_mode, folder_id = resolved_memory_settings(params, chat_id, workspace_id)
     workspace_root = resolved_workspace_root(params, chat_id, workspace_id)
@@ -615,6 +676,8 @@ def _run_chat_completion(
         folder_id=folder_id,
     )
     if not hasattr(active_agent, "stream_model_turn"):
+        if params.skills or params.run_options != RunOptions():
+            raise HTTPException(422, "Select a chat model that supports skills and run limits.")
         completion = active_agent.complete_text(
             prompt=params.prompt,
             max_tokens=params.max_tokens,
@@ -634,7 +697,13 @@ def _run_chat_completion(
         return completion_to_response(completion)
     return chat_orchestrator.complete(
         backend=active_agent,
+        local_only_taint=restricted,
+        check_access=lambda: _check_chat_route(
+            _chat_restricted(workspace_id, chat_id), agent_type, active_agent, vision
+        ),
         vision=vision,
+        run_options=params.run_options,
+        task_context=(lambda: resolve_user_skills(workspace_id, params.skills)) if params.skills else None,
         local_operator=params._local_operator,
         prompt=params.prompt,
         workspace_id=workspace_id,
@@ -690,14 +759,15 @@ def _stream_chat_events(
     operator_capabilities: frozenset[str] = frozenset(),
 ):
     try:
-        agent = get_active_agent(resolve_agent_type(params.agent_type))
+        workspace_id = get_default_workspace().workspace_id
+        restricted = _chat_restricted(workspace_id, chat_id)
+        agent_type = resolve_agent_type(params.agent_type)
+        agent = get_active_agent(agent_type)
         vision = None
         if params.images or params.image_ids:
-            vision = chat_vision.authorize(
-                params, get_default_workspace().workspace_id, chat_id, agent
-            )
+            vision = chat_vision.authorize(params, workspace_id, chat_id, agent)
+        _check_chat_route(restricted, agent_type, agent, vision)
         if hasattr(agent, "stream_model_turn"):
-            workspace_id = get_default_workspace().workspace_id
             agentic_mode = resolved_agentic_mode(params, workspace_id)
             memory_enabled, memory_mode, folder_id = resolved_memory_settings(
                 params, chat_id, workspace_id
@@ -713,7 +783,13 @@ def _stream_chat_events(
             )
             yield from chat_orchestrator.stream(
                 backend=agent,
+                local_only_taint=restricted,
+                check_access=lambda: _check_chat_route(
+                    _chat_restricted(workspace_id, chat_id), agent_type, agent, vision
+                ),
                 vision=vision,
+                run_options=params.run_options,
+                task_context=(lambda: resolve_user_skills(workspace_id, params.skills)) if params.skills else None,
                 local_operator=params._local_operator,
                 prompt=params.prompt,
                 workspace_id=workspace_id,
@@ -733,6 +809,11 @@ def _stream_chat_events(
                 yield_approval_wait=yield_approval_wait,
                 operator_capabilities=operator_capabilities,
             )
+            return
+
+        if params.skills or params.run_options != RunOptions():
+            yield ChatStreamEvent("error", {"code": "unsupported_options", "message": "Select a chat model that supports skills and run limits."})
+            yield ChatStreamEvent("done", {"run_id": None, "chat_id": chat_id})
             return
 
         # Legacy agents retain text-only behavior. Generate once and adapt the
@@ -766,6 +847,14 @@ def _stream_chat_events(
             "done",
             {"run_id": completion_object.run_id, "chat_id": completion_object.chat_id},
         )
+    except HTTPException as error:
+        yield ChatStreamEvent("error", {
+            "code": "chat_unavailable",
+            "message": error.detail if error.status_code in {403, 404} else "Check chat settings.",
+            "chat_id": chat_id,
+        })
+        yield ChatStreamEvent("done", {"run_id": None, "chat_id": chat_id})
+        return
     except Exception as error:
         logger.exception("Chat stream failed before a terminal event")
         yield ChatStreamEvent(
@@ -1104,8 +1193,13 @@ def run_routine(routine, cancellation: threading.Event | None = None) -> int | N
         raise ValueError("Routine owner is not the active workspace")
     settings = UserSettingsService.get_or_create_workspace_settings_by_id(workspace_id)
     uses_local = _effective_routine_agent_type(routine, settings) == "local"
+    check_routine_access(routine)
+    sources = prepare_routine_sources(routine, cancellation, local_execution=uses_local)
+    if sources.skip_model:
+        return None
+    check_routine_access(routine)
     with media.text_turn(uses_local):
-        return _run_routine(routine, settings, workspace_id, cancellation)
+        return _run_routine(routine, settings, workspace_id, cancellation, sources)
 
 
 def _run_routine(
@@ -1113,14 +1207,20 @@ def _run_routine(
     settings,
     workspace_id: int,
     cancellation: threading.Event | None,
+    sources: RoutineSources,
 ) -> int | None:
     agent = _resolve_routine_agent(routine, settings, workspace_id)
     if not hasattr(agent, "stream_model_turn"):
-        logger.warning(
-            "Routine %s skipped: active agent has no native tool loop",
-            routine.routine_id,
+        raise RoutineExecutionError("Select a chat model that supports routines.")
+    pins = [SkillPin(skill_id=routine.skill_id, revision=routine.skill_revision)] if routine.skill_id else []
+
+    def task_context() -> str:
+        procedure = resolve_user_skills(workspace_id, pins)
+        sources.recheck_access(
+            routine, local_execution=_effective_routine_agent_type(routine, settings) == "local"
         )
-        return None
+        return procedure + sources.context
+
     params = CompleteTextParams(
         prompt=f"[Scheduled routine #{routine.routine_id}: {routine.name}]\n\n{routine.prompt}",
         max_tokens=settings.default_max_tokens,
@@ -1128,17 +1228,34 @@ def _run_routine(
         top_p=settings.default_top_p,
         frequency_penalty=settings.default_frequency_penalty,
         presence_penalty=settings.default_presence_penalty,
-        enable_tools=True,
+        enable_tools=not sources.disable_tools,
     )
     chat_id: int | None = None
+    has_result = False
+    access = routine.access
     for event in chat_orchestrator.stream(
         backend=agent,
         prompt=params.prompt,
         workspace_id=workspace_id,
         chat_id=None,
         config=model_request_config(params),
-        system_prompt=chat_system_prompt(True, ""),
-        enable_tools=True,
+        system_prompt=chat_system_prompt(params.enable_tools, ""),
+        enable_tools=params.enable_tools,
+        routine_id=routine.routine_id,
+        local_only_taint=getattr(settings, "privacy_mode", None) == "local_only",
+        occurrence_id=routine.active_run_id,
+        task_context=task_context if pins or sources.context else None,
+        check_access=lambda: check_routine_access(routine),
+        run_options=RunOptions(
+            profile="no_tools" if sources.disable_tools else access.profile if access else "workspace",
+            allowed_accounts=(
+                [item.id for item in access.accounts]
+                if access and access.accounts is not None else None
+            ),
+            allowed_recipients=access.recipients if access else None,
+            allowed_tools=routine.allowed_tools, max_turns=routine.max_turns,
+            max_tool_calls=routine.max_tool_calls, timeout_seconds=routine.timeout_seconds,
+        ),
         agentic_mode=False,
         interactive=False,
         cancellation=cancellation,
@@ -1146,15 +1263,19 @@ def _run_routine(
         event_chat_id = _extract_event_chat_id(event)
         if event_chat_id is not None:
             chat_id = event_chat_id
+        if event.event == "final":
+            has_result = any(str(part).strip() for part in getattr(event.payload, "message", ()))
         if event.event in {"error", "cancelled"}:
             raise RoutineExecutionError(
                 _extract_event_error_message(event),
                 chat_id=chat_id,
             )
+    if sources.disable_tools and (chat_id is None or not has_result):
+        raise RoutineExecutionError("No summary was saved. The last successful version is unchanged.", chat_id=chat_id)
     return chat_id
 
 
-routine_scheduler = RoutineScheduler(run_routine)
+routine_scheduler = RoutineScheduler(run_routine, on_finalized=deliver_local)
 
 
 # App factory function
@@ -1648,6 +1769,9 @@ def create_app(
     app.include_router(memory_sync_router, prefix="/api/v1/internal/memory-sync", tags=["memory"])
     app.include_router(recall_router, prefix="/api/v1/recall", tags=["recall"])
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
+    app.include_router(activity_router, prefix="/api/v1/activity", tags=["activity"])
+    app.include_router(user_skills_router, prefix="/api/v1/skills", tags=["skills"])
+    app.include_router(public_pages_router, prefix="/api/v1/public-pages", tags=["public pages"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
     app.include_router(security_router, prefix="/api/v1/security", tags=["security"])
     from app.api.v1.endpoints.mcp_oauth import router as mcp_oauth_router

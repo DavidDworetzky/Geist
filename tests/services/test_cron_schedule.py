@@ -107,3 +107,17 @@ def test_fall_back_repeated_minute_fires_only_on_first_fold():
 def test_invalid_timezone_is_rejected():
     with pytest.raises(ValueError, match="Unknown IANA time zone"):
         validate_timezone("Mars/Olympus_Mons")
+
+
+def test_backwards_search_skips_the_second_fold_and_nonexistent_minutes():
+    from app.services.cron_schedule import last_fire_at_or_before
+
+    assert last_fire_at_or_before(
+        "30 1 * * *", datetime.datetime(2026, 11, 1, 7, 15), "America/Chicago"
+    ) == datetime.datetime(2026, 11, 1, 6, 30)
+    assert last_fire_at_or_before(
+        "30 2 * * *", datetime.datetime(2026, 3, 8, 10), "America/Chicago"
+    ) == datetime.datetime(2026, 3, 7, 8, 30)
+    assert last_fire_at_or_before(
+        "0 9 29 2 *", datetime.datetime(2028, 2, 29, 9)
+    ) == datetime.datetime(2028, 2, 29, 9)

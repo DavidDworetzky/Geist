@@ -98,6 +98,21 @@ export interface ChatImageRequest {
   image_consent: string | null;
 }
 
+export interface SkillPin {
+  skill_id: string;
+  revision: number;
+}
+
+export interface TurnOptions {
+  profile: 'workspace' | 'read_only' | 'no_tools';
+  allowed_accounts?: number[];
+  allowed_recipients?: string[];
+  allowed_tools?: string[];
+  max_turns?: number;
+  max_tool_calls?: number;
+  timeout_seconds?: number;
+}
+
 export interface CompleteTextResponse {
   image_ids?: string[];
   instructions?: UserInstruction[];

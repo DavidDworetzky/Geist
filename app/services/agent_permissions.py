@@ -79,6 +79,19 @@ def normalize_agent_permissions(raw: object) -> NormalizedPermissions:
     return normalized
 
 
+def load_execution_permissions(user_id: int) -> AgentPermissions:
+    """A queued action must fail closed if stored grants cannot be rechecked."""
+    from app.models.database.user_settings import get_user_settings
+
+    settings = get_user_settings(user_id)
+    normalized = normalize_agent_permissions(settings.agent_permissions if settings else None)
+    return AgentPermissions(
+        mode=normalized["mode"],
+        always_allow=frozenset(normalized["always_allow"]),
+        disabled_tools=frozenset(normalized.get("disabled_tools", ())),
+    )
+
+
 def load_agent_permissions(user_id: int) -> AgentPermissions:
     """Read the user's stored permissions, falling back to defaults on any error.
 
@@ -87,16 +100,7 @@ def load_agent_permissions(user_id: int) -> AgentPermissions:
     side-effecting tools, so the failure mode is never a silent auto-approve.
     """
     try:
-        from app.models.database.user_settings import get_user_settings
-
-        settings = get_user_settings(user_id)
-        raw = settings.agent_permissions if settings else {}
-        normalized = normalize_agent_permissions(raw or {})
-        return AgentPermissions(
-            mode=normalized["mode"],
-            always_allow=frozenset(normalized["always_allow"]),
-            disabled_tools=frozenset(normalized.get("disabled_tools", ())),
-        )
+        return load_execution_permissions(user_id)
     except Exception:
         logger.warning(
             "Could not load agent permissions for user %s; using defaults",

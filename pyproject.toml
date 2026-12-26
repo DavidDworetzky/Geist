@@ -35,6 +35,7 @@ dependencies = [
     "certifi==2026.10.23",
     "pypdf==7.4.2",
     "pillow==13.0.0",
+    "tzdata==2026.3 ; sys_platform == 'win32'",
 ]
 
 [project.scripts]

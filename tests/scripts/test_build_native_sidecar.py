@@ -61,6 +61,7 @@ def test_windows_recipe_is_onedir_and_includes_llama_runner(tmp_path: Path) -> N
     )
 
     assert "--onedir" in arguments
+    assert "tzdata" in _option_values(arguments, "--collect-all")
     assert _option_values(arguments, "--contents-directory") == ["_internal"]
     assert "agents.architectures.llama_server_runner" in _option_values(
         arguments, "--hidden-import"

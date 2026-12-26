@@ -23,6 +23,7 @@ from agents.models.tool_calling import (
     ModelEvent,
     ModelRequestConfig,
     ModelTurn,
+    ModelUsage,
     ToolDefinition,
 )
 
@@ -52,6 +53,7 @@ class MLXVLMBackend:
     def _stream(self, messages: list[ChatMessage]) -> Iterator[str]:
         from mlx_vlm import stream_generate
 
+        self._last_usage = ModelUsage()
         with ExitStack() as resources:
             dialogue: list[dict[str, Any]] = []
             images = []
@@ -95,6 +97,12 @@ class MLXVLMBackend:
             stops = _normalize_stops(self.stop)
             pending = ""
             for chunk in stream:
+                self._last_usage = ModelUsage.from_provider(
+                    {
+                        "prompt_tokens": getattr(chunk, "prompt_tokens", None),
+                        "generation_tokens": getattr(chunk, "generation_tokens", None),
+                    }
+                )
                 pending += chunk.text
                 stop = _first_stop_index(pending, stops)
                 if stop is not None:
@@ -121,7 +129,9 @@ class MLXVLMBackend:
             for delta in stream:
                 text.append(delta)
                 yield ModelEvent.text_delta(delta)
-        yield ModelEvent.turn_complete(ModelTurn(text="".join(text), finish_reason="stop"))
+        yield ModelEvent.turn_complete(
+            ModelTurn(text="".join(text), finish_reason="stop", usage=self._last_usage)
+        )
 
     def complete_messages(
         self,

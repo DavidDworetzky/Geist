@@ -19,12 +19,17 @@ import threading
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import yaml
 
 from app.models.database.mcp_server import McpServerModel
 from app.runtime_config import default_data_dir
+
+
+if TYPE_CHECKING:
+    from app.schemas.user_skill import SkillPin, SkillSummary
 
 
 logger = logging.getLogger(__name__)
@@ -701,6 +706,18 @@ class PluginRegistry:
             if skill.qualified_name == qualified_name:
                 return skill
         return None
+
+    def user_skills(self, workspace_id: int) -> list[SkillSummary]:
+        """Workspace discovery is explicit and never advertises private names to the model."""
+        from app.services.user_skills import list_skills
+
+        return list_skills(workspace_id)
+
+    def load_user_skills(self, workspace_id: int, pins: list[SkillPin]) -> list[str]:
+        """User selections use stable IDs. Model-supplied plugin names cannot address them."""
+        from app.services.user_skills import resolve_skills
+
+        return resolve_skills(workspace_id, pins)
 
     def enabled_mcp_server_models(self, workspace_id: int | None = None) -> list[McpServerModel]:
         """Plugin MCP servers, as models the shared MCP tool source can mount.

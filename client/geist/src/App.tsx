@@ -2,6 +2,7 @@ import React from 'react';
 import './App.css';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import AppShell from './AppShell';
+import Activity from './Activity';
 import Chat from './Chat';
 import WorkflowBuilder from './WorkflowBuilder';
 import Files from './Files';
@@ -28,6 +29,7 @@ function App() {
               <Route path="/workflows" element={<WorkflowBuilder />} />
               <Route path="/workflows/:workflowId" element={<WorkflowBuilder />} />
               <Route path="/files" element={<Files />} />
+              <Route path="/activity/:reference?" element={<Activity />} />
               <Route path="/media" element={<MediaGallery />} />
               <Route path="/models" element={<Models />} />
               <Route path="/tools" element={<Tools />} />

@@ -75,6 +75,33 @@ def send(client, ticket, chat_id=None, ids=(), temporary=False, stream=False):
     )
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("foreign", [False, True])
+def test_ineligible_chat_cannot_supply_history_to_online_model(chat, stream, foreign):
+    client, agent = chat
+    entry = update_chat_history(
+        "restricted_history", "reply", user_id=1, local_only_taint=not foreign
+    )
+    if foreign:
+        from app.models.database.geist_user import GeistUser
+
+        with SessionLocal.begin() as session:
+            session.add(GeistUser(user_id=745, workspace_key="unrelated-owner"))
+            session.flush()
+            session.get(ChatSession, entry.chat_session_id).user_id = 745
+    url = "/agent/complete_text" + ("_stream" if stream else "")
+    response = client.post(
+        f"{url}/{entry.chat_session_id}", json={"agent_type": "HTTPAGENT", "prompt": "Continue"}
+    )
+    if stream:
+        assert "chat_unavailable" in response.text
+    else:
+        assert response.status_code == (404 if foreign else 403)
+    assert "restricted_history" not in response.text
+    assert not agent.calls
+    assert preflight(client, entry.chat_session_id).status_code == (404 if foreign else 403)
+
+
 def test_explicit_id_creation_is_for_text_only(chat):
     text = update_chat_history("hello", "hi", session_id=67543, user_id=1)
     assert text.chat_session_id == 67543

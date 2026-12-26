@@ -25,6 +25,7 @@ from agents.models.tool_calling import (
     ChatMessage,
     ModelEvent,
     ModelRequestConfig,
+    ModelUsage,
     ToolDefinition,
 )
 
@@ -611,6 +612,7 @@ class MLXLMBackend:
         if tools and not self.supports_native_tool_calling:
             raise ValueError(f"Model {self.model_id} does not support native tool calling")
         payload = build_tool_payload(messages, tools)
+        self.last_stats = {}
         responses = self.stream_messages(payload.messages, payload.tools)
         if self._is_inkling2():
             stream_filter = _InklingStreamFilter() if payload.tools else None
@@ -635,6 +637,7 @@ class MLXLMBackend:
                 provider_to_internal=payload.provider_to_internal,
                 tools=payload.tools,
             )
+            turn.usage = ModelUsage.from_provider(self.last_stats)
             yield ModelEvent.turn_complete(turn)
             return
         parser = ToolResponseStream(payload.provider_to_internal, payload.tools)
@@ -646,6 +649,7 @@ class MLXLMBackend:
             tail, turn = parser.finish()
             if tail:
                 yield ModelEvent.text_delta(tail)
+            turn.usage = ModelUsage.from_provider(self.last_stats)
             yield ModelEvent.turn_complete(turn)
         finally:
             close = getattr(responses, "close", None)

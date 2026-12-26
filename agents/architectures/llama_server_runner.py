@@ -25,6 +25,7 @@ from agents.models.tool_calling import (
     ModelEvent,
     ModelRequestConfig,
     ModelTurn,
+    ModelUsage,
     ToolCall,
     ToolDefinition,
 )
@@ -294,6 +295,7 @@ class LlamaServerRunner(BaseRunner):
             "frequency_penalty": config.frequency_penalty,
             "presence_penalty": config.presence_penalty,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         if config.stop:
             payload["stop"] = config.stop
@@ -308,6 +310,7 @@ class LlamaServerRunner(BaseRunner):
         call_parts: dict[int, dict[str, str]] = {}
         finish_reason: str | None = None
         saw_done = False
+        usage = ModelUsage()
         with client.stream(
             "POST",
             f"{self.base_url}/chat/completions",
@@ -328,6 +331,8 @@ class LlamaServerRunner(BaseRunner):
                     chunk = json.loads(data)
                 except json.JSONDecodeError:
                     continue
+                if chunk.get("usage"):
+                    usage = ModelUsage.from_provider(chunk["usage"])
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
@@ -363,6 +368,7 @@ class LlamaServerRunner(BaseRunner):
                 text="".join(text_parts),
                 tool_calls=calls,
                 finish_reason=finish_reason,
+                usage=usage,
             )
         )
 

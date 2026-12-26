@@ -274,9 +274,11 @@ class GoalRuntime:
             self.checkpoint()
             return {"accepted": True, "question": self.state.waiting_question}
 
-    def finish_turn(self, transcript: list[dict[str, Any]] | None = None) -> str:
+    def finish_turn(
+        self, transcript: list[dict[str, Any]] | None = None, *, calls: int = 1
+    ) -> str:
         with self._lock:
-            self.state.turns_used += 1
+            self.state.turns_used += calls
             if self.state.goal_status == "active" and self.state.turns_used >= self.state.max_turns:
                 self.state.goal_status = "budget_limited"
             self.checkpoint(transcript)

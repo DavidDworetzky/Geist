@@ -52,6 +52,7 @@ from app.services.execution.session import DockerSessionManager
 from app.services.goal_runtime import GoalRuntimeRegistry
 from app.services.history_search_tool import history_search_definition
 from app.services.media_runtime import Prompt as MediaOptions
+from app.services.task_policy import TaskDeniedError
 
 
 logger = logging.getLogger(__name__)
@@ -374,6 +375,19 @@ class ToolRegistry:
         self._sources = [source for source in self._sources if source.name != name]
 
     def _source_definitions(self, context: ToolContext | None = None) -> dict[str, ToolDefinition]:
+        if context is not None and context.task_policy is not None:
+            policy = context.task_policy
+            names = policy.allowed_tools
+            # Discovery can open connections. Skip all sources when the task
+            # cannot use anything beyond the static registry.
+            if names is not None and not names.difference(
+                self._definitions, context.disabled_tools
+            ):
+                return {}
+            try:
+                policy.check_active(context)
+            except TaskDeniedError:
+                return {}
         merged: dict[str, ToolDefinition] = {}
         for source in self._sources:
             try:
@@ -448,6 +462,8 @@ class ToolRegistry:
         return definition
 
     def get(self, name: str, context: ToolContext | None = None) -> ToolDefinition | None:
+        if context and context.task_policy and not context.task_policy.allows_name(name):
+            return None
         definition = self._definitions.get(name)
         if definition is not None:
             return self._apply_context_overrides(definition, context)
@@ -462,7 +478,13 @@ class ToolRegistry:
         definitions = list(self._definitions.values()) + list(
             self._source_definitions(context).values()
         )
-        return [self._apply_context_overrides(definition, context) for definition in definitions]
+        return [
+            self._apply_context_overrides(definition, context)
+            for definition in definitions
+            if context is None
+            or context.task_policy is None
+            or context.task_policy.offers(definition)
+        ]
 
     def is_enabled(self, definition: ToolDefinition) -> bool:
         return definition.enabled_by_default or definition.name in self._explicitly_enabled
@@ -514,6 +536,16 @@ class ToolRegistry:
         *,
         expected_approval_fingerprint: str | None = None,
     ) -> ToolResult:
+        def task_denied() -> ToolResult:
+            return ToolResult(
+                call=call,
+                status="failed",
+                error="task_denied",
+                content="BLOCKED: Task permissions expired, changed or do not allow this action.",
+            )
+
+        if context.task_policy and not context.task_policy.allows_name(call.name):
+            return task_denied()
         definition = self.get(call.name, context)
         if definition is None:
             return ToolResult(
@@ -522,6 +554,10 @@ class ToolRegistry:
                 content=f"Unknown tool: {call.name}",
                 error="unknown_tool",
             )
+        if context.task_policy and not context.task_policy.allows_arguments(
+            definition, call.arguments
+        ):
+            return task_denied()
         if not definition.approval_exempt and definition.name in context.disabled_tools:
             return ToolResult(
                 call=call,
@@ -552,7 +588,9 @@ class ToolRegistry:
         from app.services.privacy_policy import PrivacyPolicyError, enforce_tool_privacy_policy
 
         try:
-            enforce_tool_privacy_policy(call.name, arguments=call.arguments)
+            enforce_tool_privacy_policy(
+                call.name, arguments=call.arguments, workspace_id=context.workspace_id
+            )
         except PrivacyPolicyError as error:
             return ToolResult(
                 call=call,
@@ -621,6 +659,29 @@ class ToolRegistry:
         handler = definition.handler
         assert handler is not None  # guaranteed by ToolDefinition.__post_init__
         handler_context = replace(context, current_call_id=call.id)
+        dynamic = call.name not in self._definitions
+
+        def invoke() -> ToolExecutionOutput:
+            if policy := handler_context.task_policy:
+                policy.check(handler_context, definition, call.arguments)
+                current = self.get(call.name, handler_context) if dynamic else definition
+                if current is None or not self.is_enabled(current):
+                    raise TaskDeniedError
+                if dynamic and (
+                    current.approval_fingerprint() != definition.approval_fingerprint()
+                    or current.requires_approval != definition.requires_approval
+                    or current.security_source_id != definition.security_source_id
+                    or not policy.allows_arguments(current, call.arguments)
+                ):
+                    raise TaskDeniedError
+                if current.availability and not current.availability(handler_context):
+                    raise TaskDeniedError
+                enforce_tool_privacy_policy(
+                    call.name, arguments=call.arguments, workspace_id=handler_context.workspace_id
+                )
+                policy.check_active(handler_context)
+            return handler(handler_context, arguments)
+
         with self._lifecycle_lock:
             if self._closed:
                 return ToolResult(
@@ -629,11 +690,20 @@ class ToolRegistry:
                     content="Tool execution is stopped",
                     error="tool_execution_stopped",
                 )
-            future = self._executor.submit(handler, handler_context, arguments)
+            future = self._executor.submit(invoke)
             self._pending_futures.add(future)
             future.add_done_callback(self._forget_future)
         try:
-            output = future.result(timeout=definition.timeout_seconds)
+            timeout = definition.timeout_seconds
+            if context.task_policy and context.task_policy.deadline is not None:
+                import time
+
+                timeout = max(0, min(timeout, context.task_policy.deadline - time.monotonic()))
+            output = future.result(timeout=timeout)
+        except TaskDeniedError:
+            return task_denied()
+        except PrivacyPolicyError as error:
+            return ToolResult(call=call, status="failed", content=str(error), error=error.code)
         except FutureTimeoutError:
             future.cancel()
             return ToolResult(
@@ -1039,6 +1109,7 @@ def build_default_tool_registry(
 
         routine = create_routine(
             user_id=context.workspace_id,
+            suggestion=True,
             name=arguments.name,
             prompt=arguments.prompt,
             interval_minutes=(
@@ -1054,6 +1125,7 @@ def build_default_tool_registry(
             content=json.dumps(
                 {
                     "routine_id": routine.routine_id,
+                    "approval_status": routine.approval_status,
                     "name": routine.name,
                     "interval_minutes": routine.interval_minutes,
                     "cron_expression": routine.cron_expression,
@@ -1065,7 +1137,7 @@ def build_default_tool_registry(
                 },
                 ensure_ascii=False,
             ),
-            summary=f"Created routine '{routine.name}' (#{routine.routine_id})",
+            summary=f"Suggested routine '{routine.name}' for review in Settings",
         )
 
     registry.register(
@@ -1248,12 +1320,13 @@ def build_default_tool_registry(
                 "Propose a recurring scheduled routine for the current workspace. Provide either "
                 "interval_minutes (5-10080) or cron_expression (five-field numeric cron leaving "
                 "at least 5 minutes between runs) with an IANA time zone, not both. "
-                "Requires user approval before saving."
+                "Always saved as an inactive suggestion. Review it in Settings before scheduling."
             ),
             arguments_model=RoutineCreateArguments,
             handler=routine_create,
             side_effect="external_write",
             requires_approval=True,
+            requires_per_call_approval=True,
             allows_standing_grant=False,
             enabled_by_default=False,
             source_adapter="AgentRoutine.create_routine",
@@ -1262,6 +1335,7 @@ def build_default_tool_registry(
             ),
         )
     )
+
     # Native tool execution backend (GEIST_EXEC_BACKEND). Sandboxed Docker
     # runs approval-free; local or host-mounted Docker requires approval —
     # isolation and approval are two implementations of the same safety
