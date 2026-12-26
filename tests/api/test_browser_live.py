@@ -64,7 +64,12 @@ def test_reader_with_installed_playwright(workspace_client, monkeypatch):
             assert client.delete(reader, headers=other).status_code == 404
             assert client.post(reader + "/takeover").json()["takeover"]
             tray = client.get(desktop + "/scheduler/health").json()["work"]
-            assert tray["browsers"] == {"available": True, "active": 1, "takeover": 1}
+            assert tray["browsers"] == {
+                "available": True,
+                "active": 1,
+                "unconfirmed": 0,
+                "takeover": 1,
+            }
             assert client.post(reader + "/snapshot").status_code == 409
             assert not client.post(reader + "/resume").json()["takeover"]
             assert client.post(reader + "/navigate", json={"url": origin + "/two"}).is_success

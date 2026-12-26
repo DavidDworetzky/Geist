@@ -66,7 +66,10 @@ def profile_keys() -> dict[int, str]:
         rows = db.execute(
             _profiles(root).with_only_columns(AgentProfile.owner_id, AgentProfile.profile_key)
         )
-        return {root.workspace_id: DEFAULT_WORKSPACE_KEY, **{int(owner): key for owner, key in rows}}
+        return {
+            root.workspace_id: DEFAULT_WORKSPACE_KEY,
+            **{int(owner): key for owner, key in rows},
+        }
 
 
 def available_profiles() -> list[WorkspaceModel]:

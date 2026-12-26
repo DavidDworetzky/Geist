@@ -104,9 +104,9 @@ class ConnectionRuntime:
     def counts(self, owners: tuple[int, ...]) -> dict[str, int]:
         with self._control, SessionLocal() as db:
             return {
-                "paired": db.query(ChannelPair).filter(
-                    ChannelPair.user_id.in_(owners), ChannelPair.paired_at.is_not(None)
-                ).count(),
+                "paired": db.query(ChannelPair)
+                .filter(ChannelPair.user_id.in_(owners), ChannelPair.paired_at.is_not(None))
+                .count(),
                 "inbound": sum(
                     owner in owners and not worker.stop.is_set() and worker.worker.is_alive()
                     for owner, worker in self._inbound.items()

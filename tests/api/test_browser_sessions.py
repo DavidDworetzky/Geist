@@ -550,7 +550,7 @@ def test_takeover_blocks_reads_and_approval_never_follows_a_different_session(fe
     earlier = source.definitions(ctx)[0]
     before = len(feature.connections[0].calls)
     assert client.post(url + "/takeover").json()["takeover"]
-    assert service.status() == {"active": 2, "takeover": 1, "available": True}
+    assert service.status() == {"active": 2, "unconfirmed": 0, "takeover": 1, "available": True}
     for action in ("snapshot", "navigate", "select"):
         assert client.post(url + "/" + action, json={"url": URL}).status_code == 409
     assert not source.definitions(ctx)
@@ -689,6 +689,7 @@ def test_shutdown_remembers_unconfirmed_window_after_manual_stop(feature, monkey
     assert not window.root.exists()
     assert not service.selected(1, feature.chat)
     assert not service.list_sessions(1)
+    assert service.status()["unconfirmed"] == 1
     assert service.stop_all(1, feature.chat + 1) == 0
     assert service.shutdown() == service.shutdown() == 1
 
@@ -711,9 +712,11 @@ def test_shutdown_reports_a_slow_stop_once_and_reconciles_late_confirmation(feat
             assert service.stop_all() == 1
             assert entered.wait(2)
             assert service.shutdown() == 1
+            assert service.status()["unconfirmed"] == 1
     finally:
         release.set()
     assert service.shutdown() == 0
+    assert service.status()["unconfirmed"] == 0
     assert feature.connections[0].closed
     assert [name for name, _ in feature.connections[0].calls].count("browser_close") == 1
 

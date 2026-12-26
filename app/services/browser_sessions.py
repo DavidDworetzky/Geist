@@ -108,6 +108,7 @@ class BrowserSessions:
         with self._lock:
             return {
                 "active": len(self._sessions),
+                "unconfirmed": len(self._closing),
                 "takeover": sum(s.takeover for s in self._sessions.values()),
                 "available": self.runtime() is not None,
             }
