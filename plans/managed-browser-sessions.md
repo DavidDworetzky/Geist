@@ -14,6 +14,10 @@ Expose a local reader from the existing Playwright catalogue entry. Bind every s
 4. The operator can select a session, open another page on that site, inspect the snapshot, take control, explicitly resume or stop. Invalidate existing approvals on every selection, navigation and takeover change. While paused, allow only resume or stop. A failed identity check closes the affected session.
 5. Offer only browser.snapshot in the selected chat. Require a fresh single-call approval for every read. Treat page text as untrusted and keep browser commands, scripts and navigation out of tool arguments. Close owned resources on stop, chat deletion and shutdown.
 
+## Shutdown
+
+Stopping a session revokes access before waiting for any page operation. Stop all leaves the service open for new sessions. Shutdown blocks new sessions until the next application startup. Owned windows close concurrently with one seven-second wait limit. A stop requires both a successful browser close request and confirmed MCP process exit. The registry keeps failed or still-pending stops within its eight-window capacity and reports their count to the desktop on shutdown, including earlier manual stops. Late confirmations remove the corresponding pending entries. Completed stop records retain no page or browser data.
+
 ## Verification
 
 Use synthetic MCP connections and isolated profiles to test same-origin navigation, visibility across turns, changed or stale approvals, privacy, blocked redirects, takeover, interruptions and resource cleanup. Exercise the fixed page route with a simulated Playwright page and the controls with mocked client responses. The host integration test can inject a loopback fixture and the pinned runtime before app creation.

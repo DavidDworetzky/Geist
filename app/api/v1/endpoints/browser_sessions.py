@@ -11,7 +11,6 @@ from app.models.database.agent_profile import PERSONAL, public_key
 from app.models.database.geist_user import DEFAULT_WORKSPACE_KEY, WorkspaceModel
 from app.security.operator import OperatorCapability, OperatorPrincipal, require_operator_capability
 from app.services.browser_reader import BrowserError
-from app.services.browser_runtime import trusted_runtime
 from app.services.browser_sessions import BrowserSessions, MissingSessionError
 
 
@@ -51,7 +50,7 @@ class OpenSession(Navigate):
 
 @router.get("")
 def status(owner: Owner, sessions: Sessions) -> dict:
-    runtime = trusted_runtime()
+    runtime = sessions.runtime()
     key = public_key(owner)
     return {
         "available": runtime is not None,

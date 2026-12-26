@@ -67,10 +67,14 @@ def test_native_status_is_redacted_and_queue_controls_are_scoped(workspace_clien
     for action, paused in (("pause_queue", True), ("wake", True), ("resume_queue", False)):
         result = client.post(control, json={"action": action}).json()
         assert result["work"]["queue"]["paused"] is paused
-    assert client.post(control, json={"action": "cancel_queue"}).json()["work"]["queue"]["queued"] == 0
+    assert (
+        client.post(control, json={"action": "cancel_queue"}).json()["work"]["queue"]["queued"] == 0
+    )
 
 
-def test_desktop_drain_holds_prompt_claims_before_waiting_for_routines(workspace_client, monkeypatch):
+def test_desktop_drain_holds_prompt_claims_before_waiting_for_routines(
+    workspace_client, monkeypatch
+):
     from app.models.database.chat_session import update_chat_history
 
     client = workspace_client
@@ -96,7 +100,9 @@ def test_device_api_requires_managed_operator(workspace_client, monkeypatch):
     assert workspace_client.post(DEVICE + "/shutdown").status_code == 403
 
 
-def test_desktop_shutdown_attempts_every_stop_and_reports_unknown_outcome(workspace_client, monkeypatch):
+def test_desktop_shutdown_attempts_every_stop_and_reports_unknown_outcome(
+    workspace_client, monkeypatch
+):
     from app.services.execution.processes import process_manager
 
     calls = []
@@ -109,9 +115,17 @@ def test_desktop_shutdown_attempts_every_stop_and_reports_unknown_outcome(worksp
     monkeypatch.setattr(process_manager, "shutdown", processes)
     monkeypatch.setattr(state.connections, "shutdown", lambda: calls.append("connections"))
     monkeypatch.setattr(state.session_worker, "stop", lambda: calls.append("queue"))
-    monkeypatch.setattr(state.browser_sessions, "shutdown", lambda: calls.append("browsers"))
+
+    def stop_browsers():
+        calls.append("browsers")
+        return 2
+
+    monkeypatch.setattr(state.browser_sessions, "shutdown", stop_browsers)
+    monkeypatch.setattr(state.browser_sessions, "stop_all", lambda: 2)
+    control = workspace_client.post(DEVICE + "/control", json={"action": "stop_browsers"})
+    assert control.status_code == 503
     stopped = workspace_client.post(DEVICE + "/shutdown")
-    assert stopped.json() == {"version": 1, "orphaned": 1}
+    assert stopped.json() == {"version": 1, "orphaned": 3}
     assert sorted(calls) == ["browsers", "connections", "processes", "queue"]
 
     def unconfirmed():

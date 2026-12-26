@@ -1,8 +1,10 @@
 """Tests for the minimal synchronous MCP client (stdio transport + parsing)."""
 
+import subprocess
 import sys
 import threading
 from io import StringIO
+from unittest.mock import Mock
 
 import pytest
 
@@ -110,7 +112,28 @@ def test_stdio_initialize_list_and_call():
         assert tools[0]["inputSchema"]["required"] == ["text"]
         assert connection.call_tool("echo", {"text": "hello"}) == "echo: hello"
     finally:
-        connection.close()
+        assert connection.close() is True
+    assert connection.close() is True
+
+
+@pytest.mark.parametrize("case", ["kill", "timeout", "denied", "already-exited"])
+def test_stdio_stop_waits_for_exit_before_confirming(case):
+    transport = object.__new__(_StdioTransport)
+    process = transport._process = Mock()
+    process.poll.return_value = None
+    timeout = subprocess.TimeoutExpired("fixture", 1)
+    if case in {"kill", "timeout"}:
+        process.wait.side_effect = [timeout, timeout if case == "timeout" else 1]
+    else:
+        process.terminate.side_effect = OSError
+        if case == "already-exited":
+            process.poll.side_effect = [None, 0]
+    assert transport.close() is (case in {"kill", "already-exited"})
+    if case in {"kill", "timeout"}:
+        process.kill.assert_called_once()
+        assert process.wait.call_count == 2
+    else:
+        process.kill.assert_not_called()
 
 
 def test_stdio_tool_call_sends_idempotency_metadata():
@@ -454,7 +477,7 @@ def test_http_transport_client_headers_take_precedence():
     assert "Mcp-Session-Id" not in transport._session.headers
     assert "MCP-Protocol-Version" not in transport._session.headers
     assert transport._session.headers["X-Tenant"] == "public"
-    transport.close()
+    assert transport.close() is True
 
 
 def test_http_transport_rejects_redirects():

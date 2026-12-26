@@ -81,6 +81,7 @@ class FakeConnection:
     def close(self):
         assert not self.closed
         self.closed = True
+        return True
 
 
 @pytest.fixture
@@ -129,6 +130,8 @@ def feature(runtime, workspace_client, monkeypatch):
     monkeypatch.setattr(browser_runtime, "McpConnection", connect)
     monkeypatch.setattr(browser_reader, "read_public_page", read)
     client = workspace_client
+    # Failed close fixtures must not fill another test's session limit.
+    monkeypatch.setattr(client.app.state, "browser_sessions", BrowserSessions())
     chat = update_chat_history(
         "private prompt", "response", user_id=1, memory_enabled=False
     ).chat_session_id
@@ -626,3 +629,112 @@ def test_pause_invalidates_a_read_in_flight(feature):
         assert pause.result(3)["takeover"]
         with pytest.raises(BrowserError):
             read.result(3)
+
+
+def test_shutdown_gates_opens_and_closes_in_parallel_across_restarts(feature, monkeypatch):
+    service = feature.service
+    for _ in range(3):
+        opened(feature)
+    entered = threading.Barrier(4)
+    release = threading.Event()
+    original = FakeConnection.close
+
+    def close(connection):
+        entered.wait(timeout=4)
+        assert release.wait(4)
+        return original(connection)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(FakeConnection, "close", close)
+        shutdown = pool.submit(service.shutdown)
+        try:
+            entered.wait(timeout=4)
+            assert not service.status()["available"]
+            with pytest.raises(BrowserError, match="shutting down"):
+                service.open(1, feature.chat, URL)
+            second = pool.submit(service.shutdown)
+        finally:
+            release.set()
+        assert shutdown.result(4) == second.result(4) == 0
+    assert all(window.closed and not window.root.exists() for window in feature.connections)
+    assert len(feature.reads) == 3
+    assert feature.client.get(ROOT).json()["available"] is False
+    service.startup()
+    assert feature.client.get(ROOT).json()["available"] is True
+    opened(feature)
+    assert service.stop_all() == 0
+    opened(feature)
+    assert service.shutdown() == 0
+
+
+@pytest.mark.parametrize("failure", ["command", "transport", "exception"])
+def test_shutdown_remembers_unconfirmed_window_after_manual_stop(feature, monkeypatch, failure):
+    service = feature.service
+    key = opened(feature)
+    window = feature.connections[0]
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("private trace and arbitrary page text")
+
+    if failure == "command":
+        monkeypatch.setattr(window, "call_tool", fail)
+    elif failure == "transport":
+        monkeypatch.setattr(window, "close", lambda: False)
+    else:
+        monkeypatch.setattr(window, "close", fail)
+    response = feature.client.delete(f"{ROOT}/{key}")
+    assert response.status_code == 409 and "private" not in response.text
+    if failure == "command":
+        assert window.closed
+    assert not window.root.exists()
+    assert not service.selected(1, feature.chat)
+    assert not service.list_sessions(1)
+    assert service.stop_all(1, feature.chat + 1) == 0
+    assert service.shutdown() == service.shutdown() == 1
+
+
+def test_shutdown_reports_a_slow_stop_once_and_reconciles_late_confirmation(feature, monkeypatch):
+    service = feature.service
+    opened(feature)
+    entered, release = threading.Event(), threading.Event()
+    original = FakeConnection.close
+
+    def slow(connection):
+        entered.set()
+        assert release.wait(5)
+        return original(connection)
+
+    monkeypatch.setattr(FakeConnection, "close", slow)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr("app.services.browser_sessions._STOP_TIMEOUT", 0.01)
+            assert service.stop_all() == 1
+            assert entered.wait(2)
+            assert service.shutdown() == 1
+    finally:
+        release.set()
+    assert service.shutdown() == 0
+    assert feature.connections[0].closed
+    assert [name for name, _ in feature.connections[0].calls].count("browser_close") == 1
+
+
+def test_shutdown_retries_a_worker_start_failure_without_skipping_other_windows(
+    feature, monkeypatch
+):
+    opened(feature)
+    opened(feature)
+    original = threading.Thread.start
+    failed = False
+
+    def fail_first_worker(thread):
+        nonlocal failed
+        if thread.name == "geist-browser-stop" and not failed:
+            failed = True
+            raise RuntimeError("unable to start thread")
+        original(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_first_worker)
+    assert feature.service.stop_all() == 1
+    assert [window.closed for window in feature.connections] == [False, True]
+    assert feature.service.shutdown() == 0
+    assert all(window.closed for window in feature.connections)

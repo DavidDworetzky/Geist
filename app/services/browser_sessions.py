@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,11 +18,12 @@ from app.models.database.chat_session import ChatSession
 from app.models.database.database import SessionLocal
 from app.security.operator import OperatorCapability
 from app.services.browser_reader import BrowserError, Document, NavigationPolicy
-from app.services.browser_runtime import ManagedWindow, trusted_runtime
+from app.services.browser_runtime import BrowserRuntime, ManagedWindow, trusted_runtime
 from app.services.public_pages import PageReadError, workspace_privacy
 
 
 logger = logging.getLogger(__name__)
+_STOP_TIMEOUT = 7.0
 
 
 class MissingSessionError(BrowserError):
@@ -56,20 +58,21 @@ class _Session:
     # A failed operation can dispose of its own window while still holding the lock.
     operation: threading.RLock = field(default_factory=threading.RLock)
     stopped: threading.Event = field(default_factory=threading.Event)
+    close_started: bool = False
+    finished: threading.Event = field(default_factory=threading.Event)
 
     @property
     def key(self) -> tuple[int, int]:
         return self.owner, self.chat_id
 
-    def close(self) -> None:
+    def close(self) -> bool:
         # Only touch the MCP connection this session created. Never close
         # another process by executable name, title, port or browser profile.
         with self.operation:
             try:
-                if self.window:
-                    self.window.close()
+                return self.window is None or self.window.close()
             except Exception:
-                logger.warning("A managed browser did not shut down cleanly.")
+                return False
             finally:
                 self.window = None
                 self.document = None
@@ -81,7 +84,13 @@ class BrowserSessions:
         self._headless = False
         self._lock = threading.RLock()
         self._sessions: dict[str, _Session] = {}
+        self._closing: dict[str, _Session] = {}
+        self._closed = False
         self._selected: dict[tuple[int, int], str] = {}
+
+    def startup(self) -> None:
+        with self._lock:
+            self._closed = False
 
     @classmethod
     def for_fixture(cls, origin: str, *, headless: bool = True) -> BrowserSessions:
@@ -91,12 +100,16 @@ class BrowserSessions:
         service._headless = headless
         return service
 
+    def runtime(self) -> BrowserRuntime | None:
+        with self._lock:
+            return None if self._closed else trusted_runtime()
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "active": len(self._sessions),
                 "takeover": sum(s.takeover for s in self._sessions.values()),
-                "available": trusted_runtime() is not None,
+                "available": self.runtime() is not None,
             }
 
     def _info(self, session: _Session) -> dict[str, Any]:
@@ -144,10 +157,10 @@ class BrowserSessions:
             raise BrowserError("The trusted Playwright runtime is unavailable.")
         session = _Session(owner, chat_id)
         with self._lock:
-            if (
-                len(self._sessions) >= 8
-                or sum(s.owner == owner for s in self._sessions.values()) >= 3
-            ):
+            if self._closed:
+                raise BrowserError("Browser sessions are shutting down.")
+            managed = (*self._sessions.values(), *self._closing.values())
+            if len(managed) >= 8 or sum(s.owner == owner for s in managed) >= 3:
                 raise BrowserError("Stop an existing session before opening another window.")
             self._sessions[session.id] = session
         try:
@@ -288,37 +301,85 @@ class BrowserSessions:
                 return None
             return session.id, session.revision
 
-    def _detach(self, session: _Session) -> None:
+    def _detach(self, session: _Session) -> bool:
+        """Revoke access under the registry lock before starting cleanup."""
+        if session.stopped.is_set():
+            return False
+        session.stopped.set()
+        self._sessions.pop(session.id, None)
+        self._closing[session.id] = session
+        if self._selected.get(session.key) == session.id:
+            self._selected.pop(session.key, None)
+        return True
+
+    def _close(self, session: _Session) -> None:
+        confirmed = session.close()
         with self._lock:
-            session.stopped.set()
-            self._sessions.pop(session.id, None)
-            if self._selected.get(session.key) == session.id:
-                self._selected.pop(session.key, None)
+            if confirmed:
+                self._closing.pop(session.id, None)
+            else:
+                logger.warning("A managed browser did not confirm shutdown.")
+            session.finished.set()
 
     def _discard(self, session: _Session) -> None:
-        self._detach(session)
-        session.close()
+        # Failure cleanup may already own session.operation. Never wait here
+        # for a concurrent stop that is itself waiting for that operation.
+        with self._lock:
+            if not self._detach(session):
+                return
+            session.close_started = True
+        self._close(session)
 
     def stop(self, owner: int, key: str) -> None:
         with self._lock:
             session = self._owned(owner, key)
-        self._discard(session)
+            self._detach(session)
+        if self._stop_windows([session]):
+            raise BrowserError("Could not confirm the browser stopped.")
 
-    def stop_all(self, workspace_id: int | None = None, chat_id: int | None = None) -> None:
+    def _stop_windows(self, sessions: list[_Session]) -> int:
+        # One deadline for all owned windows, including an earlier stop still
+        # waiting on a page operation. Never block interpreter exit on a closer.
+        deadline = time.monotonic() + _STOP_TIMEOUT
+        waiting = []
         with self._lock:
-            owned = [
-                session
-                for session in self._sessions.values()
-                if (workspace_id is None or session.owner == workspace_id)
-                and (chat_id is None or session.chat_id == chat_id)
-            ]
+            for session in sessions:
+                if not session.close_started:
+                    try:
+                        threading.Thread(
+                            target=self._close,
+                            args=(session,),
+                            name="geist-browser-stop",
+                            daemon=True,
+                        ).start()
+                    except RuntimeError:
+                        # Still counted, and eligible for a later shutdown retry.
+                        logger.warning("Could not start a managed browser shutdown worker.")
+                        continue
+                    session.close_started = True
+                waiting.append(session.finished)
+        for finished in waiting:
+            finished.wait(max(0, deadline - time.monotonic()))
+        with self._lock:
+            return sum(session.id in self._closing for session in sessions)
+
+    def stop_all(self, workspace_id: int | None = None, chat_id: int | None = None) -> int:
+        def matches(session: _Session) -> bool:
+            return (workspace_id is None or session.owner == workspace_id) and (
+                chat_id is None or session.chat_id == chat_id
+            )
+
+        with self._lock:
+            owned = [session for session in self._sessions.values() if matches(session)]
             for session in owned:
                 self._detach(session)
-        for session in owned:
-            session.close()
+            waiting = [session for session in self._closing.values() if matches(session)]
+        return self._stop_windows(waiting)
 
-    def shutdown(self) -> None:
-        self.stop_all()
+    def shutdown(self) -> int:
+        with self._lock:
+            self._closed = True
+        return self.stop_all()
 
 
 class _ReadSnapshot(BaseModel):

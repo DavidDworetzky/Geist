@@ -1395,6 +1395,7 @@ def create_app(
             await run_in_threadpool(app.state.recall.start)
             chat_orchestrator.registry.startup()
             process_manager.startup()
+            app.state.browser_sessions.startup()
             app.state.job_worker = start_worker()
             media.start()
             if app.state.job_worker is not None:
@@ -1409,7 +1410,8 @@ def create_app(
             await run_in_threadpool(app.state.connections.shutdown)
             await run_in_threadpool(app.state.session_worker.stop)
             await run_in_threadpool(app.state.skill_review.stop)
-            await run_in_threadpool(app.state.browser_sessions.shutdown)
+            if await run_in_threadpool(app.state.browser_sessions.shutdown):
+                logger.warning("Could not confirm shutdown of all managed browser sessions")
             try:
                 await run_in_threadpool(app.state.recall.shutdown)
             except Exception:

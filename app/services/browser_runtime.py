@@ -285,15 +285,18 @@ class ManagedWindow:
         if self._marker not in snapshot or cancellation.is_set():
             raise BrowserError("The page changed outside Geist. Open a new session.")
 
-    def close(self) -> None:
+    def close(self) -> bool:
         client, self._connection = self._connection, None
+        confirmed = True
         try:
             if client is not None:
                 try:
-                    client.call_tool("browser_close", {}, deadline=time.monotonic() + 3)
+                    client.call_tool("browser_close", {}, deadline=time.monotonic() + 2)
                 except Exception:
-                    pass
+                    confirmed = False
                 finally:
-                    client.close()
+                    transport_closed = client.close()
+                confirmed = confirmed and transport_closed
+            return confirmed
         finally:
             self._directory.cleanup()

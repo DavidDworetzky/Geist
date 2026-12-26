@@ -149,7 +149,8 @@ def control(request: Request, profiles: Profiles, command: WorkAction):
         queue.wake()
         state.routine_scheduler.wake()
     elif command.action == "stop_browsers":
-        state.browser_sessions.stop_all()
+        if state.browser_sessions.stop_all():
+            raise HTTPException(503, "Could not confirm that all managed browsers stopped.")
     else:
         for owner in profiles:
             if command.action == "cancel_queue":
@@ -176,9 +177,11 @@ async def shutdown(request: Request, profiles: Profiles):
     results = await asyncio.gather(
         *(asyncio.to_thread(stop) for stop in stops), return_exceptions=True
     )
-    processes = results[0]
-    if not isinstance(processes, dict) or any(
-        isinstance(result, BaseException) for result in results
+    processes, _, _, browser_stops = results
+    if (
+        not isinstance(processes, dict)
+        or type(browser_stops) is not int
+        or any(isinstance(result, BaseException) for result in results)
     ):
         raise HTTPException(503, "Some owned work did not confirm shutdown.")
-    return {"version": 1, "orphaned": processes["orphaned"]}
+    return {"version": 1, "orphaned": processes["orphaned"] + browser_stops}
