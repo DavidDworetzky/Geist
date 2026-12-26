@@ -320,17 +320,25 @@ const McpServersSection: React.FC = () => {
                   <a href={entry.sourceUrl} target="_blank" rel="noreferrer">
                     Source
                   </a>
-                  {configuredServer && (
-                    <span className="mcp-catalogue-configured">Configured</span>
+                  {entry.managedPath ? (
+                    <a className="button button-small" href={entry.managedPath}>
+                      Open browser sessions
+                    </a>
+                  ) : (
+                    <>
+                      {configuredServer && (
+                        <span className="mcp-catalogue-configured">Configured</span>
+                      )}
+                      <button
+                        className="button button-small"
+                        type="button"
+                        aria-label={`${configuredServer ? 'Edit' : 'Configure'} ${entry.name}`}
+                        onClick={() => openCatalogueForm(entry, configuredServer)}
+                      >
+                        {configuredServer ? 'Edit' : 'Configure'}
+                      </button>
+                    </>
                   )}
-                  <button
-                    className="button button-small"
-                    type="button"
-                    aria-label={`${configuredServer ? 'Edit' : 'Configure'} ${entry.name}`}
-                    onClick={() => openCatalogueForm(entry, configuredServer)}
-                  >
-                    {configuredServer ? 'Edit' : 'Configure'}
-                  </button>
                 </div>
               </article>
             );

@@ -92,7 +92,6 @@ class WorkAction(BaseModel):
 
 def _health(request: Request, owners: tuple[int, ...]):
     state = request.app.state
-    browsers = getattr(state, "browser_sessions", None)
     scheduler = SchedulerHealth.model_validate(state.routine_scheduler.health(owners))
     return {
         **scheduler.model_dump(mode="json"),
@@ -100,9 +99,7 @@ def _health(request: Request, owners: tuple[int, ...]):
             "profiles": len(owners),
             "queue": state.session_worker.status(owners),
             "processes": process_manager.status(),
-            "browsers": browsers.status()
-            if browsers
-            else {"active": 0, "takeover": 0, "available": False},
+            "browsers": state.browser_sessions.status(),
             "connections": state.connections.counts(owners),
         },
     }
@@ -150,9 +147,7 @@ def control(request: Request, profiles: Profiles, command: WorkAction):
         queue.wake()
         state.routine_scheduler.wake()
     elif command.action == "stop_browsers":
-        browsers = getattr(state, "browser_sessions", None)
-        if browsers:
-            browsers.stop_all()
+        state.browser_sessions.stop_all()
     else:
         for owner in profiles:
             if command.action == "cancel_queue":
@@ -170,10 +165,12 @@ async def shutdown(request: Request, profiles: Profiles):
     state = request.app.state
     state.routine_scheduler.pause()
     state.session_worker.pause()
-    browsers = getattr(state, "browser_sessions", None)
-    stops = [process_manager.shutdown, state.connections.shutdown, state.session_worker.stop]
-    if browsers:
-        stops.append(browsers.shutdown)
+    stops = [
+        process_manager.shutdown,
+        state.connections.shutdown,
+        state.session_worker.stop,
+        state.browser_sessions.shutdown,
+    ]
     results = await asyncio.gather(
         *(asyncio.to_thread(stop) for stop in stops), return_exceptions=True
     )

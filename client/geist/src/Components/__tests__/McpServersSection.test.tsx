@@ -60,6 +60,19 @@ describe('McpServersSection', () => {
     expect(await screen.findByText('No MCP servers configured yet.')).toBeInTheDocument();
   });
 
+  it('opens the managed Playwright reader without registering or installing a server', async () => {
+    global.fetch = jest.fn(() => jsonResponse([])) as any;
+    render(<McpServersSection />);
+    await screen.findByText('No MCP servers configured yet.');
+    expect(screen.getByRole('link', { name: 'Open browser sessions' }))
+      .toHaveAttribute('href', '/agents#browser');
+    expect(screen.queryByRole('button', { name: 'Configure Playwright' })).toBeNull();
+    expect(screen.getByTestId('mcp-catalogue')).not.toHaveTextContent('@playwright/mcp@latest');
+    expect(global.fetch).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      method: expect.stringMatching(/POST|PUT|PATCH|DELETE/i),
+    }));
+  });
+
   it('prefills Gmail and Proton Mail from the starter catalogue', async () => {
     global.fetch = jest.fn(() => jsonResponse([])) as any;
 

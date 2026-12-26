@@ -5,6 +5,7 @@ import { Profiles } from './Components/ProfileSwitcher';
 import ReviewPanel from './Components/ReviewPanel';
 import ConnectionsPanel from './Components/ConnectionsPanel';
 import ProjectPanel from './Components/ProjectPanel';
+import BrowserPanel from './Components/BrowserPanel';
 import ArchivePanel from './Components/ArchivePanel';
 import './Agents.css';
 
@@ -62,6 +63,7 @@ const sections = [
   { key: 'review', name: 'Independent review', component: ReviewPanel },
   { key: 'connections', name: 'Connections', component: ConnectionsPanel },
   { key: 'project', name: 'Project', component: ProjectPanel },
+  { key: 'browser', name: 'Browser', component: BrowserPanel },
   { key: 'backup', name: 'Backup and restore', component: ArchivePanel },
 ];
 

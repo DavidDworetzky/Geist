@@ -38,6 +38,7 @@ from agents.online_agent import OnlineAgent
 from agents.prompt.prompt import AGENT_PROMPTS, TOOL_USE_PROMPT
 from app.api.v1.endpoints.activity import router as activity_router
 from app.api.v1.endpoints.agent_archives import router as agent_archives_router
+from app.api.v1.endpoints.browser_sessions import router as browser_sessions_router
 from app.api.v1.endpoints.connections import problem_handler
 from app.api.v1.endpoints.connections import router as connections_router
 from app.api.v1.endpoints.desktop_work import router as desktop_work_router
@@ -106,6 +107,7 @@ from app.security.operator import (
     require_operator_capability,
 )
 from app.services import chat_vision, media
+from app.services.browser_sessions import BrowserSessions, BrowserToolSource
 from app.services.chat_orchestrator import (
     ChatOrchestrator,
     ChatStreamEvent,
@@ -197,6 +199,8 @@ default_agent_type = AgentType.LLAMA
 run_controls = RunControlRegistry()
 goal_runtime_registry = GoalRuntimeRegistry()
 _tool_registry = build_default_tool_registry(goal_runtime_registry)
+browser_sessions = BrowserSessions()
+_tool_registry.add_source(BrowserToolSource(lambda: browser_sessions))
 _tool_registry.add_source(get_mcp_tool_source())
 install_plugin_support(_tool_registry)
 chat_orchestrator = ChatOrchestrator(
@@ -1315,7 +1319,8 @@ def _review_backend(route):
         endpoint=config.endpoint, model=config.model, backup_providers=[],
         generation_config=config.generation_config,
     )
-    agent.max_retries = 1
+    if hasattr(agent, "max_retries"):
+        agent.max_retries = 1
     return agent
 
 
@@ -1404,6 +1409,7 @@ def create_app(
             await run_in_threadpool(app.state.connections.shutdown)
             await run_in_threadpool(app.state.session_worker.stop)
             await run_in_threadpool(app.state.skill_review.stop)
+            await run_in_threadpool(app.state.browser_sessions.shutdown)
             try:
                 await run_in_threadpool(app.state.recall.shutdown)
             except Exception:
@@ -1427,6 +1433,7 @@ def create_app(
     app.state.connections = ConnectionRuntime(routine_scheduler.wake)
     app.add_exception_handler(ConnectionRequestError, problem_handler)
     app.state.session_worker = SessionWorker(_run_session_prompt, run_controls.active_chat)
+    app.state.browser_sessions = browser_sessions
 
     # agent routes, for agentic flows.
     agent_router = APIRouter()
@@ -1676,6 +1683,7 @@ def create_app(
         run_controls.cancel_chat(operator.workspace_id, chat_id)
         process_manager.close_chat(operator.workspace_id, chat_id)
         chat_vision.delete_chat(operator.workspace_id, chat_id)
+        app.state.browser_sessions.stop_all(operator.workspace_id, chat_id)
         workspace_root_registry.set_workspace_root(operator.workspace_id, None, chat_id=chat_id)
         return Response(status_code=204)
 
@@ -1892,6 +1900,7 @@ def create_app(
     )
     app.include_router(connections_router, prefix="/api/v1/connections", tags=["connections"])
     app.include_router(sessions_router, prefix="/api/v1/sessions", tags=["sessions"])
+    app.include_router(browser_sessions_router, prefix="/api/v1/browser-sessions", tags=["browser"])
     app.include_router(user_skills_router, prefix="/api/v1/skills", tags=["skills"])
     app.include_router(public_pages_router, prefix="/api/v1/public-pages", tags=["public pages"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
@@ -1921,6 +1930,8 @@ def create_app(
             return JSONResponse(status_code=422, content={"detail": "Invalid connection request."})
         if request.url.path.startswith("/api/v1/sessions/"):
             return JSONResponse(status_code=422, content={"detail": "Invalid session request."})
+        if request.url.path.startswith("/api/v1/browser-sessions"):
+            return JSONResponse(status_code=422, content={"detail": "Invalid browser session request."})
         # Pydantic normally echoes invalid inputs, including malformed data URLs.
         if request.url.path.startswith(("/agent/complete_text", "/agent/vision/")) and (
             not isinstance(exc.body, dict)

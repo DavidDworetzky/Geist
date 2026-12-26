@@ -90,11 +90,10 @@ def test_desktop_shutdown_attempts_every_stop_and_reports_unknown_outcome(worksp
     monkeypatch.setattr(process_manager, "shutdown", processes)
     monkeypatch.setattr(state.connections, "shutdown", lambda: calls.append("connections"))
     monkeypatch.setattr(state.session_worker, "stop", lambda: calls.append("queue"))
-    if hasattr(state, "browser_sessions"):
-        monkeypatch.setattr(state.browser_sessions, "shutdown", lambda: None)
+    monkeypatch.setattr(state.browser_sessions, "shutdown", lambda: calls.append("browsers"))
     stopped = workspace_client.post(DEVICE + "/shutdown")
     assert stopped.json() == {"version": 1, "orphaned": 1}
-    assert sorted(calls) == ["connections", "processes", "queue"]
+    assert sorted(calls) == ["browsers", "connections", "processes", "queue"]
 
     def unconfirmed():
         raise RuntimeError("sensitive worker output")
@@ -104,7 +103,7 @@ def test_desktop_shutdown_attempts_every_stop_and_reports_unknown_outcome(worksp
         failing.setattr(process_manager, "shutdown", unconfirmed)
         failure = workspace_client.post(DEVICE + "/shutdown")
     assert failure.status_code == 503 and "sensitive" not in failure.text
-    assert sorted(calls) == ["connections", "queue"]
+    assert sorted(calls) == ["browsers", "connections", "queue"]
 
 
 def occurrence(status="succeeded", owner=1):
