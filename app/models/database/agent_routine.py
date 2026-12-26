@@ -200,6 +200,7 @@ class AgentRoutineModel:
     source_revision: int = 0
     pending_page: PendingPage | None = field(default=None, repr=False)
     pending_predecessor: PendingPredecessor | None = field(default=None, repr=False)
+    event_receipt: str | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -365,7 +366,7 @@ def _distinct_manual_scheduled_for(
         candidate = latest_run[0] + tick
     # Cron uses whole minutes. Every possible catch-up interval preserves the
     # microsecond of its original due time, including the latest missed one.
-    reserved = routine.scheduled_resume_at
+    reserved = routine.scheduled_resume_at or routine.next_run_at
     while candidate.microsecond == 0 or (
         reserved is not None and candidate.microsecond == reserved.microsecond
     ):
@@ -745,15 +746,16 @@ def next_due_at(user_id: int) -> datetime.datetime | None:
 def get_due_routines(
     now: datetime.datetime | None = None, *, limit: int = 8
 ) -> list[AgentRoutineModel]:
+    from app.services.connections.events import due_events
+
     current = _as_naive_utc(now or datetime.datetime.utcnow())
+    limit = max(1, min(limit, 64))
     with SessionLocal() as session:
         routines = (
-            _scheduled_query(session)
-            .filter(AgentRoutine.next_run_at <= current)
-            .limit(max(1, min(limit, 64)))
-            .all()
+            _scheduled_query(session).filter(AgentRoutine.next_run_at <= current).limit(limit).all()
         )
-        return [_to_model(routine) for routine in routines]
+        events = due_events(session, current, max(limit - len(routines), limit // 2))
+        return [_to_model(routine) for routine in routines[: limit - len(events)]] + events
 
 
 def _schedule_claim(routine: AgentRoutine, run: AgentRoutineRun, now: datetime.datetime) -> None:
@@ -811,9 +813,9 @@ def claim_routine_run(
     *,
     timeout_seconds: float = 3600,
 ) -> bool:
-    """Claim a matching due snapshot and spend a scheduled slot in a single transaction."""
+    """Claim the exact event or schedule snapshot and create its run atomically."""
     current = _as_naive_utc(now or datetime.datetime.utcnow())
-    if (
+    if routine.event_receipt is None and (
         routine.next_run_at is None
         or routine.next_run_at > current
         or not (routine.enabled or routine.run_once_requested)
@@ -826,10 +828,19 @@ def claim_routine_run(
             getattr(stored, field) != getattr(routine, field) for field in _CLAIM_FIELDS
         ):
             return False
+        receipt = None
+        if routine.event_receipt is not None:
+            from app.services.connections.events import claim_event
+
+            receipt = claim_event(session, stored, routine.event_receipt, current)
+            if receipt is None:
+                return False
         try:
             routine.skill_instructions = resolve_routine_skill(stored)
             validate_routine_accounts(session, stored)
         except ValueError as error:
+            if receipt is not None:
+                receipt.status = "expired"
             pause_for_review(stored, str(error))
             session.commit()
             return False
@@ -846,7 +857,10 @@ def claim_routine_run(
             skill_revision=stored.skill_revision,
             source_revision=stored.source_revision,
         )
-        if stored.run_once_requested:
+        if receipt is not None:
+            run.trigger_type = "event"
+            run.scheduled_for = _distinct_manual_scheduled_for(session, stored, current)
+        elif stored.run_once_requested:
             run.scheduled_for = _distinct_manual_scheduled_for(session, stored, stored.next_run_at)
             stored.run_once_requested = False
             stored.next_run_at = stored.scheduled_resume_at if stored.enabled else None
@@ -869,6 +883,8 @@ def claim_routine_run(
             session.flush()
             run_id = run.run_id
             run_status = run.status
+            if receipt is not None:
+                receipt.run_id = run_id
             session.commit()
         except IntegrityError:
             session.rollback()

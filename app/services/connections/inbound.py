@@ -1,0 +1,216 @@
+"""One opt-in private thread. Only previously delivered channel turns enter local context."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from datetime import datetime, timedelta
+
+from sqlalchemy.orm import Session
+
+from agents.agent_type import AgentType
+from agents.models.tool_calling import ChatMessage, ModelRequestConfig
+from app.models.database.chat_session import ChatSession, update_chat_history
+from app.models.database.connections import ChannelPair, ChannelReceipt
+from app.models.database.database import SessionLocal
+from app.services import media
+from app.services.connections.base import ConnectionRequestError, read_secret
+from app.services.connections.channel import Message
+from app.services.connections.messaging import (
+    Messaging,
+    _pair,
+    _read_batch,
+    destination,
+    fingerprint,
+    reserve,
+    sent,
+)
+from app.services.run_usage import RunMeter, save_usage
+
+
+def _context(db: Session, pair: ChannelPair) -> list[ChatMessage]:
+    if not pair.chat_id:
+        return []
+    chat = (
+        db.query(ChatSession)
+        .filter_by(
+            chat_session_id=pair.chat_id,
+            user_id=pair.user_id,
+            memory_enabled=False,
+            memory_mode="public",
+            folder_id=None,
+            local_only_taint=False,
+        )
+        .first()
+    )
+    if not chat:
+        raise ConnectionRequestError("The paired thread changed. Disconnect and pair again.")
+    # A user can also write to a chat locally. Do not disclose those extra
+    # turns, edited messages or unanswered questions to a remote participant.
+    receipts = (
+        db.query(ChannelReceipt)
+        .filter_by(pair_id=pair.pair_id, user_id=pair.user_id, direction="in", status="sent")
+        .order_by(ChannelReceipt.created_at.desc())
+        .limit(8)
+    )
+    verified = {row.receipt_id: row.turn_hash for row in receipts}
+    result: list[ChatMessage] = []
+    remaining = 8192
+    for turn in reversed(json.loads(chat.chat_history or "[]")):
+        run_id, user, answer = turn.get("run_id"), turn.get("user"), turn.get("ai")
+        if not isinstance(user, str) or not isinstance(answer, str):
+            continue
+        if verified.get(run_id) != fingerprint(user, answer):
+            continue
+        remaining -= len(user) + len(answer)
+        if remaining < 0:
+            break
+        result[0:0] = [ChatMessage("user", user), ChatMessage("assistant", answer)]
+    return result
+
+
+def _reply(owner: int, receipt: str, messages: list[ChatMessage], stop: threading.Event) -> str:
+    from app.main import get_active_agent
+    from app.models.database.geist_user import profile_scope
+
+    with profile_scope(owner), media.text_turn(True):
+        agent = get_active_agent(AgentType.LOCALAGENT)
+        if stop.is_set():
+            return ""
+        meter = RunMeter.start(receipt, owner, agent, None, None)
+        meter.begin_turn(1)
+        response = ""
+        events = agent.stream_model_turn(messages, [], ModelRequestConfig(max_tokens=768))
+        try:
+            for event in events:
+                if stop.is_set():
+                    break
+                if event.kind == "turn_complete" and event.turn:
+                    if event.turn.usage:
+                        meter.measurements.append(event.turn.usage)
+                    if not event.turn.tool_calls:
+                        response = event.turn.text.strip()
+                    break
+        finally:
+            close = getattr(events, "close", None)
+            if callable(close):
+                close()
+            outcome = "cancelled" if stop.is_set() else ("completed" if response else "failed")
+            save_usage(meter.finish(outcome))
+        return response
+
+
+class Inbound:
+    def __init__(self, messaging: Messaging, owner: int, pair_id: str) -> None:
+        self.messaging, self.owner, self.pair_id = messaging, owner, pair_id
+        self.stop = threading.Event()
+        self.worker = threading.Thread(target=self._run, daemon=True, name="geist-messages")
+        self.started = int(time.time())
+        self.error: str | None = None
+
+    def _run(self) -> None:
+        try:
+            while not self.stop.is_set():
+                self.poll_once()
+                self.stop.wait(0.3)
+        except ConnectionRequestError as exc:
+            self.error = str(exc)
+        except Exception:
+            self.error = "Messaging stopped. Check the local model and the connection."
+
+    def poll_once(self) -> None:
+        with SessionLocal() as db:
+            pair = _pair(db, self.owner, self.pair_id)
+            batch = _read_batch(self.messaging.channel, pair, wait=5)
+        for message in batch.messages:
+            if self.stop.is_set():
+                return
+            self.receive(message)
+        if not self.stop.is_set():
+            with self.messaging.lock, SessionLocal() as db:
+                pair = _pair(db, self.owner, self.pair_id)
+                # Only a new update resets the provider's inactivity window.
+                if batch.cursor != pair.cursor:
+                    pair.cursor, pair.last_poll = batch.cursor, int(time.time())
+                    db.commit()
+
+    def receive(self, message: Message) -> None:
+        now = int(time.time())
+        prompt = message.text.strip()
+        if (
+            self.stop.is_set()
+            or not prompt
+            or len(prompt) > 4096
+            or prompt.startswith("/pair")
+            or not max(self.started, now - 300) <= message.sent_at <= now + 15
+        ):
+            return
+        with self.messaging.lock, SessionLocal() as db:
+            pair = _pair(db, self.owner, self.pair_id)
+            target = destination(pair)
+            if (
+                not pair.paired_at
+                or message.destination != target
+                or message.sent_at < pair.paired_at
+            ):
+                return
+            receipt = fingerprint("in", pair.provider, pair.account, message.event_id)
+            if db.get(ChannelReceipt, receipt):
+                return
+            recent = db.query(ChannelReceipt).filter_by(pair_id=self.pair_id, direction="in")
+            if (
+                recent.filter(
+                    ChannelReceipt.created_at >= datetime.utcnow() - timedelta(minutes=1)
+                ).count()
+                >= 8
+            ):
+                raise ConnectionRequestError("Message limit reached. Resume after one minute.")
+            history = _context(db, pair)
+            chat_id = pair.chat_id
+            reserve(db, pair, receipt, "in")
+        messages = [
+            ChatMessage(
+                "system",
+                "Answer this private message directly. You have no tools or access to files, other conversations or account data.",
+            ),
+            *history,
+            ChatMessage("user", prompt),
+        ]
+        if self.stop.is_set():
+            return
+        answer = _reply(self.owner, receipt, messages, self.stop)
+        if self.stop.is_set():
+            return
+        if not answer:
+            raise ConnectionRequestError("The local model did not return a text reply.")
+        with self.messaging.lock:
+            if self.stop.is_set():
+                return
+            with SessionLocal() as db:
+                pair = _pair(db, self.owner, self.pair_id)
+                if pair.chat_id != chat_id or target != destination(pair):
+                    raise ConnectionRequestError("The destination or thread changed.")
+                _context(db, pair)
+            chat = update_chat_history(
+                prompt,
+                answer,
+                session_id=chat_id,
+                user_id=self.owner,
+                run_id=receipt,
+                memory_enabled=False,
+                status="completed",
+                require_existing=chat_id is not None,
+            )
+            with SessionLocal() as db:
+                pair = _pair(db, self.owner, self.pair_id)
+                pair.chat_id = chat.chat_session_id
+                _context(db, pair)
+                token = read_secret(pair.credential)
+                db.commit()
+            if self.stop.is_set():
+                return
+            self.messaging.channel.send(
+                token, target, answer, attachment=len(answer.encode("utf-16-le")) > 8000
+            )
+            sent(self.owner, receipt, fingerprint(prompt, answer))

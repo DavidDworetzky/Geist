@@ -76,6 +76,11 @@ def check_routine_access(routine: AgentRoutineModel) -> None:
                 raise RoutineExecutionError(
                     "This run was stopped or its approved settings changed."
                 )
+            if routine.event_receipt is not None:
+                from app.services.connections.events import event_active
+
+                if not event_active(session, stored, routine.event_receipt, routine.active_run_id):
+                    raise RoutineExecutionError("The event source was revoked or changed.")
             # A disable/re-enable cycle can restore the skill before the next
             # effect. Only a fresh claim may restore the running marker.
             if routine.skill_id and stored.last_status != "running":

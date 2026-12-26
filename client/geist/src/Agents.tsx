@@ -3,6 +3,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { currentProfile, profilesApi, switchProfile } from './agentProfiles';
 import { Profiles } from './Components/ProfileSwitcher';
 import ReviewPanel from './Components/ReviewPanel';
+import ConnectionsPanel from './Components/ConnectionsPanel';
 import './Agents.css';
 
 function ProfileManager() {
@@ -57,6 +58,7 @@ function ProfileManager() {
 const sections = [
   { key: 'profiles', name: 'Profiles', component: ProfileManager },
   { key: 'review', name: 'Independent review', component: ReviewPanel },
+  { key: 'connections', name: 'Connections', component: ConnectionsPanel },
 ];
 
 export default function Agents() {

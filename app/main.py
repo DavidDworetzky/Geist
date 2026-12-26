@@ -37,6 +37,8 @@ from agents.models.tool_calling import ChatMessage, ModelRequestConfig, ToolCont
 from agents.online_agent import OnlineAgent
 from agents.prompt.prompt import AGENT_PROMPTS, TOOL_USE_PROMPT
 from app.api.v1.endpoints.activity import router as activity_router
+from app.api.v1.endpoints.connections import problem_handler
+from app.api.v1.endpoints.connections import router as connections_router
 from app.api.v1.endpoints.files import router as files_router
 from app.api.v1.endpoints.jobs import router as jobs_router
 from app.api.v1.endpoints.mcp import router as mcp_router
@@ -107,6 +109,8 @@ from app.services.chat_orchestrator import (
     RunCapacityError,
     RunControlRegistry,
 )
+from app.services.connection_runtime import ConnectionRuntime
+from app.services.connections.base import ConnectionRequestError
 from app.services.conversation_search import resolve_citation, search_chat_messages
 from app.services.goal_runtime import DatabaseGoalStore, GoalRuntimeRegistry
 from app.services.job_queue import start_worker, stop_worker
@@ -1324,10 +1328,12 @@ def create_app(
             app.state.job_worker = start_worker()
             media.start()
             routine_scheduler.start()
+            app.state.connections.start()
             app.state.ready = True
             yield
         finally:
             app.state.ready = False
+            await run_in_threadpool(app.state.connections.shutdown)
             try:
                 await run_in_threadpool(app.state.recall.shutdown)
             except Exception:
@@ -1347,6 +1353,8 @@ def create_app(
     app.state.routine_scheduler = routine_scheduler
     app.state.reviewer = chat_orchestrator
     app.state.review_backend = _review_backend
+    app.state.connections = ConnectionRuntime(routine_scheduler.wake)
+    app.add_exception_handler(ConnectionRequestError, problem_handler)
 
     # agent routes, for agentic flows.
     agent_router = APIRouter()
@@ -1802,6 +1810,7 @@ def create_app(
     app.include_router(profiles_router, prefix="/api/v1/profiles", tags=["profiles"])
     app.include_router(reviews_router, prefix="/api/v1/reviews", tags=["reviews"])
     app.include_router(activity_router, prefix="/api/v1/activity", tags=["activity"])
+    app.include_router(connections_router, prefix="/api/v1/connections", tags=["connections"])
     app.include_router(user_skills_router, prefix="/api/v1/skills", tags=["skills"])
     app.include_router(public_pages_router, prefix="/api/v1/public-pages", tags=["public pages"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
@@ -1827,6 +1836,8 @@ def create_app(
     async def validation_error(request, exc):
         if request.url.path.startswith(("/api/v1/reviews", "/api/v1/profiles")):
             return JSONResponse(status_code=422, content={"detail": "Invalid local agent request."})
+        if request.url.path.startswith("/api/v1/connections"):
+            return JSONResponse(status_code=422, content={"detail": "Invalid connection request."})
         # Pydantic normally echoes invalid inputs, including malformed data URLs.
         if request.url.path.startswith(("/agent/complete_text", "/agent/vision/")) and (
             not isinstance(exc.body, dict)

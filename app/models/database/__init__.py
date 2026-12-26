@@ -5,6 +5,7 @@ from app.models.database.agent_profile import AgentProfile
 from app.models.database.agent_routine import AgentRoutine, AgentRoutineRun
 from app.models.database.agent_snapshot import AgentSnapshot
 from app.models.database.chat_session import ChatSession
+from app.models.database.connections import ChannelPair, ChannelReceipt, EventSource, RoutineEvent
 from app.models.database.file_upload import FileUpload
 from app.models.database.geist_user import GeistUser
 from app.models.database.job import Job

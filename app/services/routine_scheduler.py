@@ -133,6 +133,10 @@ class RoutineScheduler:
                 "last_poll_at": self._last_poll_at,
             }
 
+    def wake(self) -> None:
+        """Promptly consider a queued occurrence without overriding Pause or Drain."""
+        self._wake.set()
+
     def pause(self) -> None:
         """Serialize with claiming. Already claimed work can finish normally."""
         with self._control_lock:
