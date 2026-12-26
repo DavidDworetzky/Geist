@@ -4,6 +4,8 @@ export interface SkillSummary {
   skill_id: string;
   name: string;
   enabled: boolean;
+  pinned?: boolean;
+  archived?: boolean;
   current_revision: number;
   origin: 'chat' | 'manual' | 'import';
   created_at: string;
@@ -12,7 +14,7 @@ export interface SkillSummary {
 export interface SkillRevision {
   revision: number;
   instructions: string;
-  origin: SkillSummary['origin'] | 'edit' | 'rollback';
+  origin: SkillSummary['origin'] | 'edit' | 'rollback' | 'curation';
   restored_from: number | null;
   has_source: boolean;
   created_at: string;
@@ -48,6 +50,7 @@ export const originLabel = {
   import: 'Imported',
   edit: 'Edited',
   rollback: 'Restored',
+  curation: 'Approved correction',
 };
 
 export function pin({ skill_id, revision }: SkillPin): SkillPin {

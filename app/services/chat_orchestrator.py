@@ -34,6 +34,7 @@ from app.models.database.chat_session import get_chat_history, update_chat_histo
 from app.models.database.mcp_security_policy import McpSecurityPolicyModel
 from app.models.database.run_activity import RunUsage
 from app.schemas.run_options import RunOptions
+from app.schemas.user_skill import SkillPin
 from app.services import media, video_loras
 from app.services.agent_permissions import (
     AgentPermissions,
@@ -774,6 +775,7 @@ class ChatOrchestrator:
         run_options: RunOptions | None = None,
         routine_id: int | None = None,
         occurrence_id: int | None = None,
+        skill_pins: list[SkillPin] | None = None,
         task_context: Callable[[], str] | None = None,
         check_access: Callable[[], None] | None = None,
         parent_policy: TaskPolicy | None = None,
@@ -995,6 +997,19 @@ class ChatOrchestrator:
                 run.mark_persisted(persisted_chat_id)
                 if guard:
                     guard.finish(persisted_chat_id, status)
+                if (
+                    status == "completed"
+                    and skill_pins
+                    and persisted_chat_id is not None
+                    and memory_enabled
+                    and memory_mode == "public"
+                    and folder_id is None
+                    and not local_only_taint
+                    and vision is None
+                ):
+                    from app.services.skill_curation import record_use
+
+                    record_use(workspace_id, skill_pins, persisted_chat_id, meter.started_at)
                 if (
                     runtime is not None
                     and runtime.state.goal_id is not None

@@ -1,0 +1,21 @@
+.skill-curation :is(p, h3, h4, pre) {
+  margin: 0;
+}
+
+.skill-curation .skill-diff {
+  max-height: 35vh;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.skill-diff span {
+  display: block;
+}
+
+.skill-diff .skill-added {
+  background: color-mix(in srgb, var(--geist-color-accent) 14%, transparent);
+}
+
+.skill-diff .skill-removed {
+  background: color-mix(in srgb, var(--geist-color-danger, #b74646) 14%, transparent);
+}

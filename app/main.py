@@ -133,6 +133,7 @@ from app.services.run_inbox import deliver_local
 from app.services.run_usage import save_usage
 from app.services.session_context import allow_memory_lookup
 from app.services.session_queue import Claim, SessionWorker
+from app.services.skill_review import SkillReviewWorker
 from app.services.tool_approvals import approval_registry as tool_approval_registry
 from app.services.tool_intent_router import ToolIntentRouter
 from app.services.tool_registry import build_default_tool_registry
@@ -721,6 +722,7 @@ def _run_chat_completion(
         ),
         vision=vision,
         run_options=params.run_options,
+        skill_pins=params.skills,
         task_context=(lambda: resolve_user_skills(workspace_id, params.skills)) if params.skills else None,
         local_operator=params._local_operator,
         prompt=params.prompt,
@@ -807,6 +809,7 @@ def _stream_chat_events(
                 ),
                 vision=vision,
                 run_options=params.run_options,
+                skill_pins=params.skills,
                 task_context=(lambda: resolve_user_skills(workspace_id, params.skills)) if params.skills else None,
                 local_operator=params._local_operator,
                 prompt=params.prompt,
@@ -1262,6 +1265,7 @@ def _run_routine(
         routine_id=routine.routine_id,
         local_only_taint=getattr(settings, "privacy_mode", None) == "local_only",
         occurrence_id=routine.active_run_id,
+        skill_pins=pins,
         task_context=task_context if pins or sources.context else None,
         check_access=lambda: check_routine_access(routine),
         run_options=RunOptions(
@@ -1371,6 +1375,7 @@ def create_app(
         from app.services.recall_runtime import RecallRuntime
 
         app.state.recall = RecallRuntime(database.Engine)
+        app.state.skill_review = SkillReviewWorker(run_controls.active)
         try:
             await run_in_threadpool(app.state.recall.start)
             chat_orchestrator.registry.startup()
@@ -1381,12 +1386,14 @@ def create_app(
                 await run_in_threadpool(app.state.session_worker.start)
             routine_scheduler.start()
             app.state.connections.start()
+            app.state.skill_review.start()
             app.state.ready = True
             yield
         finally:
             app.state.ready = False
             await run_in_threadpool(app.state.connections.shutdown)
             await run_in_threadpool(app.state.session_worker.stop)
+            await run_in_threadpool(app.state.skill_review.stop)
             try:
                 await run_in_threadpool(app.state.recall.shutdown)
             except Exception:

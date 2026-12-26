@@ -242,11 +242,15 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
             "user_skill",
             "user_skill_revision",
             "user_skill_source",
+            "skill_curation_settings",
+            "skill_usage",
+            "skill_proposal",
             "run_usage",
             "routine_delivery",
             "page_version",
         }
     )
+    missing_column_gaps.difference_update({("user_skill", "pinned"), ("user_skill", "archived_at")})
     missing_column_gaps.difference_update(
         ("agent_routine", name)
         for name in (

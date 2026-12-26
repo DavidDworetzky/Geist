@@ -29,6 +29,7 @@ _PROCEDURES = {
     "user_skill": (("skill_id",), ("name",)),
     "user_skill_revision": (("skill_id", "revision"), ("instructions",)),
     "user_skill_source": (("skill_id", "revision"), ("source_ids",)),
+    "skill_proposal": (("proposal_id",), ("instructions",)),
     "page_version": (("run_id",), ("page_text", "source_url")),
 }
 
