@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Protocol, TypeVar, cast
 
+from agents.model_catalog import QWEN3_VL_MODEL
 from agents.model_load_errors import ModelMemoryError, is_mlx_memory_error
 from agents.models.llama_completion import LlamaCompletion
 from agents.models.tool_calling import (
@@ -61,6 +62,7 @@ class MLXLlamaRunner(BaseRunner):
         self.implementation: str | None = None
         self._unsupported_generation_controls_warned = False
         self.supports_native_tool_calling = False
+        self.supports_vision = False
 
     @staticmethod
     def _manual_implementation_supports(model_id: str, weights_dir: str) -> bool:
@@ -187,6 +189,25 @@ class MLXLlamaRunner(BaseRunner):
                 f"Unknown MLX implementation '{requested}'. Expected one of: {choices}."
             )
 
+        if model_id.casefold() == QWEN3_VL_MODEL.casefold():
+            from agents.architectures.llama.mlx_vlm_backend import MLXVLMBackend
+            from app.services.local_models import get_local_model_manager
+
+            if implementation == "manual" or device_config.get("weights_dir") is not None:
+                raise ValueError("MLX vision requires the managed Qwen3-VL snapshot")
+            artifact, path = get_local_model_manager().require_installed(
+                device_config.get("artifact_id") or model_id
+            )
+            if artifact.model_id != QWEN3_VL_MODEL or artifact.validation_profile != "qwen3_vl_mlx":
+                raise ValueError("Invalid MLX vision artifact")
+            self.llama = MLXVLMBackend(path)
+            self.model_id = model_id
+            self.weights_dir = str(path)
+            self.implementation = "mlx_vlm"
+            self.supports_native_tool_calling = False
+            self.supports_vision = True
+            return
+
         weights_dir = self._resolve_weights_dir(model_id, device_config)
         manual_supported = self._manual_implementation_supports(model_id, weights_dir)
         if implementation is None:
@@ -223,6 +244,7 @@ class MLXLlamaRunner(BaseRunner):
             )
 
         self.llama = backend
+        self.supports_vision = False
         self.model_id = model_id
         self.weights_dir = weights_dir
         self.implementation = implementation
@@ -245,7 +267,7 @@ class MLXLlamaRunner(BaseRunner):
         backend.max_new_tokens = generation_config.max_tokens
         backend.temperature = generation_config.temperature
         backend.top_p = generation_config.top_p
-        if self.implementation == "mlx_lm":
+        if self.implementation in {"mlx_lm", "mlx_vlm"}:
             backend.frequency_penalty = generation_config.frequency_penalty
             backend.presence_penalty = generation_config.presence_penalty
             backend.stop = generation_config.stop
@@ -297,6 +319,8 @@ class MLXLlamaRunner(BaseRunner):
         messages: list[ChatMessage],
         tools: list[ToolDefinition],
         config: ModelRequestConfig,
+        *,
+        cancellation: threading.Event | None = None,
     ) -> Iterator[ModelEvent]:
         """Stream one turn; a busy runner fails on the first advance."""
 
@@ -306,9 +330,9 @@ class MLXLlamaRunner(BaseRunner):
             source = self._stream_model_turn(messages, tools, config)
             end = object()
             try:
-                while True:
+                while cancellation is None or not cancellation.is_set():
                     event = self._on_worker(next, source, end)
-                    if event is end:
+                    if event is end or (cancellation is not None and cancellation.is_set()):
                         break
                     # One advance per consumer request: no speculative queue or
                     # whole-turn aggregation between the model and SSE.
@@ -359,6 +383,7 @@ class MLXLlamaRunner(BaseRunner):
             if callable(cleanup):
                 self._on_worker(cleanup)
             self.llama = None
+            self.supports_vision = False
             self.supports_native_tool_calling = False
             self._shutdown_worker()
         logger.info("MLX Llama runner cleaned up")

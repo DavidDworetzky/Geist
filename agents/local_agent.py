@@ -4,6 +4,7 @@ LocalAgent implementation for running local inference models.
 
 import logging
 from collections.abc import Iterator
+from threading import Event
 from typing import Any, Literal
 
 from agents.agent_context import AgentContext
@@ -298,20 +299,42 @@ class LocalAgent(BaseAgent):
             chat_id=chat_id,
         )
 
+    def vision_ready(self) -> bool:
+        """Check the loaded implementation, including the selected artifact."""
+        return getattr(self.runner, "supports_vision", False) is True
+
     def stream_model_turn(
         self,
         messages: list[ChatMessage],
         tools: list[ToolDefinition],
         config: ModelRequestConfig,
+        *,
+        cancellation: Event | None = None,
     ) -> Iterator[ModelEvent]:
         """Run a persistence-free local turn through the selected runner."""
+        if cancellation is not None and cancellation.is_set():
+            return
         if not self.runner:
             raise RuntimeError("Runner not initialized")
+        for message in messages:
+            images = message.images
+            if not images:
+                continue
+            if not self.vision_ready():
+                raise ValueError("Select an installed vision-capable chat model for screenshots")
+            if message.role != "user" or any(
+                not data.startswith(("data:image/png;base64,", "data:image/jpeg;base64,"))
+                for data in images
+            ):
+                raise ValueError("Screenshots require inline PNG or JPEG user images")
         if tools and not self.supports_native_tool_calling:
             raise ValueError(f"Runner {self.runner_type} does not support native tool calling")
         native_stream = getattr(self.runner, "stream_model_turn", None)
         if callable(native_stream):
-            yield from native_stream(messages, tools, config)
+            if cancellation is not None and self.vision_ready():
+                yield from native_stream(messages, tools, config, cancellation=cancellation)
+            else:
+                yield from native_stream(messages, tools, config)
             return
 
         generation_config = GenerationConfig(

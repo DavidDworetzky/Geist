@@ -60,6 +60,8 @@ TARGETS: dict[str, NativeTarget] = {
         excluded_modules=(
             "mlx",
             "mlx_lm",
+            "mlx_vlm",
+            "agents.architectures.llama.mlx_vlm_backend",
             "agents.architectures.mlx_llama_runner",
             "agents.architectures.llama.llama_mlx",
             "agents.architectures.llama.mlx_lm_backend",
@@ -73,6 +75,11 @@ TARGETS: dict[str, NativeTarget] = {
         executable_name="geist",
         backend="mlx",
         hidden_imports=(
+            "agents.architectures.llama.mlx_vlm_backend",
+            "transformers.models.qwen2.tokenization_qwen2",
+            "transformers.models.qwen2_vl.image_processing_pil_qwen2_vl",
+            "transformers.models.qwen3_vl.configuration_qwen3_vl",
+            "transformers.models.qwen3_vl.processing_qwen3_vl",
             "agents.architectures.mlx_llama_runner",
             "agents.architectures.llama.llama_mlx",
             "agents.architectures.llama.mlx_lm_backend",
@@ -83,7 +90,7 @@ TARGETS: dict[str, NativeTarget] = {
             "agents.architectures.llama_server_process_posix",
             "safetensors.numpy",
         ),
-        collect_all=("mlx", "mlx_lm"),
+        collect_all=("mlx", "mlx_lm", "mlx_vlm"),
         excluded_modules=(
             "agents.architectures.llama_server_process_windows",
             "agents.architectures.llama_server_runner",
@@ -104,6 +111,8 @@ TARGETS: dict[str, NativeTarget] = {
         excluded_modules=(
             "mlx",
             "mlx_lm",
+            "mlx_vlm",
+            "agents.architectures.llama.mlx_vlm_backend",
             "agents.architectures.mlx_llama_runner",
             "agents.architectures.llama.llama_mlx",
             "agents.architectures.llama.mlx_lm_backend",
@@ -137,6 +146,9 @@ PORTABLE_ADAPTER_MODULES = (
 )
 
 COMMON_HIDDEN_IMPORTS = (
+    "PIL.PngImagePlugin",
+    "PIL.JpegImagePlugin",
+    "pypdf",
     "app.models.database",
     "multipart.multipart",
     "scripts.insert_presets",
@@ -286,7 +298,7 @@ def missing_freezer_modules(
 ) -> tuple[str, ...]:
     required = ["PyInstaller"]
     if target.key == "darwin-arm64":
-        required.extend(("mlx", "mlx_lm", "transformers"))
+        required.extend(("mlx", "mlx_lm", "mlx_vlm", "transformers"))
     return tuple(module for module in required if find_spec(module) is None)
 
 

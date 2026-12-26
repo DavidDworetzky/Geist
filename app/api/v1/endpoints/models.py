@@ -21,7 +21,11 @@ from agents.architectures.registry import (
 )
 from agents.model_load_errors import ModelLoadErrorCode
 from agents.model_load_status import model_load_status_registry
-from app.services.local_models import InsufficientStorageError, get_local_model_manager
+from app.services.local_models import (
+    InsufficientStorageError,
+    get_local_model_manager,
+    vision_artifact_ready,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -66,6 +70,8 @@ class ModelsListResponse(BaseModel):
 def _model_response(model) -> ModelResponse:
     payload = model.to_dict()
     payload["local_artifacts"] = get_local_model_manager().list_artifacts(model.id)
+    if payload.get("local"):
+        payload["supports_vision"] = any(map(vision_artifact_ready, payload["local_artifacts"]))
     return ModelResponse(**payload)
 
 

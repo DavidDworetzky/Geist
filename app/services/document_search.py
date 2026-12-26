@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import func, literal, or_
-
 from app.models.database.database import SessionLocal
-from app.models.database.file_upload import FileUpload
+from app.models.database.file_upload import FileUpload, active_file_jobs, file_status
 
 
 class DocumentSearchService:
@@ -17,47 +15,32 @@ class DocumentSearchService:
         limit = max(1, min(limit, 1000))
 
         with SessionLocal() as session:
-            extracted_text_column = (
-                FileUpload.extracted_text
-                if normalized_query
-                else literal("").label("extracted_text")
-            )
-            filters = [FileUpload.user_id == user_id]
-            if normalized_query:
-                filters.append(
-                    or_(
-                        func.lower(FileUpload.filename).contains(normalized_query, autoescape=True),
-                        func.lower(FileUpload.original_filename).contains(
-                            normalized_query, autoescape=True
-                        ),
-                        func.lower(FileUpload.extracted_text).contains(
-                            normalized_query, autoescape=True
-                        ),
-                    )
-                )
-            candidate_limit = min(1000, max(100, limit * 10))
+            # SQL substring matching cannot see encrypted text. Read only
+            # this workspace's projection in batches and match after decryption.
+            jobs = active_file_jobs(session, user_id)
             files = (
                 session.query(
                     FileUpload.file_id,
                     FileUpload.filename,
                     FileUpload.original_filename,
-                    extracted_text_column,
+                    FileUpload.extracted_text,
+                    FileUpload.processing_error,
                     FileUpload.mime_type,
                     FileUpload.file_size,
                     FileUpload.upload_date,
                     FileUpload.is_processed,
                 )
-                .filter(*filters)
+                .filter(FileUpload.user_id == user_id)
                 .order_by(FileUpload.upload_date.desc())
-                .limit(candidate_limit)
-                .all()
+                .yield_per(100)
             )
 
             matches: list[dict[str, Any]] = []
             for file in files:
                 filename = file.filename or ""
                 original_filename = file.original_filename or ""
-                extracted_text = file.extracted_text or ""
+                status = file_status(file, jobs)
+                extracted_text = file.extracted_text if status == "searchable" and normalized_query else ""
                 searchable = "\n".join((filename, original_filename, extracted_text)).lower()
                 if normalized_query and normalized_query not in searchable:
                     continue
@@ -84,6 +67,8 @@ class DocumentSearchService:
                         "file_size": file.file_size,
                         "upload_date": file.upload_date.isoformat() if file.upload_date else None,
                         "is_processed": file.is_processed,
+                        "processing_status": status,
+                        "processing_error": file.processing_error if status not in ("waiting", "processing") else None,
                         "match_score": score,
                         "match_type": match_types,
                         "excerpt": DocumentSearchService._excerpt(extracted_text, normalized_query),

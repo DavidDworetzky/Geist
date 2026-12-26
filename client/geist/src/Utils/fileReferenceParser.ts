@@ -1,3 +1,4 @@
+import { isSearchable, ProcessingInfo } from '../Utils/fileStatus';
 interface FileReference {
   type: 'file';
   fileId?: number;
@@ -8,15 +9,13 @@ interface FileReference {
   resolved: boolean;
 }
 
-interface FileItem {
+interface FileItem extends ProcessingInfo {
   file_id: number;
   filename: string;
   original_filename: string;
   file_size: number;
   mime_type: string;
   upload_date: string;
-  is_processed: boolean;
-  processing_error?: string;
 }
 
 interface ParseResult {
@@ -41,14 +40,21 @@ class FileReferenceParser {
   }
 
   /**
-   * Load available files from the API
+   * Refresh composer suggestions after a file list update or retry.
    */
+  updateAvailableFiles(files: FileItem[]): void {
+    this.clearCache();
+    this.files = files.filter(isSearchable);
+  }
+
   async loadAvailableFiles(): Promise<void> {
+    this.files = [];
+    this.clearCache();
     try {
       const response = await fetch('/api/v1/files/');
       if (response.ok) {
         const data = await response.json();
-        this.files = (data.files || []).filter((f: FileItem) => f.is_processed);
+        this.updateAvailableFiles(data.files || []);
       }
     } catch (error) {
       console.error('Failed to load available files:', error);
@@ -165,24 +171,20 @@ class FileReferenceParser {
     for (const ref of references) {
       if (ref.resolved && ref.fileId) {
         try {
-          let content = this.fileContentCache.get(ref.fileId);
-
-          if (!content) {
-            const response = await fetch(`/api/v1/files/${ref.fileId}/content`);
-            if (response.ok) {
-              const data = await response.json();
-              content = data.extracted_text || '';
-              this.fileContentCache.set(ref.fileId, content || '');
-            } else {
-              content = `[Error loading file content]`;
-              this.fileContentCache.set(ref.fileId, content);
-            }
+          // Recheck content at send time. A retry may have invalidated a
+          // suggestion that was searchable when the composer opened.
+          const response = await fetch(`/api/v1/files/${ref.fileId}/content`);
+          if (!response.ok) {
+            ref.resolved = false;
+            continue;
           }
-
-          // Ensure content is defined
-          if (!content) {
-            content = '';
+          const data = await response.json();
+          if (!isSearchable(data) || !data.extracted_text?.trim()) {
+            ref.resolved = false;
+            continue;
           }
+          let content: string = data.extracted_text;
+          this.fileContentCache.set(ref.fileId, content);
 
           // Truncate content if it exceeds character limit
           if (content.length > characterLimit) {
@@ -195,13 +197,8 @@ class FileReferenceParser {
             content,
             characterLimit
           });
-        } catch (error) {
-          console.error(`Failed to load content for file ${ref.fileId}:`, error);
-          contexts.push({
-            fileId: ref.fileId,
-            filename: ref.filename || 'Unknown file',
-            content: `[Error loading file content: ${error}]`
-          });
+        } catch {
+          ref.resolved = false;
         }
       }
     }
@@ -258,7 +255,7 @@ class FileReferenceParser {
       enhancedMessage,
       references: parseResult.references,
       contexts,
-      hasUnresolvedReferences: parseResult.hasUnresolvedReferences
+      hasUnresolvedReferences: parseResult.references.some(ref => !ref.resolved)
     };
   }
 

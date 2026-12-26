@@ -9,7 +9,7 @@ from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import Session
 
 from app.models.database.database import Base, SessionLocal
-from app.models.database.encrypted_types import EncryptedString
+from app.models.database.encrypted_types import EncryptedLargeBinary, EncryptedString
 
 
 # Create logger for this module
@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 class ChatSession(Base):
     __tablename__ = "chat_session"
+    __table_args__ = {"sqlite_autoincrement": True}
     chat_session_id = Column(Integer, primary_key=True, autoincrement=True)
 
     # chat history stored as JSON string of message arrays (encrypted at rest when key is active)
@@ -32,6 +33,22 @@ class ChatSession(Base):
     memory_processed_revision = Column(Integer, nullable=False, default=0)
     memory_last_activity_at = Column(DateTime, nullable=True)
     local_only_taint = Column(Boolean, nullable=False, default=False, server_default="0")
+
+
+class ChatImage(Base):
+    __tablename__ = "chat_image"
+    image_id = Column(String(32), primary_key=True)
+    user_id = Column(Integer, ForeignKey("geist_user.user_id"), nullable=False)
+    chat_id = Column(
+        Integer,
+        ForeignKey("chat_session.chat_session_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    turn_id = Column(String(32), nullable=False)
+    media_type = Column(String(16), nullable=False)
+    content = Column(EncryptedLargeBinary(aad="chat_image.content"), nullable=False)
+    grants = Column(EncryptedString(aad="chat_image.grants"), nullable=False)
 
 
 @dataclass
@@ -135,6 +152,7 @@ def update_chat_history(
     memory_mode: str | None = None,
     folder_id: int | None = None,
     local_only_taint: bool | None = None,
+    vision: Any = None,
 ) -> ChatSession:
     """
     Method to update chat history by ID
@@ -142,8 +160,12 @@ def update_chat_history(
     """
     with SessionLocal() as session:
         chat_session = None
-        if session_id:
+        if session_id is not None:
             chat_session = lock_chat_for_append(session, session_id)
+            if chat_session is None or (
+                user_id is not None and chat_session.user_id not in (None, user_id)
+            ):
+                raise ValueError("Chat no longer available")
 
         if not session_id or not chat_session:
             from app.services.privacy_policy import get_workspace_privacy_mode
@@ -195,6 +217,9 @@ def update_chat_history(
             history_entry["status"] = status
         if orchestration:
             history_entry["orchestration"] = _serialize_chat_extension(orchestration)
+        if vision is not None:
+            session.flush()
+            vision.save(session, chat_session, history_entry)
         current_history.append(history_entry)
 
         chat_session.chat_history = json.dumps(current_history)

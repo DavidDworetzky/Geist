@@ -179,3 +179,28 @@ def test_recover_stale_running_job(sqlite_database):
     recovered = get_job(job.job_id)
     assert recovered.status == JobStatus.QUEUED.value
     assert recovered.locked_at is None
+
+
+def test_changed_workflow_fails_without_retry_or_partial_run(sqlite_database):
+    from app.models.database.geist_user import ensure_default_workspace
+    from app.models.database.workflow import Workflow, WorkflowRun, WorkflowStep
+    from app.services.job_queue import JobWorker
+
+    user_id = ensure_default_workspace().workspace_id
+    with SessionLocal() as session:
+        workflow = Workflow(
+            user_id=user_id, name="Draft", steps=[WorkflowStep(step_name="Start", step_type="trigger")]
+        )
+        session.add(workflow)
+        session.commit()
+        workflow_id = workflow.workflow_id
+    job = enqueue_job("workflow.run", {"workflow_id": workflow_id, "user_id": user_id}, user_id=user_id)
+    with SessionLocal() as session:
+        session.add(WorkflowStep(workflow_id=workflow_id, step_name="Publish", step_type="adapter"))
+        session.commit()
+    assert JobWorker().run_once()
+    failed = get_job(job.job_id)
+    assert failed.status == "failed" and failed.attempts == 1
+    assert "Publish (adapter)" in failed.error
+    with SessionLocal() as session:
+        assert session.query(WorkflowRun).count() == 0

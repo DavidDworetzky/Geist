@@ -225,6 +225,8 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
     if "media_job" in missing_tables and media_columns <= missing_column_gaps:
         missing_tables.remove("media_job")
         missing_column_gaps.difference_update(media_columns)
+    # The independent image table is created by the final additive revision.
+    missing_tables.discard("chat_image")
     routine_gap = ("agent_routine", "run_once_requested")
     missing_column_gaps.difference_update(
         {

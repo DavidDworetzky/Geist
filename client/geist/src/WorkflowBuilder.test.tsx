@@ -1,6 +1,6 @@
 import React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import WorkflowBuilder from './WorkflowBuilder';
 import { installResizeObserverMock } from './testUtils/mockResizeObserver';
 
@@ -9,7 +9,8 @@ jest.mock('reactflow', () => {
 
   return {
     __esModule: true,
-    default: ({ children }: { children: any }) => React.createElement('div', { 'data-testid': 'workflow-canvas' }, children),
+    default: ({ children, nodes, onNodeClick }: any) => React.createElement('div', { 'data-testid': 'workflow-canvas' },
+      children, nodes.map((node: any) => React.createElement('button', { key: node.id, onClick: () => onNodeClick({}, node) }, node.data.label))),
     Background: () => null,
     Controls: () => null,
     MiniMap: () => null,
@@ -28,6 +29,9 @@ jest.mock('reactflow', () => {
   };
 });
 
+const mockGetWorkflow = jest.fn();
+const mockRunWorkflow = jest.fn();
+let mockError: string | null = null;
 const mockUpdateWorkflow = jest.fn();
 
 jest.mock('./Hooks/useWorkflows', () => ({
@@ -43,8 +47,9 @@ jest.mock('./Hooks/useWorkflows', () => ({
     ],
     createWorkflow: jest.fn(),
     updateWorkflow: mockUpdateWorkflow,
-    getWorkflow: jest.fn(),
-    runWorkflow: jest.fn(),
+    getWorkflow: mockGetWorkflow,
+    runWorkflow: mockRunWorkflow,
+    error: mockError,
     runLoading: false,
     runResult: null,
     setRunResult: jest.fn(),
@@ -153,4 +158,52 @@ describe('Workflow library panel', () => {
     expect(screen.queryByRole('heading', { name: 'Workflows' })).not.toBeInTheDocument();
     expect(window.localStorage.getItem('geist.workflowLibraryState')).toBe('minimized');
   });
+});
+
+
+it('allows draft saves, blocks unavailable steps and displays server rejections after correction', async () => {
+  window.localStorage.clear();
+  const alert = jest.spyOn(window, 'alert').mockImplementation(() => {});
+  mockGetWorkflow.mockResolvedValue({
+    name: 'Draft', steps: [
+      { step_id: 1, step_name: 'Publish', step_type: 'adapter', display_y: 90 },
+      { step_id: 2, step_name: 'Collect', step_type: 'trigger', display_y: 0 },
+    ],
+  });
+  mockUpdateWorkflow.mockResolvedValue({ workflow_id: 7 });
+  const view = () => (
+    <MemoryRouter initialEntries={['/workflows/7']}>
+      <Routes><Route path="/workflows/:workflowId" element={<WorkflowBuilder />} /></Routes>
+    </MemoryRouter>
+  );
+  const { rerender } = render(view());
+  expect(await screen.findByRole('alert')).toHaveTextContent('Publish (adapter)');
+  expect(screen.getAllByRole('listitem')[0]).toHaveTextContent('Collect');
+  const run = screen.getByRole('button', { name: 'Run workflow' });
+  expect(run).toBeDisabled();
+  fireEvent.click(run);
+  expect(mockRunWorkflow).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByLabelText('Save workflow'));
+  await act(async () => {});
+  expect(mockUpdateWorkflow).toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Publish' }));
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'custom' } });
+  fireEvent.click(screen.getByText('Update'));
+  expect(run).toBeDisabled();
+  fireEvent.click(screen.getByLabelText('Save workflow'));
+  await act(async () => {});
+  expect(run).toBeEnabled();
+  fireEvent.click(run);
+  mockRunWorkflow.mockResolvedValueOnce(null);
+  fireEvent.click(within(screen.getByRole('dialog')).getByText('Run'));
+  mockError = 'Execution is unavailable for Publish (llm).';
+  rerender(view());
+  expect(screen.getByRole('alert')).toHaveTextContent('Publish (llm)');
+  expect(screen.queryByText('completed')).not.toBeInTheDocument();
+  mockError = null;
+  mockRunWorkflow.mockResolvedValueOnce({ status: 'completed' });
+  fireEvent.click(within(screen.getByRole('dialog')).getByText('Run'));
+  await act(async () => {});
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  alert.mockRestore();
 });

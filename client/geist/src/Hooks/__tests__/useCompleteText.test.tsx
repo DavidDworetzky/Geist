@@ -268,6 +268,41 @@ describe('chatStreamReducer', () => {
 });
 
 describe('useCompleteText', () => {
+  it('forwards approved images only on the requested turn and keeps just new IDs in history', async () => {
+    const attachments = {
+      image_ids: ['old'], images: ['data:image/png;base64,AA=='],
+      image_consent: 'confirmed', temporary_images: false,
+    };
+    const fetchMock = jest.fn()
+      .mockResolvedValueOnce(streamingResponse([
+        'event: final\ndata: {"message":"pictured","chat_id":7,"image_ids":["new"]}\n\n',
+      ]))
+      .mockResolvedValueOnce(streamingResponse([
+        'event: final\ndata: {"message":"text","chat_id":7}\n\n',
+      ]));
+    global.fetch = fetchMock;
+    const { result } = renderHook(() => useCompleteText());
+    await act(async () => { await result.current.completeText('Compare', 7, undefined, { attachments }); });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject(attachments);
+    expect(result.current.completedTurn?.image_ids).toEqual(['new']);
+    expect(JSON.stringify(result.current.completedTurn)).not.toContain('base64');
+    await act(async () => { await result.current.completeText('Next'); });
+    expect(fetchMock.mock.calls[1][1].body).not.toMatch(/images|image_ids|image_consent/);
+  });
+
+  it('reports rejected image requests without echoing the image payload', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: false, json: async () => ({ detail: 'Provider changed. Please confirm again.' }),
+    });
+    const { result } = renderHook(() => useCompleteText());
+    await act(async () => {
+      await result.current.completeText('Look', 1, undefined, { attachments: {
+        images: ['data:image/png;base64,AA=='], image_ids: [], image_consent: null, temporary_images: false,
+      } });
+    });
+    expect(result.current.error).toBe('Provider changed. Please confirm again.');
+  });
+
   it('preserves a structured memory failure without a duplicate inline error', async () => {
     const memoryFailure = {
       model_id: 'test/model', state: 'failed', error_code: 'unified_memory',

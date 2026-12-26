@@ -174,8 +174,9 @@ class FileStorageService:
             "upload_date": file_upload.upload_date.isoformat() if file_upload.upload_date else None,
             "user_id": file_upload.user_id,
             "is_processed": file_upload.is_processed,
-            "processing_error": file_upload.processing_error,
-            "extracted_text": file_upload.extracted_text,
+            "processing_error": file_upload.visible_error,
+            "processing_status": file_upload.processing_status,
+            "extracted_text": file_upload.searchable_text,
         }
 
     @staticmethod

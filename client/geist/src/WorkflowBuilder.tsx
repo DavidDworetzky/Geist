@@ -41,6 +41,16 @@ const WorkflowStepNode = ({ data, selected }: { data: any; selected: boolean }) 
   );
 };
 
+const toSteps = (nodes: Node[]): WorkflowStep[] => nodes.map((node: Node) => ({
+  step_name: node.data.label,
+  step_description: node.data.description,
+  step_type: node.data.stepType,
+  display_x: Math.round(node.position.x),
+  display_y: Math.round(node.position.y),
+  command_str: node.data.commandStr,
+  step_status: 'pending',
+}));
+
 const nodeTypes: NodeTypes = {
   workflowStep: WorkflowStepNode,
 };
@@ -60,7 +70,7 @@ function getInitialWorkflowPanelState(): WorkflowPanelState {
 const WorkflowBuilder: React.FC = () => {
   const { workflowId } = useParams<{ workflowId?: string }>();
   const navigate = useNavigate();
-  const { workflows, createWorkflow, updateWorkflow, getWorkflow, runWorkflow, runLoading, runResult, setRunResult } = useWorkflows();
+  const { workflows, error, createWorkflow, updateWorkflow, getWorkflow, runWorkflow, runLoading, runResult, setRunResult } = useWorkflows();
 
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
@@ -73,6 +83,15 @@ const WorkflowBuilder: React.FC = () => {
     stepType: 'custom' as WorkflowStep['step_type'],
     commandStr: '',
   });
+  const [savedSteps, setSavedSteps] = useState('');
+  const ordered = toSteps(nodes).sort((a, b) =>
+    (a.display_y! - b.display_y!) || (a.display_x! - b.display_x!)
+  );
+  const blocked = ordered.filter(step =>
+    !['trigger', 'map', 'filter', 'reduce', 'expand', 'custom'].includes(step.step_type)
+  );
+  const unsaved = savedSteps !== JSON.stringify(toSteps(nodes));
+  const canRun = ordered.length > 0 && !blocked.length && !unsaved;
   const [showRunDialog, setShowRunDialog] = useState(false);
   const [runInputData, setRunInputData] = useState('');
   const [workflowPanelState, setWorkflowPanelState] = useState<WorkflowPanelState>(getInitialWorkflowPanelState);
@@ -86,15 +105,20 @@ const WorkflowBuilder: React.FC = () => {
     hasOverflow: hasWorkflowDrawerScrollbar,
   } = useOverflowObserver<HTMLDivElement>(workflowPanelState === 'expanded');
 
-  const loadWorkflow = useCallback(async (id: number) => {
-    const workflow = await getWorkflow(id);
-    if (workflow) {
+  useEffect(() => {
+    let current = true;
+    setNodes([]);
+    setSavedSteps('');
+    setShowRunDialog(false);
+    if (!workflowId) return;
+    void getWorkflow(Number(workflowId)).then(workflow => {
+      if (!current || !workflow) return;
       setWorkflowName(workflow.name);
 
-      const loadedNodes = workflow.steps.map((step, index) => ({
+      const loadedNodes = workflow.steps.map((step) => ({
         id: `${step.step_id}`,
         type: 'workflowStep',
-        position: { x: step.display_x || 100 + index * 200, y: step.display_y || 100 },
+        position: { x: step.display_x ?? 0, y: step.display_y ?? 0 },
         data: {
           label: step.step_name,
           description: step.step_description,
@@ -104,14 +128,10 @@ const WorkflowBuilder: React.FC = () => {
       }));
 
       setNodes(loadedNodes);
-    }
-  }, [getWorkflow, setNodes]);
-
-  useEffect(() => {
-    if (workflowId) {
-      void loadWorkflow(parseInt(workflowId, 10));
-    }
-  }, [workflowId, loadWorkflow]);
+      setSavedSteps(JSON.stringify(toSteps(loadedNodes)));
+    });
+    return () => { current = false; };
+  }, [workflowId, getWorkflow, setNodes]);
 
   const onConnect = useCallback(
     (params: Connection) => {
@@ -182,15 +202,8 @@ const WorkflowBuilder: React.FC = () => {
   };
 
   const saveWorkflow = async () => {
-    const steps: WorkflowStep[] = nodes.map((node: Node) => ({
-      step_name: node.data.label,
-      step_description: node.data.description,
-      step_type: node.data.stepType,
-      display_x: Math.round(node.position.x),
-      display_y: Math.round(node.position.y),
-      command_str: node.data.commandStr,
-      step_status: 'pending',
-    }));
+    setRunResult(null);
+    const steps = toSteps(nodes);
 
     if (workflowId) {
       const update: WorkflowUpdate = {
@@ -199,6 +212,7 @@ const WorkflowBuilder: React.FC = () => {
       };
       const result = await updateWorkflow(parseInt(workflowId, 10), update);
       if (result) {
+        setSavedSteps(JSON.stringify(steps));
         alert('Workflow updated successfully.');
       }
     } else {
@@ -215,6 +229,7 @@ const WorkflowBuilder: React.FC = () => {
   };
 
   const handleRunWorkflow = async () => {
+    if (!canRun) return;
     if (!workflowId) {
       alert('Please save the workflow first.');
       return;
@@ -345,13 +360,26 @@ const WorkflowBuilder: React.FC = () => {
                   type="button"
                   aria-label="Run workflow"
                   title="Run workflow"
-                  disabled={runLoading}
+                  disabled={runLoading || !canRun}
                 >
                   <StagePanelIcon name="play" />
                   <span>{runLoading ? 'Running...' : 'Run'}</span>
                 </button>
               )}
             </div>
+          )}
+
+          {workflowPanelState === 'minimized' && ordered.length > 0 && (
+            <section className="workflow-order" aria-label="Execution order">
+              <strong>Execution order</strong> (top to bottom, then left to right). Connections are visual only.
+              <ol>{ordered.map((step, i) => <li key={i}>{step.step_name} ({step.step_type})</li>)}</ol>
+              {blocked.length > 0 ? (
+                <div role="alert">
+                  Execution is unavailable for {blocked.map(step => step.step_name + ' (' + step.step_type + ')').join(', ')}.
+                  Change or remove these steps before running.
+                </div>
+              ) : unsaved && <div>Save changes before running.</div>}
+            </section>
           )}
 
           <aside
@@ -556,6 +584,7 @@ const WorkflowBuilder: React.FC = () => {
           <div className="run-dialog-overlay" onPointerDown={acknowledgeModalBackdrop}>
             <div className="run-dialog" role="dialog" aria-modal="true" aria-labelledby="run-workflow-title">
               <h3 id="run-workflow-title">Run Workflow</h3>
+              {error && <div role="alert">{error}</div>}
               <div className="form-group">
                 <label>Input Data (JSON)</label>
                 <textarea
@@ -568,7 +597,7 @@ const WorkflowBuilder: React.FC = () => {
                 <small>Enter JSON data to pass to the workflow (optional).</small>
               </div>
               <div className="dialog-actions">
-                <button onClick={handleRunWorkflow} className="button" disabled={runLoading}>
+                <button onClick={handleRunWorkflow} className="button" disabled={runLoading || !canRun}>
                   {runLoading ? 'Running...' : 'Run'}
                 </button>
                 <button onClick={() => setShowRunDialog(false)} className="button button-secondary" disabled={runLoading}>
@@ -580,7 +609,7 @@ const WorkflowBuilder: React.FC = () => {
           document.body,
         )}
 
-        {runResult && (
+        {canRun && runResult && runResult.workflow_id === Number(workflowId) && (
           <div className="run-results">
             <h3>Workflow Execution Result</h3>
             <div className="result-item">

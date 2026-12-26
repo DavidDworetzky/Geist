@@ -93,7 +93,10 @@ def test_macos_recipe_collects_mlx_and_excludes_llama_server(tmp_path: Path) -> 
         codesign_identity="Developer ID Application: Example Company",
     )
 
-    assert set(_option_values(arguments, "--collect-all")) == {"mlx", "mlx_lm"}
+    assert set(_option_values(arguments, "--collect-all")) == {"mlx", "mlx_lm", "mlx_vlm"}
+    assert {"PIL.JpegImagePlugin", "PIL.PngImagePlugin", "pypdf"} <= set(
+        _option_values(arguments, "--hidden-import")
+    )
     assert "agents.architectures.mlx_llama_runner" in _option_values(
         arguments, "--hidden-import"
     )
@@ -137,7 +140,7 @@ def test_macos_freezer_preflight_requires_mlx_extra() -> None:
         find_spec=lambda module: object() if module in available else None,
     )
 
-    assert missing == ("mlx", "mlx_lm")
+    assert missing == ("mlx", "mlx_lm", "mlx_vlm")
     assert missing_freezer_modules(
         TARGETS["win32-x64"], find_spec=lambda _module: object()
     ) == ()

@@ -2,11 +2,13 @@ import csv
 import io
 import json
 import re
+import subprocess
+import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any
 
 import chardet
-from openpyxl import load_workbook
 
 
 class TextExtractionService:
@@ -24,11 +26,20 @@ class TextExtractionService:
             if '.' in filename:
                 file_ext = '.' + filename.rsplit('.', 1)[1].lower()
 
+            if file_ext in (".docx", ".pdf", ".xlsx"):
+                return TextExtractionService._extract_document(file_data, file_ext)
+            if file_ext in (".xls", ".doc", ".ppt", ".pptx", ".rtf", ".odt", ".ods", ".odp"):
+                return {"success": False, "error": "Unsupported format. Export to DOCX, XLSX or PDF."}
+            if mime_type == "application/pdf":
+                return TextExtractionService._extract_document(file_data, ".pdf")
+            if mime_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+                return TextExtractionService._extract_document(file_data, ".docx")
+
             # Route to appropriate extraction method
             if mime_type.startswith('text/') or file_ext in ['.txt', '.md']:
                 return TextExtractionService._extract_from_text(file_data)
             elif mime_type in ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.ms-excel'] or file_ext in ['.xlsx', '.xls']:
-                return TextExtractionService._extract_from_excel(file_data)
+                return TextExtractionService._extract_document(file_data, ".xlsx")
             elif mime_type == 'text/csv' or file_ext == '.csv':
                 return TextExtractionService._extract_from_csv(file_data)
             elif mime_type == 'application/json' or file_ext == '.json':
@@ -66,30 +77,32 @@ class TextExtractionService:
                 return {'success': False, 'error': f'Failed to decode text: {str(e)}'}
 
     @staticmethod
-    def _extract_from_excel(file_data: bytes) -> dict[str, Any]:
-        """Extract text from Excel files"""
+    def _extract_document(file_data: bytes, kind: str) -> dict[str, Any]:
+        # A separate interpreter makes the wall-clock limit enforceable even
+        # inside native decompressors. Send bytes over pipes, never temp files.
+        if len(file_data) > 50 * 1024 * 1024:
+            return {"success": False, "error": "Document exceeds 50 MB. Split it before uploading."}
+        parser = Path(__file__).with_name("document_parser.py")
+        command = (
+            [sys.executable, "--geist-document-parser", kind]
+            if getattr(sys, "frozen", False)
+            else [sys.executable, "-I", str(parser), kind]
+        )
         try:
-            workbook = load_workbook(io.BytesIO(file_data), data_only=True)
-            text_content = []
-
-            for sheet_name in workbook.sheetnames:
-                sheet = workbook[sheet_name]
-                sheet_content = [f"Sheet: {sheet_name}"]
-
-                for row in sheet.iter_rows(values_only=True):
-                    row_text = ' | '.join([str(cell) if cell is not None else '' for cell in row])
-                    if row_text.strip() and row_text != ' |  |  |  |  |  |  |  |  |  |':
-                        sheet_content.append(row_text)
-
-                if len(sheet_content) > 1:  # More than just the sheet name
-                    text_content.extend(sheet_content)
-                    text_content.append('')  # Empty line between sheets
-
-            text = '\n'.join(text_content)
-            return {'success': True, 'text': text}
-
-        except Exception as e:
-            return {'success': False, 'error': f'Excel text extraction failed: {str(e)}'}
+            result = subprocess.run(
+                command,
+                input=file_data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                check=True, timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            parsed = json.loads(result.stdout)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("success"), bool):
+                raise ValueError("Invalid document parser response")
+            return parsed
+        except subprocess.TimeoutExpired:
+            return {"success": False, "error": "Processing timed out. Try a smaller file."}
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return {"success": False, "error": "Document parser failed. Retry processing."}
 
     @staticmethod
     def _extract_from_csv(file_data: bytes) -> dict[str, Any]:
@@ -170,14 +183,8 @@ class TextExtractionService:
         if not text:
             return ""
 
-        # Remove excessive whitespace
-        text = re.sub(r'\s+', ' ', text)
-
-        # Remove excessive newlines
-        text = re.sub(r'\n\s*\n\s*\n+', '\n\n', text)
-
-        # Strip leading/trailing whitespace
-        text = text.strip()
+        # Keep PDF page breaks, including leading/trailing image-only pages.
+        text = "\f".join(re.sub(r"\s+", " ", page).strip() for page in text.split("\f"))
 
         # Limit text length to prevent database issues (e.g., 50KB)
         max_length = 50000

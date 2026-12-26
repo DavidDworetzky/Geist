@@ -200,6 +200,8 @@ def mark_job_failed(
     job_id: int,
     error: str,
     retry_backoff_seconds: int = DEFAULT_RETRY_BACKOFF_SECONDS,
+    *,
+    retryable: bool = True,
 ) -> Job | None:
     """
     Record a failed run. The job is requeued with exponential backoff until
@@ -211,7 +213,7 @@ def mark_job_failed(
             return None
         job.error = error
         job.locked_at = None
-        if job.attempts >= job.max_attempts:
+        if not retryable or job.attempts >= job.max_attempts:
             job.status = JobStatus.FAILED.value
         else:
             backoff = retry_backoff_seconds * (2 ** (job.attempts - 1))

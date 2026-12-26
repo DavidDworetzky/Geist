@@ -22,6 +22,7 @@ class AgentCompletion:
     artifacts: list[WorkArtifact] = field(default_factory=list)
     orchestration: dict[str, Any] | None = None
     instructions: list[dict[str, str]] = field(default_factory=list)
+    image_ids: list[str] = field(default_factory=list)
 
     @classmethod
     def from_completion(cls, completion: LlamaCompletion | GenericCompletion) -> "AgentCompletion":

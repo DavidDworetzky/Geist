@@ -2,10 +2,35 @@ import datetime
 from dataclasses import dataclass
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import Session, defer, relationship
 
 from app.models.database.database import Base, SessionLocal
 from app.models.database.encrypted_types import EncryptedLargeBinary, EncryptedText
+from app.models.database.job import Job, JobStatus
+
+
+def active_file_jobs(session: Session, user_id: int) -> dict[str, str]:
+    rows = session.query(Job.dedupe_key, Job.status).filter(
+        Job.user_id == user_id, Job.kind == "file.process",
+        Job.status.in_([JobStatus.QUEUED.value, JobStatus.RUNNING.value]),
+    )
+    return {key: status for key, status in rows if key}
+
+
+def file_status(file, jobs: dict[str, str]) -> str:
+    """Only completed, nonempty extractions can supply searchable content."""
+    active = jobs.get(f"file.process:{file.file_id}")
+    if active:
+        return "processing" if active == JobStatus.RUNNING.value else "waiting"
+    if file.processing_error:
+        if file.processing_error.startswith("Needs text recognition."):
+            return "needs_text_recognition"
+        if file.processing_error.startswith(("Unsupported", "Text extraction not supported")):
+            return "unsupported"
+        return "failed"
+    if not file.is_processed:
+        return "waiting"
+    return "searchable" if file.extracted_text and file.extracted_text.strip() else "failed"
 
 
 class FileUpload(Base):
@@ -48,6 +73,15 @@ class FileUploadModel:
     extracted_text: str | None = None
     is_processed: bool = False
     processing_error: str | None = None
+    processing_status: str = "waiting"
+
+    @property
+    def searchable_text(self) -> str | None:
+        return self.extracted_text if self.processing_status == "searchable" else None
+
+    @property
+    def visible_error(self) -> str | None:
+        return None if self.processing_status in ("waiting", "processing") else self.processing_error
 
 
 @dataclass
@@ -61,6 +95,7 @@ class FileUploadResponse:
     user_id: int
     is_processed: bool
     processing_error: str | None = None
+    processing_status: str = 'waiting'
 
 
 def create_file_upload(file_upload: FileUploadModel) -> FileUploadModel:
@@ -95,6 +130,7 @@ def create_file_upload(file_upload: FileUploadModel) -> FileUploadModel:
             extracted_text=db_file.extracted_text,
             is_processed=db_file.is_processed,
             processing_error=db_file.processing_error,
+            processing_status=file_status(db_file, active_file_jobs(session, db_file.user_id)),
         )
 
 
@@ -118,13 +154,19 @@ def get_file_upload_by_id(file_id: int) -> FileUploadModel | None:
             extracted_text=db_file.extracted_text,
             is_processed=db_file.is_processed,
             processing_error=db_file.processing_error,
+            processing_status=file_status(db_file, active_file_jobs(session, db_file.user_id)),
         )
 
 
 def get_files_by_user(user_id: int, skip: int = 0, limit: int = 100) -> list[FileUploadResponse]:
     """Get files uploaded by a specific user"""
     with SessionLocal() as session:
-        files = session.query(FileUpload).filter_by(user_id=user_id).offset(skip).limit(limit).all()
+        jobs = active_file_jobs(session, user_id)
+        files = (
+            session.query(FileUpload).options(defer(FileUpload.file_data))
+            .filter_by(user_id=user_id).order_by(FileUpload.file_id.desc())
+            .offset(skip).limit(limit).all()
+        )
 
         return [
             FileUploadResponse(
@@ -137,6 +179,7 @@ def get_files_by_user(user_id: int, skip: int = 0, limit: int = 100) -> list[Fil
                 user_id=f.user_id,
                 is_processed=f.is_processed,
                 processing_error=f.processing_error,
+                processing_status=file_status(f, jobs),
             )
             for f in files
         ]
@@ -162,6 +205,7 @@ def get_file_by_hash(file_hash: str, user_id: int) -> FileUploadModel | None:
             extracted_text=db_file.extracted_text,
             is_processed=db_file.is_processed,
             processing_error=db_file.processing_error,
+            processing_status=file_status(db_file, active_file_jobs(session, db_file.user_id)),
         )
 
 
@@ -185,6 +229,6 @@ def update_file_processing_status(
         db_file = session.query(FileUpload).filter_by(file_id=file_id).first()
         if db_file:
             db_file.extracted_text = extracted_text
-            db_file.is_processed = True
+            db_file.is_processed = extracted_text is not None or processing_error is not None
             db_file.processing_error = processing_error
             session.commit()

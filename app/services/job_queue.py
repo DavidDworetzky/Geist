@@ -27,6 +27,7 @@ from app.models.database.job import (
     mark_job_succeeded,
     recover_stale_jobs,
 )
+from app.services.workflow_execution import UnsupportedWorkflowError
 
 
 logger = logging.getLogger(__name__)
@@ -131,7 +132,10 @@ class JobWorker:
             result = handler(job.to_dict()["payload"])
         except Exception as e:
             logger.exception(f"Job {job_id} ({kind}) failed on attempt {job.attempts}")
-            mark_job_failed(job_id, str(e), retry_backoff_seconds=self.retry_backoff_seconds)
+            mark_job_failed(
+                job_id, str(e), retry_backoff_seconds=self.retry_backoff_seconds,
+                retryable=not isinstance(e, UnsupportedWorkflowError),
+            )
             return True
 
         mark_job_succeeded(job_id, result)
@@ -270,7 +274,7 @@ def _run_workflow_job(payload: dict[str, Any]) -> dict[str, Any]:
             .first()
         )
         if workflow is None:
-            raise ValueError(f"Workflow {workflow_id} not found for user {user_id}")
+            raise UnsupportedWorkflowError(f"Workflow {workflow_id} not found for user {user_id}")
         session.expunge_all()
 
     run = WorkflowExecutor().execute_workflow(
@@ -306,7 +310,9 @@ def _run_file_processing_job(payload: dict[str, Any]) -> dict[str, Any]:
 _file_enqueue_lock = threading.Lock()
 
 
-def enqueue_file_processing(file_id: int, user_id: int) -> Job:
+def enqueue_file_processing(
+    file_id: int, user_id: int, *, reprocess: bool = False, force: bool = False
+) -> Job:
     """Reuse queued/running extraction on the single-process local server."""
     from app.models.database.database import SessionLocal
     from app.models.database.job import JobStatus
@@ -329,7 +335,7 @@ def enqueue_file_processing(file_id: int, user_id: int) -> Job:
                 return existing
         return enqueue(
             "file.process",
-            payload={"file_id": file_id, "user_id": user_id},
+            payload={"file_id": file_id, "user_id": user_id, "reprocess": reprocess, "force": force},
             user_id=user_id,
             max_attempts=1,
             dedupe_key=key,

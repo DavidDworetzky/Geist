@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 
 export interface WorkflowStep {
@@ -110,7 +110,7 @@ const useWorkflows = () => {
         }
     };
 
-    const getWorkflow = async (workflowId: number): Promise<Workflow | null> => {
+    const getWorkflow = useCallback(async (workflowId: number): Promise<Workflow | null> => {
         setLoading(true);
         setError(null);
         try {
@@ -123,7 +123,7 @@ const useWorkflows = () => {
         } finally {
             setLoading(false);
         }
-    };
+    }, []);
 
     const runWorkflow = async (workflowId: number, inputData?: any): Promise<WorkflowRunResult | null> => {
         setRunLoading(true);
@@ -134,7 +134,8 @@ const useWorkflows = () => {
             setRunResult(response.data);
             return response.data;
         } catch (err) {
-            setError('Failed to run workflow');
+            const detail = axios.isAxiosError(err) ? err.response?.data?.detail : null;
+            setError(typeof detail === 'string' ? detail : 'Failed to run workflow');
             console.error('Error running workflow:', err);
             return null;
         } finally {

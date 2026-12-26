@@ -107,6 +107,8 @@ class ChatMessage:
     tool_call_id: str | None = None
     name: str | None = None
     preserve_content: bool = False
+    # Only on a transient provider-bound copy. Never accept or export via transcript JSON.
+    images: tuple[str, ...] = field(default_factory=tuple, repr=False, compare=False)
     reasoning_details: list[dict[str, Any]] = field(default_factory=list, repr=False)
     reasoning_model: str | None = None
     reasoning_endpoint: str | None = None
@@ -150,6 +152,11 @@ class ChatMessage:
         reasoning_endpoint: str | None = None,
     ) -> dict[str, Any]:
         value: dict[str, Any] = {"role": self.role, "content": self.content}
+        if self.role == "user" and self.images:
+            value["content"] = [
+                {"type": "text", "text": self.content or ""},
+                *({"type": "image_url", "image_url": {"url": url}} for url in self.images),
+            ]
         if self.tool_calls:
             value["tool_calls"] = [
                 call.to_openai((tool_name_map or {}).get(call.name)) for call in self.tool_calls

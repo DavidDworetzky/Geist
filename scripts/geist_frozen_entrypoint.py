@@ -1,7 +1,14 @@
 """Minimal PyInstaller entry point for the Geist CLI."""
 
-from app.cli import main
+import sys
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if len(sys.argv) == 3 and sys.argv[1] == "--geist-document-parser":
+        from app.services.document_parser import main as parse_document
+
+        parse_document(sys.argv[2])
+    else:
+        from app.cli import main
+
+        raise SystemExit(main())
