@@ -15,10 +15,12 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from pydantic import ValidationError
+from sqlalchemy.orm import Session
 
 from agents.models.tool_calling import ModelRequestConfig, ToolContext, tool_requires_approval
 from app.models.database.chat_session import ChatSession, update_chat_history
 from app.models.database.database import SessionLocal
+from app.models.database.session_control import SessionControl
 from app.models.user_settings import AgentConfigRequest, AgentFactoryConfig
 from app.schemas.review import (
     ReviewedFinding,
@@ -68,10 +70,18 @@ def _key(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:32]
 
 
-def _visible_sources(chat: ChatSession) -> list[ReviewSource]:
+def _visible_sources(db: Session, chat: ChatSession) -> list[ReviewSource]:
     sources = []
     turns = conversation_history(chat)
+    excluded = set(
+        db.query(SessionControl.excluded)
+        .filter_by(user_id=chat.user_id, chat_id=chat.chat_session_id)
+        .scalar()
+        or []
+    )
     for i, item in enumerate(turns[-40:], start=max(1, len(turns) - 39)):
+        if i in excluded:
+            continue
         if not isinstance(item, dict) or item.get("status", "completed") != "completed":
             continue
         for role, label in (("user", "You"), ("ai", "Assistant")):
@@ -156,7 +166,7 @@ def review_options(parent: ChatOrchestrator, owner: int, chat_id: int) -> Review
         chat = db.query(ChatSession).filter_by(user_id=owner, chat_session_id=chat_id).one_or_none()
         if chat is None:
             raise HTTPException(404, "Chat unavailable.")
-        sources = _visible_sources(chat)
+        sources = _visible_sources(db, chat)
         routes = _routes(owner, chat)
     root, _ = workspace_root_registry.resolve_workspace_root(owner, chat_id)
     permissions = parent.permissions_loader(owner)
@@ -271,7 +281,7 @@ class Review:
             )
             if chat is None or self.route not in _routes(self.owner, chat):
                 raise PermissionError("Review route unavailable")
-            current = {item.key for item in _visible_sources(chat)}
+            current = {item.key for item in _visible_sources(db, chat)}
             if not set(self.request.sources) <= current:
                 raise PermissionError("Review context unavailable")
         if self.request.root:
@@ -291,9 +301,15 @@ class Review:
             self._recheck()
             with media.text_turn(local):
                 backend = self.load_model(self.route)
-                if cancellation.is_set() or time.monotonic() >= deadline:
-                    raise TimeoutError
-                return self._read(question, cancellation, deadline, backend)
+                try:
+                    if cancellation.is_set() or time.monotonic() >= deadline:
+                        raise TimeoutError
+                    return self._read(question, cancellation, deadline, backend)
+                finally:
+                    if not local:
+                        close = getattr(getattr(backend, "client", None), "close", None)
+                        if callable(close):
+                            close()
         finally:
             if local:
                 _LOCAL_REVIEW.release()

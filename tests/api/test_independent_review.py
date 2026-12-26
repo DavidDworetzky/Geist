@@ -191,6 +191,31 @@ def test_parent_stop_ends_children_and_queued_questions_never_start(review):
     assert len(get_chat_history(chat_id)) == 1
 
 
+def test_excluding_a_turn_invalidates_its_review_before_dispatch(review):
+    from app.models.database.session_control import SessionControl
+
+    client, endpoint, payload, options, model, chat_id = review
+    with SessionLocal.begin() as db:
+        db.add(SessionControl(user_id=1, chat_id=chat_id, excluded=[1]))
+    assert client.get(endpoint).json()["sources"] == []
+    online = next(item["key"] for item in options["routes"] if item["mode"] == "online")
+    response = client.post(endpoint, json={**payload, "route": online, "confirm_online": True})
+    assert response.status_code == 409
+    assert not model.messages
+
+
+def test_review_rejects_a_changed_local_agent(monkeypatch):
+    from types import SimpleNamespace
+
+    from app import main
+
+    backend = SimpleNamespace(model_id="active")
+    monkeypatch.setattr(main, "get_active_agent", lambda _: backend)
+    assert main._review_backend(SimpleNamespace(mode="local", model="active")) is backend
+    with pytest.raises(ValueError, match="changed"):
+        main._review_backend(SimpleNamespace(mode="local", model="stale"))
+
+
 def test_stale_context_and_profile_and_online_consent(review):
     client, endpoint, payload, options, model, chat_id = review
     key = client.post("/api/v1/profiles/", json={"name": "Team"}).json()["key"]

@@ -254,6 +254,7 @@ def _claim(is_active: Callable[[int, int], bool]) -> Claim | None:
                 _session_items(db, owner, chat_id)
                 .filter(QueuedTurn.status.in_(OPEN))
                 .order_by(QueuedTurn.position)
+                .with_for_update()
                 .all()
             )
             item = _ready(rows, now)
@@ -276,6 +277,7 @@ def _finish(claim: Claim, outcome: str, run_id: str | None) -> None:
         item = (
             _session_items(db, claim.owner, claim.chat_id)
             .filter_by(item_id=claim.item_id, status="running")
+            .with_for_update()
             .first()
         )
         if not item:

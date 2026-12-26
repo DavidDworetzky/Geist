@@ -110,6 +110,12 @@ def test_catalog_is_bounded_and_limited_to_approved_snapshots(catalog):
     for index in range(2, 9):
         assert lookup(f"fixture.item_{index}").succeeded
     assert len(discovery.offered(include_history=True)) == len(first) + 4
+    disabled.update({SEARCH, SCHEMA})
+    assert discovery.resolve(SEARCH) is None and discovery.resolve(SCHEMA) is None
+    assert discovery.lookup(ToolCall.create(SEARCH, {"query": "*"})).error == "tool_unavailable"
+    assert lookup("fixture.item_2").error == "tool_unavailable"
+    assert not {SEARCH, SCHEMA} & {t.name for t in discovery.offered(include_history=True)}
+    disabled.difference_update({SEARCH, SCHEMA})
     assert not source.calls
     source.removed.add(8)
     assert discovery.resolve("fixture.item_8") is None

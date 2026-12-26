@@ -780,6 +780,7 @@ class ChatOrchestrator:
         check_access: Callable[[], None] | None = None,
         parent_policy: TaskPolicy | None = None,
         queued_text: bool = False,
+        direct_chat: bool = False,
     ) -> Iterator[ChatStreamEvent]:
         if vision is not None:
             enable_tools = agentic_mode = enable_intent_router = False
@@ -810,9 +811,12 @@ class ChatOrchestrator:
                     raise
                 logger.warning("Could not hydrate chat %s: %s", chat_id, error)
         run = conversation.begin_run(prompt)
+        # A synchronous chat cannot wait for an approval dialog, but it still needs the
+        # same interruption record and project checks as a streamed user turn.
+        user_turn = (interactive or direct_chat) and routine_id is None and not queued_text
         guard = (
             InterruptionGuard(workspace_id, chat_id, run.run_id)
-            if self.session_controls and interactive and not queued_text
+            if self.session_controls and user_turn
             else None
         )
         user_id = workspace_id
@@ -1104,7 +1108,7 @@ class ChatOrchestrator:
                 yield ChatStreamEvent("cancelled", cancelled_payload())
                 return
             authorize()
-            if interactive and memory_enabled and routine_id is None and vision is None:
+            if user_turn and memory_enabled and vision is None:
                 project_turn = begin_project_turn(
                     context, prompt,
                     editing=catalog_enabled and enable_tools and not policy.read_only,
@@ -1786,7 +1790,8 @@ class ChatOrchestrator:
                                 call,
                                 replace(context, invocation_approval=invocation_approval),
                                 expected_approval_fingerprint=(
-                                    fingerprint if discovery is not None else expected_fingerprint
+                                    expected_fingerprint if expected_fingerprint is not None
+                                    else fingerprint if discovery is not None else None
                                 ),
                             )
                     if cancellation.is_set():

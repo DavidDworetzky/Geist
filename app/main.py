@@ -716,6 +716,7 @@ def _run_chat_completion(
         )
         return completion_to_response(completion)
     return chat_orchestrator.complete(
+        direct_chat=True,
         backend=active_agent,
         local_only_taint=restricted,
         check_access=lambda: _check_chat_route(
@@ -1300,17 +1301,22 @@ def _run_routine(
 
 def _review_backend(route):
     if route.mode == "local":
-        return get_active_agent(AgentType.LOCALAGENT)
+        local = get_active_agent(AgentType.LOCALAGENT)
+        if getattr(local, "model_id", None) != route.model:
+            raise ValueError("Selected review model has changed")
+        return local
     settings = UserSettingsService.get_default_workspace_settings()
     config = AgentFactoryConfig.from_user_settings(settings, AgentConfigRequest(agent_type="online"))
     if settings.default_online_provider != route.provider or config.model != route.model:
         raise ValueError("Selected review model has changed")
     # The operator confirmed exactly one provider. Never redirect selected excerpts to a backup.
-    return AgentFactory.create_agent(
+    agent = AgentFactory.create_agent(
         agent_type="online", agent_context=get_default_agent_context(),
         endpoint=config.endpoint, model=config.model, backup_providers=[],
         generation_config=config.generation_config,
     )
+    agent.max_retries = 1
+    return agent
 
 
 def _run_owned_routine(routine, cancellation: threading.Event | None = None) -> int | None:
@@ -1335,6 +1341,9 @@ def _run_session_prompt(claim: Claim, cancellation: threading.Event):
             # This agent is owned by this turn. Never reroute saved prompts.
             if hasattr(agent, "backup_providers"):
                 agent.backup_providers = []
+            # Only the queue owns retries. Each new claim rechecks the destination and expiry.
+            if hasattr(agent, "max_retries"):
+                agent.max_retries = 1
 
         def authorize() -> None:
             claim.authorize()

@@ -135,11 +135,15 @@ class DeferredCatalog:
             self._context, disabled_tools=self._context.disabled_tools | permissions.disabled_tools
         )
         current = self._registry.definitions_for_context(context)
-        return {
+        inspected = {
             tool.name: tool
             for tool in current
             if tool.name in self._identities and self._identities[tool.name] == _identity(tool)
         }
+        for name, tool in _METADATA.items():
+            if name not in context.disabled_tools and policy.offers(tool):
+                inspected[name] = tool
+        return inspected
 
     def offered(self, *, include_history: bool) -> list[ToolDefinition]:
         current = self._current()
@@ -152,11 +156,9 @@ class DeferredCatalog:
         selected = [
             current[name] for name in self._selected if name in current and name not in CORE
         ]
-        return [*core, *_METADATA.values(), *selected]
+        return [*core, *selected]
 
     def resolve(self, name: str) -> ToolDefinition | None:
-        if name in _METADATA:
-            return _METADATA[name]
         return self._current().get(name)
 
     def is_lookup(self, name: str) -> bool:
@@ -165,6 +167,10 @@ class DeferredCatalog:
     def lookup(self, call: ToolCall) -> ToolResult:
         try:
             current = self._current()
+            if call.name not in current or call.name not in _METADATA:
+                return ToolResult(
+                    call, "failed", "No matching available tool.", error="tool_unavailable"
+                )
             deferred = {
                 name: tool
                 for name, tool in current.items()

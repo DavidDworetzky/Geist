@@ -285,7 +285,10 @@ class ActionArgs(BaseModel):
 
 
 @pytest.mark.parametrize("during", [True, False])
-def test_interrupted_action_blocks_goal_resume_and_never_replays(workspace_client, during):
+@pytest.mark.parametrize("interactive", [True, False])
+def test_interrupted_action_blocks_goal_resume_and_never_replays(
+    workspace_client, during, interactive
+):
     client = workspace_client
     chat_id = saved()
     executions = []
@@ -323,6 +326,8 @@ def test_interrupted_action_blocks_goal_resume_and_never_replays(workspace_clien
                 config=ModelRequestConfig(),
                 system_prompt=None,
                 agentic_mode=True,
+                interactive=interactive,
+                direct_chat=not interactive,
             )
         )
 
@@ -555,6 +560,7 @@ def test_online_background_turn_never_uses_backups_or_tools(workspace_client, mo
     chat_id = saved()
     backend = Backend("reply")
     backend.backup_providers = [{"base_url": "https://invalid.example"}]
+    backend.max_retries = 3
     main.UserSettingsService.get_or_create_workspace_settings_by_id(1)
     with SessionLocal() as db:
         db.query(UserSettings).filter_by(user_id=1).update({"default_agent_type": "online"})
@@ -567,6 +573,7 @@ def test_online_background_turn_never_uses_backups_or_tools(workspace_client, mo
     worker = client.app.state.session_worker
     assert worker.run_due_once()
     assert not backend.backup_providers and not backend.requests[0][1]
+    assert backend.max_retries == 1
     assert state(client, chat_id)["items"][0]["id"] == key
     assert state(client, chat_id)["items"][0]["status"] == "completed"
 

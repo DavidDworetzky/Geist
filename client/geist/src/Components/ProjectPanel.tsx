@@ -137,7 +137,7 @@ function Checkpoints({ project, url, perform }: Controls) {
   };
   return <>
     <h3>Working file checkpoints</h3>
-    <p>Before a tool-enabled chat turn, save local copies of these Git-tracked UTF-8 files. Restore changes made by file tools and foreground terminal calls. Background jobs are outside this coverage.</p>
+    <p>Before a tool-enabled chat turn, save local copies of these Git-tracked UTF-8 files. Restore applies to verified file tool edits. Terminal commands, background jobs and other changes may appear as conflicts.</p>
     <p>Choose up to 16 files, 128 KiB each and 1 MiB total. Hidden, ignored, linked and credential-like files are excluded. Leave out anything confidential.</p>
     <label>Relative paths, one per line
       <textarea rows={4} placeholder={'src/app.py\nREADME.md'} value={files} onChange={event => setFiles(event.target.value)} />
