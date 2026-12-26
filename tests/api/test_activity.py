@@ -223,7 +223,9 @@ def test_local_usage_reconciles_and_marks_incomplete_groups(workspace_client):
     (group,) = client.get(url + "&routine_id=5").json()["groups"]
     assert group["runs"] == 2 and group["day"] == "2026-12-02"
     assert group["input_tokens"] == 90 and group["output_tokens"] == 15
-    assert group["cost_microusd"] is None and group["cost_microusd_known"] == 1
+    assert group["cost_microusd"] is None
+    assert all(not key.endswith("_known") for row in data["groups"] for key in row)
+    assert {row["cost_microusd"] for row in data["groups"]} == {None, 10}
     assert group["duration_ms"] == 600 and group["turns"] == 3
     assert client.get(url + "&limit=1").json()["next"] == 1
     assert client.get(ROOT + "/usage?start=2026-01-01&end=2025-01-01").status_code == 422

@@ -637,10 +637,14 @@ def test_cancel_active_records_once_even_when_provider_exits_immediately(monkeyp
         scheduler.stop(timeout=2)
 
 
-def test_task_deadline_is_tighter_than_global_and_late_success_cannot_replace_it(monkeypatch):
+@pytest.mark.parametrize("during_finish", [False, True])
+def test_task_deadline_is_tighter_than_global_and_late_success_cannot_replace_it(
+    monkeypatch, during_finish
+):
     release = threading.Event()
     outcomes = []
     callbacks = []
+    linked = []
     item = _routine()
     item.active_run_id = 39
     item.timeout_seconds = 0.025
@@ -651,9 +655,17 @@ def test_task_deadline_is_tighter_than_global_and_late_success_cannot_replace_it
 
     def finish(routine, status, error, *, chat_id):
         outcomes.append((status, error, chat_id))
+        if during_finish:
+            release.set()
+            scheduler._active_run.join(timeout=2)
+            assert not scheduler._active_run.is_alive()
         return True
 
     monkeypatch.setattr("app.services.routine_scheduler.finish_routine_run", finish)
+    monkeypatch.setattr(
+        "app.services.routine_scheduler.attach_interrupted_chat",
+        lambda routine, chat_id: linked.append((routine.active_run_id, chat_id)),
+    )
     scheduler = RoutineScheduler(
         runner=worker,
         run_timeout_seconds=60,
@@ -663,13 +675,15 @@ def test_task_deadline_is_tighter_than_global_and_late_success_cannot_replace_it
     )
     try:
         assert scheduler.run_due_once() == 0
-        assert scheduler.blocked and not scheduler.drain(timeout=0)
+        assert scheduler.blocked is not during_finish
+        assert scheduler.drain(timeout=0) is during_finish
         assert outcomes[0][0] == "timed_out" and "already" in outcomes[0][1]
         assert outcomes[0][2] is None and callbacks == [39]
     finally:
         release.set()
         assert scheduler.drain(timeout=2)
     assert not scheduler.blocked and len(outcomes) == 1 and callbacks == [39]
+    assert linked == [(39, 17)]
 
 
 def test_revocation_after_claim_does_not_start_runner(monkeypatch):

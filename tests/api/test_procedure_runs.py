@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -66,6 +67,40 @@ def scheduler(clock):
         due_loader=lambda: get_due_routines(clock[0]),
         routine_claimer=lambda row: claim_routine_run(row, clock[0]),
     )
+
+
+def test_cancelled_run_links_partial_chat_after_delivery(workspace_client, model):
+    clock = [datetime.utcnow()]
+    routine = create_routine(
+        1, "Slow run", "Check progress", 5, now=clock[0], agent_type="local", allowed_tools=[]
+    )
+    clock[0] += timedelta(minutes=5)
+    worker = scheduler(clock)
+    release = threading.Event()
+
+    def interrupt(messages, tools, config):
+        yield ModelEvent.text_delta("Partial answer")
+        assert worker.cancel_active()
+        assert release.wait(timeout=5)
+        yield ModelEvent.turn_complete(ModelTurn(text="Ignored completion"))
+
+    model.stream_model_turn = interrupt
+    try:
+        assert worker.run_due_once() == 0 and worker.blocked
+        (before,) = workspace_client.get(ROOT + "/inbox").json()["items"]
+        assert before["status"] == "cancelled" and before["chat_id"] is None
+    finally:
+        release.set()
+        assert worker.drain(timeout=5)
+    (after,) = workspace_client.get(ROOT + "/inbox").json()["items"]
+    assert after["chat_id"] is not None
+    assert after == {**before, "chat_id": after["chat_id"]}
+    item = workspace_client.get(ROOT + "/inbox/" + after["reference"]).json()
+    assert item["output"] is None and item["kind"] == "failure"
+    assert get_routine(routine.routine_id).last_status == "cancelled"
+    with SessionLocal() as db:
+        (turn,) = json.loads(db.get(ChatSession, after["chat_id"]).chat_history)
+        assert turn["status"] == "cancelled" and turn["ai"] == "Partial answer"
 
 
 def test_selected_turn_to_skill_to_two_distinct_receipts(workspace_client, model):

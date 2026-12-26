@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PIL import Image
 
+from agents.architectures.llama.mlx_vlm_backend import MLXVLMBackend
 from agents.architectures.llama_server_process import LlamaServerConnection
 from agents.architectures.llama_server_runner import LlamaServerRunner
 from agents.architectures.mlx_llama_runner import MLXLlamaRunner
@@ -19,7 +20,7 @@ from agents.architectures.registry import get_model_by_id
 from agents.factory import AgentFactory
 from agents.local_agent import LocalAgent
 from agents.model_catalog import QWEN3_VL_MODEL
-from agents.models.tool_calling import ChatMessage, ModelRequestConfig
+from agents.models.tool_calling import ChatMessage, ModelRequestConfig, ModelUsage
 from app.api.v1.endpoints import models
 from app.services import local_models
 
@@ -187,6 +188,36 @@ def test_llama_vision_sends_inline_images_to_private_server_only(tmp_path):
         ]
         runner.cleanup()
         assert not agent.vision_ready()
+
+
+def test_mlx_vlm_accounts_for_each_turn_once_even_with_interleaved_streams(monkeypatch):
+    backend = MLXVLMBackend.__new__(MLXVLMBackend)
+    backend.model = object()
+    backend.processor = MagicMock()
+    backend.processor.tokenizer.apply_chat_template.return_value = "prompt"
+    backend.stop = "<stop>"
+    chunks = iter(
+        [
+            [("one", 7, 1), (" two", 7, 2)],
+            [("early<stop>ignored", 11, 1)],
+            [],
+        ]
+    )
+
+    def generate(*args, **kwargs):
+        for text, prompt, count in next(chunks):
+            yield SimpleNamespace(text=text, prompt_tokens=prompt, generation_tokens=count)
+
+    monkeypatch.setitem(sys.modules, "mlx_vlm", SimpleNamespace(stream_generate=generate))
+    with patch.object(ModelUsage, "from_provider", wraps=ModelUsage.from_provider) as usage:
+        first = backend.stream_model_turn([], [], ModelRequestConfig())
+        assert [next(first).text, next(first).text] == ["one", " two"]
+        second = list(backend.stream_model_turn([], [], ModelRequestConfig()))[-1].turn
+        assert second.text == "early" and second.usage == ModelUsage(11, 1)
+        assert next(first).turn.usage == ModelUsage(7, 2)
+        empty = list(backend.stream_model_turn([], [], ModelRequestConfig()))[-1].turn
+        assert empty.usage == ModelUsage()
+        assert usage.call_count == 2
 
 
 def test_mlx_vlm_preserves_image_order_and_releases_stream_on_cancel(tmp_path, monkeypatch):

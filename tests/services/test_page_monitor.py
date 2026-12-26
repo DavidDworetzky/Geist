@@ -19,6 +19,7 @@ from app.models.database import database, encrypted_types
 from app.models.database.agent_routine import (
     AgentRoutineRun,
     accept_suggestion,
+    attach_interrupted_chat,
     claim_routine_run,
     create_routine,
     delete_routine,
@@ -306,8 +307,20 @@ def test_history_is_encrypted_and_text_resembling_an_envelope_is_safe(monkeypatc
         assert approved.startswith("enc:v1:") and URL not in approved
 
 
-@pytest.mark.parametrize("status", ["failed", "timed_out", "cancelled", "succeeded"])
-def test_failure_timeout_and_missing_summary_never_replace_a_good_version(monkeypatch, status):
+@pytest.mark.parametrize(
+    ("status", "late"),
+    [
+        ("failed", False),
+        ("timed_out", False),
+        ("cancelled", False),
+        ("succeeded", False),
+        ("timed_out", True),
+        ("cancelled", True),
+    ],
+)
+def test_failure_timeout_and_missing_summary_never_replace_a_good_version(
+    monkeypatch, status, late
+):
     monkeypatch.setattr(
         monitor, "read_public_page", Mock(side_effect=[_page(), _page("changed"), _page("changed")])
     )
@@ -316,7 +329,11 @@ def test_failure_timeout_and_missing_summary_never_replace_a_good_version(monkey
     assert finish_routine_run(first, "succeeded")
     second = _claim(first)
     assert not prepare_routine_sources(second).skip_model
-    assert finish_routine_run(second, status, chat_id=_chat(second, output=""))
+    if late:
+        assert finish_routine_run(second, status)
+        assert attach_interrupted_chat(second, _chat(second, output="Late answer"))
+    else:
+        assert finish_routine_run(second, status, chat_id=_chat(second, output=""))
     assert not finish_routine_run(second, "succeeded", chat_id=_chat(second))
     assert _versions() == ["baseline"]
     retry = _claim(second)

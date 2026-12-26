@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -12,6 +13,14 @@ from typing import Any
 from agents.models.tool_calling import ModelEvent, ModelUsage
 from app.models.database.database import SessionLocal
 from app.models.database.run_activity import RunUsage
+
+
+# Model registries use owner/repo, provider:model and model:tag. Require
+# nonempty identifier segments and exclude drive letters and URI schemes.
+_MODEL_ID = re.compile(
+    r"(?!(?:[a-z]|https?|file|data|mailto|ftp):)[\w-][\w.+-]*(?:[/:][\w-][\w.+-]*)*",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -39,11 +48,7 @@ class RunMeter:
     ) -> RunMeter:
         model = getattr(backend, "model_id", None) or getattr(backend, "model", None)
         # A runner may expose a filesystem path, a URL, or the model object.
-        if (
-            not isinstance(model, str)
-            or model.startswith(("/", ".", "~"))
-            or any(c in model for c in ":\\?#@\r\n")
-        ):
+        if not isinstance(model, str) or not _MODEL_ID.fullmatch(model):
             model = None
         return cls(run_id, user_id, model[:255] if model else None, routine_id, occurrence_id)
 

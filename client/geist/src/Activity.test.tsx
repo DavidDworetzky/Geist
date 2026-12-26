@@ -67,6 +67,22 @@ test('shows summaries first and lets the user include silent checks', async () =
   expect(await screen.findByText('No page changes')).toBeInTheDocument();
 });
 
+test.each(['timed_out', 'cancelled'])('checks for a late %s conversation without retrying', async status => {
+  const interrupted = { ...item, status, kind: 'failure', read: true, chat_id: null, output: null };
+  const calls = jest.fn()
+    .mockImplementationOnce(() => json(interrupted))
+    .mockImplementationOnce(() => json({ ...interrupted, chat_id: 81 }));
+  global.fetch = calls;
+  open('/activity/' + ref);
+  fireEvent.click(await screen.findByRole('button', { name: 'Check for conversation' }));
+  expect(await screen.findByRole('link', { name: 'Open conversation' })).toHaveAttribute('href', '/chat/81');
+  expect(calls).toHaveBeenCalledTimes(2);
+  for (const [url, options] of calls.mock.calls) {
+    expect(url).toBe('/api/v1/activity/inbox/' + ref);
+    expect(options.method ?? 'GET').toBe('GET');
+  }
+});
+
 test('opens a fresh result and retries only the delivery', async () => {
   const calls = jest.fn((url: RequestInfo | URL, init?: RequestInit) => {
     if (String(url).endsWith(ref)) return json(item);

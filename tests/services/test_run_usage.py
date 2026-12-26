@@ -69,6 +69,36 @@ def run(model, options, *, goal=False, parent_policy=None):
     return receipts[0], writes, events
 
 
+@pytest.mark.parametrize("identifier", ["qwen3:8b", "provider:model", "org/model-3.5:q4_K_M"])
+def test_meter_retains_tagged_registry_models(identifier):
+    backend = SimpleNamespace(model_id=identifier)
+    assert RunMeter.start("id", 1, backend, None, None).model == identifier
+
+
+@pytest.mark.parametrize(
+    "unsafe",
+    [
+        "/home/user/model",
+        "C:/local/model",
+        "C:private",
+        r"\\share\model",
+        "~/model",
+        "org/../local",
+        "https://host/model",
+        "file:private",
+        "data:text/plain,secret",
+        "org/model?key=test",
+        "org/model#secret",
+        "user@host",
+        "model\n",
+        object(),
+    ],
+)
+def test_meter_omits_paths_urls_and_other_non_registry_values(unsafe):
+    backend = SimpleNamespace(model=unsafe)
+    assert RunMeter.start("id", 1, backend, None, None).model is None
+
+
 def test_routing_charges_the_same_receipt_as_the_primary_turn():
     model = Script(
         ModelTurn(text='{"intent":"Action"}', usage=ModelUsage(3, 4, 8)),

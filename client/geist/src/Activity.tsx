@@ -41,6 +41,8 @@ function Result({ reference }: { reference: string }) {
   const [entry, setEntry] = useState<Delivery>();
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [checking, setChecking] = useState(false);
 
   useEffect(() => {
     if (!validRef(reference)) {
@@ -50,11 +52,14 @@ function Result({ reference }: { reference: string }) {
     const controller = new AbortController();
     const signal = controller.signal;
     const load = async () => {
+      setChecking(true);
+      setError('');
       try {
         const response = await fetch(inbox + '/' + reference, { signal });
         if (!response.ok) throw new Error();
         const item: Delivery = await response.json();
-        if (item.reference !== reference || signal.aborted) return;
+        if (signal.aborted) return;
+        if (item.reference !== reference) throw new Error();
         setEntry(item);
         if (!item.read) {
           const read = await fetch(inbox + '/' + reference + '/read', { method: 'POST', signal });
@@ -62,11 +67,13 @@ function Result({ reference }: { reference: string }) {
         }
       } catch {
         if (!signal.aborted) setError('Could not open or mark this result as read. Check that it still belongs to this workspace.');
+      } finally {
+        if (!signal.aborted) setChecking(false);
       }
     };
     void load();
     return () => controller.abort();
-  }, [reference]);
+  }, [reference, revision]);
 
   async function retry(item: Delivery) {
     setSending(true);
@@ -97,11 +104,17 @@ function Result({ reference }: { reference: string }) {
         {entry.error && <p className="activity-message">{entry.error}</p>}
         {entry.output && <div className="activity-output">{entry.output}</div>}
         {entry.chat_id ? <Link className="button button-secondary" to={'/chat/' + entry.chat_id}>Open conversation</Link>
+          : ['timed_out', 'cancelled'].includes(entry.status) ? <>
+            <p>A partial conversation may still be saving.</p>
+            <button className="button button-secondary" disabled={checking || sending} onClick={() => setRevision(n => n + 1)}>
+              {checking ? 'Checking…' : 'Check for conversation'}
+            </button>
+          </>
           : <p>No conversation is available for this run.</p>}
         <div className="activity-receipt">
           <span role="status">{stateText[entry.notification]}</span>
           {['failed', 'uncertain'].includes(entry.notification) &&
-            <button className="button button-secondary" disabled={sending} onClick={() => void retry(entry)}>
+            <button className="button button-secondary" disabled={sending || checking} onClick={() => void retry(entry)}>
               Retry notification only
             </button>}
         </div>

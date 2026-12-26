@@ -947,6 +947,31 @@ def finish_routine_run(
         return True
 
 
+def attach_interrupted_chat(routine: AgentRoutineModel, chat_id: int) -> bool:
+    """Link a late partial conversation without republishing a terminal outcome."""
+    from app.models.database.chat_session import ChatSession
+
+    if routine.active_run_id is None:
+        return False
+    with SessionLocal() as session:
+        owned = session.query(ChatSession).filter_by(
+            chat_session_id=chat_id, user_id=routine.user_id
+        )
+        linked = (
+            session.query(AgentRoutineRun)
+            .filter_by(
+                user_id=routine.user_id,
+                routine_id=routine.routine_id,
+                run_id=routine.active_run_id,
+                chat_id=None,
+            )
+            .filter(AgentRoutineRun.status.in_(("cancelled", "timed_out")), owned.exists())
+            .update({AgentRoutineRun.chat_id: chat_id}, synchronize_session=False)
+        )
+        session.commit()
+        return linked == 1
+
+
 def list_routine_runs(
     routine_id: int,
     user_id: int,

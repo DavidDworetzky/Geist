@@ -286,7 +286,7 @@ def usage(
         totals = [dict(row) for row in db.execute(groups).mappings()]
         for group in totals:
             for key in _COUNTED:
-                if group[key + "_known"] != group["runs"]:
+                if group.pop(key + "_known") != group["runs"]:
                     group[key] = None
         rows = db.scalars(records).all()
         return {

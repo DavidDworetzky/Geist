@@ -13,9 +13,11 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 
 from app.models.database.agent_routine import (
     AgentRoutineModel,
+    attach_interrupted_chat,
     claim_routine_run,
     finish_routine_run,
     get_due_routines,
@@ -39,6 +41,7 @@ MAX_ROUTINE_ERROR_LENGTH = 500
 
 RoutineRunner = Callable[[AgentRoutineModel, threading.Event], int | None]
 RoutineClaimer = Callable[[AgentRoutineModel], bool]
+WorkerResult = tuple[str, str | None, int | None]
 
 
 class RoutineScheduler:
@@ -184,17 +187,19 @@ class RoutineScheduler:
         status: str,
         error: str | None = None,
         chat_id: int | None = None,
-    ) -> None:
+    ) -> bool:
         try:
             if finish_routine_run(routine, status, error, chat_id=chat_id):
                 self._notify_finalized(routine.active_run_id)
+                return True
         except Exception:
             self._poll_failed = True
             logger.exception("Could not record outcome for routine %s", routine.routine_id)
+        return False
 
     def _run_worker(
         self, routine: AgentRoutineModel, cancellation: threading.Event
-    ) -> tuple[str, str | None, int | None]:
+    ) -> WorkerResult:
         outcome = self._invoke_runner(routine, cancellation)
         pinned = routine.skill_id or (routine.access and routine.access.accounts)
         if pinned and outcome[0] in {"succeeded", "failed"} and not cancellation.is_set():
@@ -213,7 +218,7 @@ class RoutineScheduler:
 
     def _invoke_runner(
         self, routine: AgentRoutineModel, cancellation: threading.Event
-    ) -> tuple[str, str | None, int | None]:
+    ) -> WorkerResult:
         try:
             if routine.skill_id is not None:
                 try:
@@ -244,10 +249,20 @@ class RoutineScheduler:
             self._record_outcome(routine, "cancelled", "Stopped before execution began.")
             return False
 
-        outcome: list[tuple[str, str | None, int | None]] = []
+        outcome: Future[WorkerResult] = Future()
 
         def execute() -> None:
-            outcome.append(self._run_worker(routine, cancellation))
+            outcome.set_result(self._run_worker(routine, cancellation))
+
+        def link_partial_chat(result: Future[WorkerResult]) -> None:
+            chat_id = result.result()[2]
+            if chat_id is not None:
+                try:
+                    attach_interrupted_chat(routine, chat_id)
+                except Exception:
+                    logger.exception(
+                        "Could not link partial chat for run %s", routine.active_run_id
+                    )
 
         deadline = time.monotonic() + min(self.run_timeout_seconds, routine.timeout_seconds)
         self._active_run = threading.Thread(target=execute, name="geist-routine-run", daemon=True)
@@ -263,18 +278,22 @@ class RoutineScheduler:
         if cancellation.is_set() or self._stop_event.is_set() or self._active_run.is_alive():
             cancelled = cancellation.is_set() or self._stop_event.is_set()
             cancellation.set()
-            self._record_outcome(
+            ready = outcome.done()
+            recorded = self._record_outcome(
                 routine,
                 "cancelled" if cancelled else "timed_out",
                 ("Execution cancelled." if cancelled else "Execution time limit reached.")
                 + " An action may already have completed. Review the result before retrying.",
-                outcome[0][2] if outcome else None,
+                outcome.result()[2] if ready else None,
             )
+            if recorded and not ready:
+                # Also runs immediately if the worker saved a chat during finalization.
+                outcome.add_done_callback(link_partial_chat)
             return False
-        if not outcome:
+        if not outcome.done():
             self._record_outcome(routine, "outcome_unknown", "Worker exited without a result.")
             return False
-        status, error, chat_id = outcome[0]
+        status, error, chat_id = outcome.result()
         self._record_outcome(routine, status, error, chat_id)
         if routine.active_run_id is not None:
             return routine.last_status == "succeeded"

@@ -6,6 +6,7 @@ import pytest
 from app.models.database.agent_routine import (
     AgentRoutine,
     AgentRoutineRun,
+    attach_interrupted_chat,
     claim_routine_run,
     create_routine,
     delete_routine,
@@ -116,6 +117,33 @@ def test_outcomes_are_bound_to_claim_and_timeout_cannot_be_overwritten(sqlite_da
     finish_routine_run(newer, "succeeded")
     stored = get_routine(routine.routine_id)
     assert stored.last_status == "succeeded" and stored.last_error is None
+
+
+def test_late_chat_only_fills_an_empty_owned_interrupted_occurrence(sqlite_database):
+    with SessionLocal() as session:
+        session.add(GeistUser(user_id=42, username="other", email="other@example.com"))
+        session.flush()
+        for chat_id, owner in [(77, 41), (78, 42), (79, 41)]:
+            session.add(ChatSession(chat_session_id=chat_id, user_id=owner, chat_history="[]"))
+        session.commit()
+
+    routine = create_routine(41, "outcome", "hello", 60, enabled=False)
+    claimed = schedule_routine_once(routine.routine_id)
+    assert claim_routine_run(claimed)
+    assert not attach_interrupted_chat(claimed, 77)
+    assert finish_routine_run(claimed, "timed_out", "Deadline reached")
+    newer = schedule_routine_once(routine.routine_id)
+    assert claim_routine_run(newer)
+    assert finish_routine_run(newer, "succeeded")
+    assert not attach_interrupted_chat(newer, 77)
+    assert not attach_interrupted_chat(claimed, 78)
+    assert not attach_interrupted_chat(claimed, 999)
+    assert attach_interrupted_chat(claimed, 77)
+    assert not attach_interrupted_chat(claimed, 79)
+    latest, previous = list_routine_runs(routine.routine_id, user_id=41)
+    assert latest.status == "succeeded" and latest.chat_id is None
+    assert previous.status == "timed_out" and previous.chat_id == 77
+    assert previous.error == "Deadline reached"
 
 
 def test_interval_edit_reschedules_before_first_run_and_rejects_internal_fields(sqlite_database):
