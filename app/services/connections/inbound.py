@@ -27,9 +27,10 @@ from app.services.connections.messaging import (
     sent,
 )
 from app.services.run_usage import RunMeter, save_usage
+from app.services.session_context import _size, control_for
 
 
-def _context(db: Session, pair: ChannelPair) -> list[ChatMessage]:
+def _context(db: Session, pair: ChannelPair, *, appended: str | None = None) -> list[ChatMessage]:
     if not pair.chat_id:
         return []
     chat = (
@@ -46,6 +47,22 @@ def _context(db: Session, pair: ChannelPair) -> list[ChatMessage]:
     )
     if not chat:
         raise ConnectionRequestError("The paired thread changed. Disconnect and pair again.")
+    policy = control_for(db, pair.user_id, pair.chat_id)
+    if policy.pending_run:
+        raise ConnectionRequestError(
+            "Review the interrupted turn in Session tools before replying."
+        )
+    entries = json.loads(chat.chat_history or "[]")
+    excluded = set(policy.excluded)
+    if any(index < 1 or index > len(entries) for index in excluded):
+        raise ConnectionRequestError("The thread changed. Review its excluded turns.")
+    # Count exclusions against the full 1-based transcript, before dropping
+    # local turns. Never import summaries, goals or local decisions here.
+    visible = [entry for i, entry in enumerate(entries, 1) if i not in excluded]
+    if appended is not None:
+        if not visible or visible[-1].get("run_id") != appended:
+            raise ConnectionRequestError("The paired thread changed before delivery.")
+        visible.pop()
     # A user can also write to a chat locally. Do not disclose those extra
     # turns, edited messages or unanswered questions to a remote participant.
     receipts = (
@@ -57,16 +74,22 @@ def _context(db: Session, pair: ChannelPair) -> list[ChatMessage]:
     verified = {row.receipt_id: row.turn_hash for row in receipts}
     result: list[ChatMessage] = []
     remaining = 8192
-    for turn in reversed(json.loads(chat.chat_history or "[]")):
+    if policy.budget is not None:
+        if not policy.keep_recent:
+            raise ConnectionRequestError("Review the thread's history budget in Session tools.")
+        remaining = min(remaining, policy.budget)
+        visible = visible[-policy.keep_recent :]
+    for turn in reversed(visible):
         run_id, user, answer = turn.get("run_id"), turn.get("user"), turn.get("ai")
         if not isinstance(user, str) or not isinstance(answer, str):
             continue
         if verified.get(run_id) != fingerprint(user, answer):
             continue
-        remaining -= len(user) + len(answer)
+        block = [ChatMessage("user", user), ChatMessage("assistant", answer)]
+        remaining -= _size(block)
         if remaining < 0:
             break
-        result[0:0] = [ChatMessage("user", user), ChatMessage("assistant", answer)]
+        result[0:0] = block
     return result
 
 
@@ -122,7 +145,7 @@ class Inbound:
     def poll_once(self) -> None:
         with SessionLocal() as db:
             pair = _pair(db, self.owner, self.pair_id)
-            batch = _read_batch(self.messaging.channel, pair, wait=5)
+        batch = _read_batch(self.messaging.channel, pair, wait=5, stop=self.stop)
         for message in batch.messages:
             if self.stop.is_set():
                 return
@@ -184,14 +207,25 @@ class Inbound:
             return
         if not answer:
             raise ConnectionRequestError("The local model did not return a text reply.")
+        # Unlocking a credential may block. Reopen the pair, policy and
+        # eligible context after that wait and again before dispatch.
+        with SessionLocal() as db:
+            credential = _pair(db, self.owner, self.pair_id).credential
+        token = read_secret(credential)
         with self.messaging.lock:
             if self.stop.is_set():
                 return
             with SessionLocal() as db:
                 pair = _pair(db, self.owner, self.pair_id)
-                if pair.chat_id != chat_id or target != destination(pair):
+                if (
+                    pair.credential != credential
+                    or pair.chat_id != chat_id
+                    or target != destination(pair)
+                    or _context(db, pair) != history
+                ):
                     raise ConnectionRequestError("The destination or thread changed.")
-                _context(db, pair)
+            if self.stop.is_set():
+                return
             chat = update_chat_history(
                 prompt,
                 answer,
@@ -204,9 +238,15 @@ class Inbound:
             )
             with SessionLocal() as db:
                 pair = _pair(db, self.owner, self.pair_id)
+                if (
+                    pair.chat_id != chat_id
+                    or pair.credential != credential
+                    or target != destination(pair)
+                ):
+                    raise ConnectionRequestError("The destination or thread changed.")
                 pair.chat_id = chat.chat_session_id
-                _context(db, pair)
-                token = read_secret(pair.credential)
+                if _context(db, pair, appended=receipt) != history:
+                    raise ConnectionRequestError("The paired context changed before delivery.")
                 db.commit()
             if self.stop.is_set():
                 return

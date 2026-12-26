@@ -5,6 +5,7 @@ import http.client
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -143,6 +144,47 @@ def test_signed_loopback_event_pins_routine_and_runs_once(fixture):
     assert not vault and not client.get(ROOT + "/status").json()["listening"]
     with pytest.raises(ConnectionRequestError):
         accept_event(1, source["id"], *signed(source))
+
+
+def test_stop_while_unlocking_a_source_prevents_late_enqueue(fixture, monkeypatch):
+    client, source, _, vault = fixture
+    assert client.post(ROOT + "/events/start").status_code == 204
+    listener = client.app.state.connections._listeners[1]
+
+    def unlock(reference):
+        # Simulate stop racing a blocked credential-store operation.
+        listener.stopped.set()
+        return vault[reference]
+
+    monkeypatch.setattr("app.services.connections.events.read_secret", unlock)
+    assert send(listener.server_port, source) == 503
+    with SessionLocal() as db:
+        assert db.query(RoutineEvent).count() == 0
+
+
+@pytest.mark.parametrize("changed", ["expired", "revoked"])
+def test_event_must_still_be_authorized_after_credential_unlock(fixture, monkeypatch, changed):
+    from app.services.connections import events
+
+    _, source, _, vault = fixture
+    raw, stamp, proof = signed(source)
+    clock = int(stamp)
+
+    def unlock(reference):
+        nonlocal clock
+        key = vault[reference]
+        if changed == "revoked":
+            events.revoke_source(1, source["id"])
+        else:
+            clock += events.MAX_SKEW + 1
+        return key
+
+    monkeypatch.setattr(events, "read_secret", unlock)
+    monkeypatch.setattr(events, "time", SimpleNamespace(time=lambda: clock))
+    with pytest.raises(ConnectionRequestError):
+        accept_event(1, source["id"], raw, stamp, proof)
+    with SessionLocal() as db:
+        assert db.query(RoutineEvent).count() == 0
 
 
 def test_receipt_is_unique_under_races_and_revocation_halts_dispatch(fixture):

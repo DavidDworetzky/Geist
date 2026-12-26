@@ -126,11 +126,27 @@ def sent(owner: int, receipt_id: str, turn_hash: str | None = None) -> None:
         db.commit()
 
 
-def _read_batch(channel: Channel, pair: ChannelPair, *, wait: int) -> Batch:
+def _read_batch(
+    channel: Channel, pair: ChannelPair, *, wait: int, stop: threading.Event | None = None
+) -> Batch:
+    if not pair.pair_id:
+        raise ConnectionRequestError("The messaging connection is unavailable.", 403)
+    token = read_secret(pair.credential)
+    # The store may have waited for an unlock. A previously read pair is no
+    # longer sufficient authority to contact the remote provider.
+    with SessionLocal() as db:
+        current = _pair(db, pair.user_id, pair.pair_id, paired=pair.paired_at is not None)
+        if current.credential != pair.credential:
+            raise ConnectionRequestError("The messaging connection changed.", 403)
+        cursor = current.cursor
+        last_poll = current.last_poll
+    if stop is not None and stop.is_set():
+        return Batch(cursor, ())
     # After a week Telegram can assign a random update ID instead of incrementing.
     # Dropping an old cursor is safe because update receipts survive restarts.
-    cursor = pair.cursor if pair.last_poll and time.time() - pair.last_poll < 6 * 86400 else None
-    return channel.poll(read_secret(pair.credential), cursor, wait=wait)
+    if not last_poll or time.time() - last_poll >= 6 * 86400:
+        cursor = None
+    return channel.poll(token, cursor, wait=wait)
 
 
 class Messaging:
@@ -171,7 +187,7 @@ class Messaging:
             pair = _pair(db, owner, pair_id, paired=False)
             if pair.destination:
                 return
-            batch = _read_batch(self.channel, pair, wait=0)
+        batch = _read_batch(self.channel, pair, wait=0)
         with self.lock, SessionLocal() as db:
             pair = _pair(db, owner, pair_id, paired=False)
             if pair.destination:
@@ -238,16 +254,25 @@ class Messaging:
     def approve(
         self, owner: int, pair_id: str, reference: str, attachment: bool, expiry: int, proof: str
     ) -> None:
+        def reviewed(db: Session) -> tuple[ChannelPair, int, str]:
+            pair = _pair(db, owner, pair_id)
+            run_id, text = _digest(db, owner, reference, attachment)
+            expected = self._proof(pair, reference, attachment, text, expiry)
+            if expiry <= int(time.time()) or not hmac.compare_digest(proof, expected):
+                raise ConnectionRequestError("Preview the current result and recipient again.", 403)
+            return pair, run_id, text
+
+        with SessionLocal() as db:
+            credential = reviewed(db)[0].credential
+        # Don't block disconnect while waiting for the credential store. The
+        # approved text, destination, expiry and privacy must still match.
+        token = read_secret(credential)
         with self.lock:
             with SessionLocal() as db:
-                pair = _pair(db, owner, pair_id)
-                run_id, text = _digest(db, owner, reference, attachment)
-                expected = self._proof(pair, reference, attachment, text, expiry)
-                if expiry <= int(time.time()) or not hmac.compare_digest(proof, expected):
-                    raise ConnectionRequestError(
-                        "Preview the current result and recipient again.", 403
-                    )
-                token, target = read_secret(pair.credential), destination(pair)
+                pair, run_id, text = reviewed(db)
+                if pair.credential != credential:
+                    raise ConnectionRequestError("The messaging connection changed.", 403)
+                target = destination(pair)
                 receipt_id = fingerprint("out", owner, run_id)
                 reserve(db, pair, receipt_id, "out")
             self.channel.send(token, target, text, attachment=attachment)

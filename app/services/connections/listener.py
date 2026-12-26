@@ -46,7 +46,9 @@ class _Handler(BaseHTTPRequestHandler):
         signature = self._one("X-Geist-Signature")
         if len(body) != int(length) or self.server.stopped.is_set():
             raise ConnectionRequestError("Incomplete request.", 400)
-        accept_event(self.server.owner, match[1], body, stamp, signature)
+        accept_event(
+            self.server.owner, match[1], body, stamp, signature, stopped=self.server.stopped
+        )
         self.server.wake()
 
     def do_POST(self):  # noqa: N802 - required by BaseHTTPRequestHandler

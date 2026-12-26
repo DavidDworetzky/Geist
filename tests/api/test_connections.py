@@ -17,12 +17,14 @@ from app.models.database.chat_session import ChatSession, update_chat_history
 from app.models.database.connections import ChannelPair, ChannelReceipt
 from app.models.database.database import SessionLocal
 from app.models.database.run_activity import RoutineDelivery, RunUsage
+from app.models.database.session_control import SessionControl
 from app.models.database.user_settings import UserSettings
 from app.services import provider_credentials
 from app.services.connections.base import ConnectionRequestError
 from app.services.connections.channel import Batch, Bot, Destination, Message
 from app.services.connections.inbound import Inbound
 from app.services.connections.messaging import Messaging
+from app.services.session_context import context_preview
 
 
 ROOT = "/api/v1/connections"
@@ -332,6 +334,143 @@ def test_inbound_thread_replay_foreign_sender_profile_and_followups(offline, mon
     with pytest.raises(ConnectionRequestError):
         restarted.poll_once()
     assert len(adapter.sent) == 2
+
+
+def _exclude_first_turn(chat_id):
+    preview = context_preview(1, chat_id, 4096, 2, [1], None)
+    context_preview(1, chat_id, 4096, 2, [1], preview["digest"])
+
+
+def test_pair_honors_excluded_positions_and_pending_local_recovery(offline, monkeypatch):
+    client, adapter, _ = offline
+    worker = Inbound(client.app.state.connections.messaging, 1, _pair(client, adapter))
+    prompts = []
+
+    def reply(owner, receipt, messages, stop):
+        prompts.append([message.content for message in messages[1:]])
+        return "Answer " + str(len(prompts))
+
+    monkeypatch.setattr("app.services.connections.inbound._reply", reply)
+    worker.receive(Message("11", DIRECT, worker.started, "First question"))
+    worker.receive(Message("12", DIRECT, worker.started, "Second question"))
+    chat_id = client.get(ROOT).json()["pair"]["chat_id"]
+    _exclude_first_turn(chat_id)
+    worker.receive(Message("13", DIRECT, worker.started, "Third question"))
+    assert prompts[-1] == ["Second question", "Answer 2", "Third question"]
+    with SessionLocal() as db:
+        db.get(SessionControl, chat_id).pending_run = "interrupted-local-turn"
+        db.commit()
+    with pytest.raises(ConnectionRequestError, match="interrupted"):
+        worker.receive(Message("14", DIRECT, worker.started, "Blocked"))
+    assert len(prompts) == len(adapter.sent) == 3
+    with SessionLocal() as db:
+        assert db.query(ChannelReceipt).count() == 3
+
+
+def test_paired_context_never_expands_a_local_summary_or_exceeds_its_budget(offline, monkeypatch):
+    client, adapter, _ = offline
+    worker = Inbound(client.app.state.connections.messaging, 1, _pair(client, adapter))
+    prompts = []
+
+    def reply(owner, receipt, messages, stop):
+        prompts.append([message.content for message in messages[1:]])
+        return "x" * 2100 if len(prompts) == 3 else "Answer"
+
+    monkeypatch.setattr("app.services.connections.inbound._reply", reply)
+    worker.receive(Message("21", DIRECT, worker.started, "First question"))
+    worker.receive(Message("22", DIRECT, worker.started, "Second question"))
+    chat_id = client.get(ROOT).json()["pair"]["chat_id"]
+    plan = context_preview(1, chat_id, 2048, 1, [], None)
+    context_preview(1, chat_id, 2048, 1, [], plan["digest"])
+    worker.receive(Message("23", DIRECT, worker.started, "Third question"))
+    assert prompts[-1] == ["Second question", "Answer", "Third question"]
+    worker.receive(Message("24", DIRECT, worker.started, "Fourth question"))
+    assert prompts[-1] == ["Fourth question"]
+
+
+def test_excluding_a_turn_during_inference_blocks_delivery_and_replay(offline, monkeypatch):
+    client, adapter, _ = offline
+    worker = Inbound(client.app.state.connections.messaging, 1, _pair(client, adapter))
+    monkeypatch.setattr("app.services.connections.inbound._reply", lambda *_: "First answer")
+    worker.receive(Message("31", DIRECT, worker.started, "First question"))
+    chat_id = client.get(ROOT).json()["pair"]["chat_id"]
+
+    def exclude(*args):
+        _exclude_first_turn(chat_id)
+        return "Answer using an excluded turn"
+
+    monkeypatch.setattr("app.services.connections.inbound._reply", exclude)
+    followup = Message("32", DIRECT, worker.started, "Second question")
+    with pytest.raises(ConnectionRequestError, match="changed"):
+        worker.receive(followup)
+    worker.receive(followup)
+    assert adapter.sent == [(DIRECT, "First answer", False)]
+    with SessionLocal() as db:
+        assert len(json.loads(db.get(ChatSession, chat_id).chat_history)) == 1
+        assert db.query(ChannelReceipt).filter_by(status="unknown").count() == 1
+
+
+@pytest.mark.parametrize("phase", ["digest", "poll", "reply"])
+def test_privacy_change_while_unlocking_blocks_network(offline, monkeypatch, phase):
+    client, adapter, _ = offline
+    pair_id = _pair(client, adapter)
+    worker = Inbound(client.app.state.connections.messaging, 1, pair_id)
+    adapter.polled.clear()
+    approval = _approval(client, pair_id, _digest())
+
+    def unlock(reference):
+        with SessionLocal() as db:
+            db.add(UserSettings(user_id=1, privacy_mode="local_only"))
+            db.commit()
+        return FAKE
+
+    module = "inbound" if phase == "reply" else "messaging"
+    monkeypatch.setattr("app.services.connections." + module + ".read_secret", unlock)
+    if phase == "digest":
+        assert client.post(ROOT + "/digest/send", json=approval).status_code == 403
+    elif phase == "poll":
+        with pytest.raises(ConnectionRequestError):
+            worker.poll_once()
+    else:
+        monkeypatch.setattr(
+            "app.services.connections.inbound._reply", lambda *_: "No longer public"
+        )
+        with pytest.raises(ConnectionRequestError):
+            worker.receive(Message("42", DIRECT, worker.started, "Hello"))
+    assert not adapter.polled.is_set() and not adapter.sent
+
+
+def test_stop_during_a_poll_unlock_does_not_contact_the_provider(offline, monkeypatch):
+    client, adapter, _ = offline
+    worker = Inbound(client.app.state.connections.messaging, 1, _pair(client, adapter))
+    adapter.polled.clear()
+
+    def stop(reference):
+        worker.stop.set()
+        return FAKE
+
+    monkeypatch.setattr("app.services.connections.messaging.read_secret", stop)
+    worker.poll_once()
+    assert not adapter.polled.is_set()
+
+
+def test_digest_changed_during_unlock_must_be_reviewed_again(offline, monkeypatch):
+    client, adapter, _ = offline
+    pair = _pair(client, adapter)
+    pending = _approval(client, pair, _digest())
+
+    def change(reference):
+        with SessionLocal() as db:
+            row = db.query(ChatSession).one()
+            row.chat_history = row.chat_history.replace("Reviewed result", "Later result")
+            db.commit()
+        return FAKE
+
+    monkeypatch.setattr("app.services.connections.messaging.read_secret", change)
+    assert client.post(ROOT + "/digest/send", json=pending).status_code == 403
+    assert not adapter.sent
+    with SessionLocal() as db:
+        assert not db.query(ChannelReceipt).count()
 
 
 def test_worker_requires_explicit_start_and_is_not_resumed_at_startup(offline):

@@ -41,14 +41,18 @@ question. There are no tools, memory retrieval, online model calls or file
 downloads from Telegram. The worker accepts fresh messages from the confirmed
 private topic, runs under the owner's profile and stores the thread with
 memory disabled. Its bounded context includes only prior replies delivered to
-that pair and their matching questions. Local changes and follow-ups remain
-outside that context. Eight requests per minute are allowed.
+that pair and their matching questions. Session exclusions apply to the full
+transcript before filtering for paired replies. Respect the smaller of the
+session budget and the channel limit. Omit local follow-ups and summaries, and
+stop for any unresolved interruption. Recheck the thread after inference and
+before sending. Eight requests per minute are allowed.
 
 A unique reservation commits before inference or delivery. Retries and
 replays cannot duplicate a chat turn or a network send. If Telegram accepted
 a request but its response was lost, the receipt remains uncertain. Check the
 private conversation manually. Geist will never automatically repeat that
-attempt. Revocation blocks later work but cannot recall a message already sent.
+attempt. Recheck privacy and pairing after credential unlock for every poll
+or send. Revocation blocks later work but cannot recall a message already sent.
 
 ## Signed local fixture
 
@@ -91,8 +95,9 @@ links the receipt to one run transactionally, preserving all scheduled slots.
 It rechecks the routine's prompt, tool grants, recipients, skill version,
 accounts and source binding before dispatch. Changing those settings requires
 a new authorization. Pending events expire after 15 minutes. Stopping the
-listener closes ingress. Revoking a source also prevents further dispatch of
-its queued work.
+listener closes ingress. An in-flight request must pass a freshness, stop and
+source check after credential unlock before it can enter the queue. Revoking
+a source also prevents further dispatch of its queued work.
 
 ## Validation
 

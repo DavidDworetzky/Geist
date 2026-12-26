@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import re
+import threading
 import time
 from datetime import datetime, timedelta
 from secrets import token_hex, token_urlsafe
@@ -177,16 +178,34 @@ def _verify(source: EventSource, raw: bytes, stamp: str, signature: str, now: in
     return str(body["id"])
 
 
-def accept_event(owner: int, source_id: str, raw: bytes, stamp: str, signature: str) -> None:
+def accept_event(
+    owner: int,
+    source_id: str,
+    raw: bytes,
+    stamp: str,
+    signature: str,
+    *,
+    stopped: threading.Event | None = None,
+) -> None:
     if not 0 < len(raw) <= MAX_BYTES:
         raise ConnectionRequestError("Invalid event size.", 413)
     with SessionLocal() as db:
         source = db.query(EventSource).filter_by(source_id=source_id, user_id=owner).first()
         if not source:
             raise ConnectionRequestError("Invalid event.", 401)
-        event_id = _verify(source, raw, stamp, signature, int(time.time()))
-        routine = _lock_routine(db, source.routine_id, user_id=owner)
-        if not _enabled(source, routine):
+        routine_id, credential = source.routine_id, source.credential
+    event_id = _verify(source, raw, stamp, signature, int(time.time()))
+    # A credential unlock may outlive listener stop, expiry or revocation.
+    # Reopen the source under the same lock order as an event claim.
+    with SessionLocal() as db:
+        routine = _lock_routine(db, routine_id, user_id=owner)
+        current = (
+            db.query(EventSource)
+            .filter_by(source_id=source_id, user_id=owner, credential=credential)
+            .with_for_update()
+            .first()
+        )
+        if not current or not _enabled(current, routine):
             raise ConnectionRequestError("Review this routine and reconnect its event source.")
         receipts = db.query(RoutineEvent).filter_by(source_id=source_id)
         if receipts.filter_by(event_id=event_id).first():
@@ -199,6 +218,10 @@ def accept_event(owner: int, source_id: str, raw: bytes, stamp: str, signature: 
             raise ConnectionRequestError("Event queue busy.", 429)
         if receipts.count() >= MAX_RECEIPTS:
             raise ConnectionRequestError("Rotate this source to continue.", 429)
+        if stopped is not None and stopped.is_set():
+            raise ConnectionRequestError("The event listener has stopped.", 503)
+        if abs(int(stamp) - int(time.time())) > MAX_SKEW:
+            raise ConnectionRequestError("Invalid event.", 401)
         db.add(
             RoutineEvent(
                 receipt_id=token_hex(16),
