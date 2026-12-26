@@ -172,14 +172,22 @@ def update_chat_history(
             ):
                 raise ValueError("Chat no longer available")
 
-        if chat_session is None:
+        # A follow-up inherits both the request's and the current workspace's
+        # restriction. A later switch back to Standard cannot unmark a thread.
+        from app.models.database.user_settings import UserSettings
+
+        owner = user_id or (chat_session.user_id if chat_session is not None else None)
+        if owner is None:
             from app.services.privacy_policy import get_workspace_privacy_mode
 
-            effective_taint = (
-                bool(local_only_taint)
-                if local_only_taint is not None
-                else get_workspace_privacy_mode(workspace_id=user_id) == "local_only"
+            local_now = get_workspace_privacy_mode() == "local_only"
+        else:
+            local_now = (
+                session.query(UserSettings.privacy_mode).filter_by(user_id=owner).scalar()
+                == "local_only"
             )
+        effective_taint = bool(local_only_taint or local_now)
+        if chat_session is None:
             chat_session = ChatSession(
                 chat_session_id=session_id,  # Use the provided session_id
                 chat_history="[]",
@@ -194,7 +202,7 @@ def update_chat_history(
             session.add(chat_session)
         elif user_id is not None and chat_session.user_id is None:
             chat_session.user_id = user_id
-        if local_only_taint:
+        if effective_taint:
             chat_session.local_only_taint = True
 
         # Load existing history or create new

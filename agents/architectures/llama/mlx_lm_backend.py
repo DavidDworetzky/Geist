@@ -25,6 +25,7 @@ from agents.models.tool_calling import (
     ChatMessage,
     ModelEvent,
     ModelRequestConfig,
+    ModelUsage,
     ToolDefinition,
 )
 
@@ -409,6 +410,7 @@ class MLXLMBackend:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        turn_stats: dict[str, Any] | None = None,
     ) -> Iterator[str]:
         """Yield decoded text for a structured conversation."""
         from mlx_lm.sample_utils import make_logits_processors, make_sampler
@@ -434,7 +436,9 @@ class MLXLMBackend:
         pending_text = ""
         stopped = False
         inkling_filter = _InklingStreamFilter() if (self._is_inkling2() and not tools) else None
-        response_stream = self._stream_prompt(prompt, sampler, logits_processors or None)
+        response_stream = self._stream_prompt(
+            prompt, sampler, logits_processors or None, turn_stats
+        )
         try:
             for segment in response_stream:
                 chunk = inkling_filter.feed(segment) if inkling_filter is not None else segment
@@ -472,7 +476,9 @@ class MLXLMBackend:
         if pending_text and not stopped:
             yield pending_text
 
-    def _stream_prompt(self, prompt: str, sampler, logits_processors=None) -> Iterator[str]:
+    def _stream_prompt(
+        self, prompt: str, sampler, logits_processors=None, turn_stats: dict[str, Any] | None = None
+    ) -> Iterator[str]:
         import mlx.core as mx
         from mlx_lm import stream_generate
         from mlx_lm.models.cache import make_prompt_cache
@@ -493,6 +499,8 @@ class MLXLMBackend:
                 wrapper.enabled = use_dflash
             if use_dflash:
                 yield from self._stream_dflash(prompt_tokens)
+                if turn_stats is not None:
+                    turn_stats.update(self.last_stats)
                 return
             cached_count = len(self._cached_tokens)
             cache_hit = (
@@ -561,6 +569,10 @@ class MLXLMBackend:
                     "peak_memory_gb": float(final_response.peak_memory),
                     "elapsed_seconds": elapsed,
                 }
+                # Snapshot this generation under the lock. A later turn may
+                # replace the diagnostic last_stats before parsing finishes.
+                if turn_stats is not None:
+                    turn_stats.update(self.last_stats)
 
     def complete(self, system_prompt: str, user_prompt: str) -> list[dict[str, str]]:
         messages = []
@@ -611,7 +623,8 @@ class MLXLMBackend:
         if tools and not self.supports_native_tool_calling:
             raise ValueError(f"Model {self.model_id} does not support native tool calling")
         payload = build_tool_payload(messages, tools)
-        responses = self.stream_messages(payload.messages, payload.tools)
+        turn_stats: dict[str, Any] = {}
+        responses = self.stream_messages(payload.messages, payload.tools, turn_stats)
         if self._is_inkling2():
             stream_filter = _InklingStreamFilter() if payload.tools else None
             raw_parts: list[str] = []
@@ -635,6 +648,7 @@ class MLXLMBackend:
                 provider_to_internal=payload.provider_to_internal,
                 tools=payload.tools,
             )
+            turn.usage = ModelUsage.from_provider(turn_stats)
             yield ModelEvent.turn_complete(turn)
             return
         parser = ToolResponseStream(payload.provider_to_internal, payload.tools)
@@ -646,6 +660,7 @@ class MLXLMBackend:
             tail, turn = parser.finish()
             if tail:
                 yield ModelEvent.text_delta(tail)
+            turn.usage = ModelUsage.from_provider(turn_stats)
             yield ModelEvent.turn_complete(turn)
         finally:
             close = getattr(responses, "close", None)

@@ -303,6 +303,54 @@ describe('useCompleteText', () => {
     expect(result.current.error).toBe('Provider changed. Please confirm again.');
   });
 
+  it('sends only explicit pins and turn options, and reports revoked skills without retrying', async () => {
+    const request = jest.fn().mockResolvedValue({
+      ok: false, status: 422, json: async () => ({ detail: 'Skill no longer available.' }),
+    });
+    global.fetch = request;
+    const { result } = renderHook(() => useCompleteText());
+    const skill = { skill_id: 'a'.repeat(32), revision: 2, name: 'Private name', instructions: 'Hidden' };
+    const onRejected = jest.fn();
+    const runOptions = { profile: 'no_tools' as const, max_turns: 1, max_tool_calls: 0, timeout_seconds: 15 };
+    await act(async () => {
+      await result.current.completeText('Draft the outline', null, undefined, { skills: [skill], runOptions, onRejected });
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(request.mock.calls[0][1].body)).toMatchObject({
+      prompt: 'Draft the outline', skills: [{ skill_id: skill.skill_id, revision: 2 }], run_options: runOptions,
+    });
+    expect(request.mock.calls[0][1].body).not.toMatch(/Private name|Hidden/);
+    expect(result.current.error).toBe('Skill no longer available.');
+    expect(onRejected).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await result.current.completeText('Side question', null, undefined, {
+        skills: [skill], runOptions, sideContext: { context: [], local_only: true },
+      });
+    });
+    expect(JSON.parse(request.mock.calls[1][1].body)).toEqual({
+      prompt: 'Side question', context: [], local_only: true,
+    });
+  });
+
+  it('never restores or resubmits a draft after a started or uncertain run', async () => {
+    const request = jest.fn()
+      .mockResolvedValueOnce(streamingResponse([
+        'event: run_started\ndata: {"run_id":"started","chat_id":7}\n\n',
+        'event: error\ndata: {"message":"The run stopped."}\n\n',
+        'event: done\ndata: {"run_id":"started","chat_id":7}\n\n',
+      ]))
+      .mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ detail: 'Unknown outcome' }) })
+      .mockRejectedValueOnce(new Error('Connection lost'));
+    global.fetch = request;
+    const { result } = renderHook(() => useCompleteText());
+    const options = { skills: [{ skill_id: 'a'.repeat(32), revision: 1 }], onRejected: jest.fn() };
+    for (const question of ['First', 'Second', 'Third']) {
+      await act(async () => { await result.current.completeText(question, 7, undefined, options); });
+    }
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(options.onRejected).not.toHaveBeenCalled();
+  });
+
   it('preserves a structured memory failure without a duplicate inline error', async () => {
     const memoryFailure = {
       model_id: 'test/model', state: 'failed', error_code: 'unified_memory',

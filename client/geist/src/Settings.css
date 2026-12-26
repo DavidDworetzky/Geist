@@ -16,8 +16,19 @@
   overflow: hidden;
 }
 
-.settings-page.settings-page-about {
+.settings-page.settings-page-about,
+.settings-page.settings-page-routines {
   --settings-action-clearance: 24px;
+}
+
+.settings-scroll-region > .settings-tabs[role='tablist'] {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+.settings-scroll-region > .settings-tabs[role='tablist'] .settings-tab {
+  flex: none;
+  white-space: nowrap;
 }
 
 .settings-page.settings-page-interactive.settings-scrollbar-visible {

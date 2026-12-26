@@ -393,9 +393,12 @@ class McpSecurityInspector:
         if surface == "tool_metadata":
             payload_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
             backend_model = getattr(backend, "model_id", None) or getattr(backend, "model", None)
+            from app.services.run_usage import AuxiliaryModel
+
+            raw_backend = backend.backend if isinstance(backend, AuxiliaryModel) else backend
             metadata_cache_key = (
                 user_id,
-                type(backend).__qualname__,
+                type(raw_backend).__qualname__,
                 backend_model,
                 policy.deterministic_scanner,
                 policy.model_mode,

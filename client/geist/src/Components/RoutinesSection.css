@@ -1,0 +1,84 @@
+.routine-section,
+.routine-section .settings-subsection,
+.routine-section .settings-field {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.routine-section .form-control {
+  padding: 8px 10px;
+  min-height: 38px;
+  font-size: 0.875rem;
+}
+
+.routine-section textarea {
+  resize: vertical;
+}
+
+.routine-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+  gap: 12px;
+}
+
+.routine-card,
+.routine-bar {
+  padding: 14px;
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-lg);
+  overflow-wrap: anywhere;
+}
+
+.routine-card,
+.routine-history {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.routine-row,
+.routine-bar,
+.routine-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.routine-bar {
+  background: var(--geist-color-surface-muted);
+  justify-content: space-between;
+}
+
+.routine-preview {
+  border-inline-start: 3px solid var(--geist-color-accent);
+  padding: 6px 10px;
+  background: var(--geist-color-surface-muted);
+}
+
+.routine-section .routine-prompt {
+  white-space: pre-wrap;
+  max-height: 12rem;
+  overflow: auto;
+}
+
+.routine-history {
+  border-top: 1px solid var(--geist-color-border);
+  padding-top: 10px;
+}
+
+.routine-details > summary {
+  cursor: pointer;
+}
+
+.routine-details[open] > :not(summary) {
+  margin-top: 12px;
+}
+
+.routine-section a {
+  color: var(--geist-color-accent-strong);
+}
+
+.routine-section input[type="checkbox"] {
+  accent-color: var(--geist-color-accent);
+}

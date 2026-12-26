@@ -23,6 +23,7 @@ from agents.models.tool_calling import (
     ModelEvent,
     ModelRequestConfig,
     ModelTurn,
+    ModelUsage,
     ToolDefinition,
 )
 
@@ -49,7 +50,7 @@ class MLXVLMBackend:
             str(snapshot.resolve(strict=True)), local_files_only=True, trust_remote_code=False
         )
 
-    def _stream(self, messages: list[ChatMessage]) -> Iterator[str]:
+    def _stream(self, messages: list[ChatMessage], turn: ModelTurn | None = None) -> Iterator[str]:
         from mlx_vlm import stream_generate
 
         with ExitStack() as resources:
@@ -94,19 +95,29 @@ class MLXVLMBackend:
             resources.callback(stream.close)
             stops = _normalize_stops(self.stop)
             pending = ""
+            last = None
             for chunk in stream:
+                last = chunk
                 pending += chunk.text
                 stop = _first_stop_index(pending, stops)
                 if stop is not None:
                     if stop:
                         yield pending[:stop]
-                    return
+                    break
                 count = len(pending) - _stop_prefix_length(pending, stops)
                 if count:
                     yield pending[:count]
                     pending = pending[count:]
-            if pending:
-                yield pending
+            else:
+                if pending:
+                    yield pending
+            if turn is not None and last is not None:
+                turn.usage = ModelUsage.from_provider(
+                    {
+                        "prompt_tokens": getattr(last, "prompt_tokens", None),
+                        "generation_tokens": getattr(last, "generation_tokens", None),
+                    }
+                )
 
     def stream_model_turn(
         self,
@@ -116,12 +127,14 @@ class MLXVLMBackend:
     ) -> Iterator[ModelEvent]:
         if tools:
             raise ValueError("This vision runtime does not support tool calls")
+        turn = ModelTurn(finish_reason="stop")
         text = []
-        with closing(self._stream(messages)) as stream:
+        with closing(self._stream(messages, turn)) as stream:
             for delta in stream:
                 text.append(delta)
                 yield ModelEvent.text_delta(delta)
-        yield ModelEvent.turn_complete(ModelTurn(text="".join(text), finish_reason="stop"))
+        turn.text = "".join(text)
+        yield ModelEvent.turn_complete(turn)
 
     def complete_messages(
         self,

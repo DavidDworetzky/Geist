@@ -1,0 +1,78 @@
+.routine-sources,
+.routine-page-preview,
+.routine-page-history,
+.routine-page-result,
+.routine-page-citation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.routine-sources {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-lg);
+  gap: 16px;
+}
+
+.routine-sources legend {
+  padding: 0 6px;
+}
+
+.routine-source-row,
+.routine-source-approval {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.routine-source-approval {
+  flex-wrap: nowrap;
+  cursor: pointer;
+  font-size: 0.875rem;
+}
+
+.routine-source-approval input {
+  flex-shrink: 0;
+  accent-color: var(--geist-color-accent);
+}
+
+.routine-page-result {
+  border-inline-start: 3px solid var(--geist-color-accent);
+  border-radius: 4px;
+  background: var(--geist-color-surface-muted);
+  padding: 12px;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.routine-page-citation {
+  gap: 2px;
+}
+
+.routine-page-text,
+.routine-page-result p {
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  max-height: 15rem;
+  overflow: auto;
+}
+
+.routine-page-history {
+  margin-bottom: 12px;
+}
+
+.routine-page-history summary {
+  cursor: pointer;
+  color: var(--geist-color-accent-strong);
+}
+
+.routine-page-history details .routine-page-text {
+  margin-top: 8px;
+}

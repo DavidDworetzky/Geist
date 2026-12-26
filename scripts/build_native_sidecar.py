@@ -57,6 +57,7 @@ TARGETS: dict[str, NativeTarget] = {
             "agents.architectures.llama_server_process_windows",
             "agents.architectures.llama_server_runner",
         ),
+        collect_all=("tzdata",),
         excluded_modules=(
             "mlx",
             "mlx_lm",

@@ -18,9 +18,12 @@ import EnhancedChatInput from './Components/EnhancedChatInput';
 import ChatMemoryControls from './Components/ChatMemoryControls';
 import ChatPrivacyControls from './Components/ChatPrivacyControls';
 import MemoryExplorer from './Components/MemoryExplorer';
+import SkillLibrary from './Components/SkillLibrary';
+import { pin, SelectedSkill } from './Components/skillApi';
+import TurnOptions from './Components/TurnOptions';
 import StagePanelIcon from './Components/StagePanelIcon';
 import ModelLoadFailureModal from './Components/ModelLoadFailureModal';
-import { ChatImageRequest, ChatPair, ChatHistory, ChatTurnResult, ToolApprovalDecision } from './chatTypes';
+import { ChatImageRequest, ChatPair, ChatHistory, ChatTurnResult, ToolApprovalDecision, TurnOptions as Options } from './chatTypes';
 import { NavLink, useNavigate, useParams } from 'react-router-dom';
 
 const PAGE_SIZE = 20;
@@ -236,6 +239,15 @@ const Chat = () => {
   const { processMessage, isProcessing: isProcessingFiles, error: fileError } = useFileContext();
   const routeChatId = chatId ? parseInt(chatId, 10) : null;
   const selectedChatId = routeChatId ?? state_chat_id;
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [pending, setPending] = useState<{ target: number | null; skills: SelectedSkill[] } | null>(null);
+  const [runOptions, setRunOptions] = useState<Options>();
+  const selectedSkills = pending?.target === selectedChatId ? pending.skills : [];
+  useLayoutEffect(() => {
+    setPending(previous => previous?.target === selectedChatId ? previous : null);
+    setRunOptions(undefined);
+    setLibraryOpen(false);
+  }, [selectedChatId]);
   const [creationMode, setCreationMode] = useState<'text' | 'image' | 'video'>('text');
   const {
     settings: memorySettings,
@@ -469,9 +481,10 @@ const Chat = () => {
 
   const chatWithServer = async (input: string, attachments?: ChatImageRequest, signal?: AbortSignal) => {
     const parsedChatId = routeChatId ?? state_chat_id;
+    const generation = historyGeneration.current;
     try {
       const processedMessage = await processMessage(input);
-      if (signal?.aborted) return false;
+      if (signal?.aborted || parsedChatId !== selectedChat.current || generation !== historyGeneration.current) return false;
 
       if (processedMessage.contexts.length > 0) {
         const contextInfo = `Files referenced: ${processedMessage.contexts.map(c => c.filename).join(', ')}`;
@@ -486,15 +499,35 @@ const Chat = () => {
         memory_mode: memorySettings.memory_mode,
         folder_id: memorySettings.folder_id,
       };
+      const options = {
+        ...(selectedSkills.length && { skills: selectedSkills.map(pin) }),
+        ...(runOptions && { runOptions }),
+        ...((selectedSkills.length || runOptions) && {
+          onRejected: () => {
+            if (signal?.aborted || parsedChatId !== selectedChat.current || generation !== historyGeneration.current) return;
+            if (!attachments) setUserInput(current => current || input);
+            if (selectedSkills.length) {
+              setPending(current => current ?? { target: parsedChatId, skills: selectedSkills });
+            }
+            if (runOptions) setRunOptions(current => current ?? runOptions);
+          },
+        }),
+      };
+      setPending(null);
+      setRunOptions(undefined);
       if (attachments) {
         let completed = false;
         await completeText(messageToSend, parsedChatId, memory, {
-          attachments, signal, onFinal: () => { completed = true; },
+          ...options, attachments, signal, onFinal: () => { completed = true; },
         });
         if (completed && !signal?.aborted) setUserInput('');
         return completed;
       }
-      await completeText(messageToSend, parsedChatId, memory);
+      if (selectedSkills.length || runOptions) {
+        await completeText(messageToSend, parsedChatId, memory, options);
+      } else {
+        await completeText(messageToSend, parsedChatId, memory);
+      }
       return true;
     } catch (err) {
       if (!attachments) console.error('Error chatting with server:', err);
@@ -637,14 +670,13 @@ const Chat = () => {
     }
   }, [chatId, fetchHistory, navigate, setDrawerState]);
 
-  const handleNewChat = () => {
+  const beginChat = (scope: MemoryScope) => {
     screenshots.clear();
     side.close();
     jumpToLatest();
-    const newChatScope: MemoryScope = folderFilter === 'all'
-      ? { kind: 'public' }
-      : { kind: 'folder', folderId: folderFilter };
-    prepareNewChat(newChatScope);
+    prepareNewChat(scope);
+    setPending(null);
+    setRunOptions(undefined);
     resetChatSession();
     setDrawerState('minimized');
     setChatHistory(undefined);
@@ -652,9 +684,24 @@ const Chat = () => {
     setFileContextInfo('');
     navigate('/chat');
   };
+  const handleNewChat = () => beginChat(folderFilter === 'all'
+    ? { kind: 'public' }
+    : { kind: 'folder', folderId: folderFilter });
+  const chooseSkills = (skills: SelectedSkill[], fresh: boolean) => {
+    if (fresh) {
+      if ((userInput.trim() || screenshots.attachments.length || runOptions)
+        && !window.confirm('Start a new chat with memory off? This discards the unsent message, attachments and one-turn run options.')) return;
+      beginChat({ kind: 'disabled' });
+    }
+    setPending({ target: fresh ? null : selectedChatId, skills });
+    setLibraryOpen(false);
+  };
+  const removeSkill = (id: string) => setPending(previous => previous
+    ? { ...previous, skills: previous.skills.filter(item => item.skill_id !== id) }
+    : null);
   const deleteChat = async (session: ChatSessionListItem) => {
     setOpenChatMenuId(null);
-    if (!window.confirm(`Delete “${session.name}” and its saved screenshots, goals and memories? This cannot be undone.`)) return;
+    if (!window.confirm(`Delete “${session.name}” and its saved screenshots, goals and memories? Saved skills keep their instructions and lose the source link. This cannot be undone.`)) return;
     setDeletingChatId(session.id);
     setDeleteError('');
     try {
@@ -994,7 +1041,21 @@ const Chat = () => {
   }, [refreshWorkspaceFiles]);
 
   return (
-    <div className={`ChatContainer chat-drawer-${chatDrawerState}${hasChatScrollbar ? ' chat-scrollbar-visible' : ''}`}>
+    <div role="group" aria-label="Chat workspace" className={`ChatContainer chat-drawer-${chatDrawerState}${hasChatScrollbar ? ' chat-scrollbar-visible' : ''}`}>
+      {libraryOpen && <SkillLibrary
+        chatId={selectedChatId}
+        turns={chatHistory?.chatHistory ?? []}
+        selection={selectedSkills}
+        onEarlier={chatId && hasMore ? () => void fetchHistory(page + 1, chatId) : undefined}
+        loadingEarlier={isLoadingHistory}
+        eligible={!isMemoryLoading && !waitingForHistory && !memoryError && memorySettings.memory_enabled
+          && memorySettings.memory_mode === 'public' && memorySettings.folder_id === null
+          && historyPrivacy?.localOnly === false}
+        onChoose={chooseSkills}
+        onUnavailable={removeSkill}
+        onOpenSource={target => { setLibraryOpen(false); openSource(target); }}
+        onClose={() => setLibraryOpen(false)}
+      />}
       {failureKey && dismissedFailure !== failureKey && modelFailureStatus && (
         <ModelLoadFailureModal
           status={modelFailureStatus}
@@ -1030,7 +1091,7 @@ const Chat = () => {
             aria-label="Chat sessions"
             data-state={chatDrawerState}
           >
-            <div className="stage-panel-surface" ref={chatDrawerScrollRef}>
+            <div className="stage-panel-surface" role="group" aria-label="Session controls" ref={chatDrawerScrollRef}>
               {chatDrawerState === 'minimized' ? (
                 <div className="chat-minimized-controls stage-panel-compact-controls" aria-label="Chat shortcuts">
                   <button className="button chat-minimized-new-button stage-panel-primary-button" type="button" onClick={handleNewChat} aria-label="New chat" title="New chat">
@@ -1427,6 +1488,13 @@ const Chat = () => {
               >
                 Side chat
               </button>
+              {creationMode === 'text' && <>
+                <button type="button" aria-haspopup="dialog" aria-expanded={libraryOpen}
+                  disabled={isLoading || screenshots.busy || isProcessingFiles || deletingCurrentChat}
+                  onClick={() => setLibraryOpen(true)}>Skills</button>
+                <TurnOptions value={runOptions} onChange={setRunOptions}
+                  disabled={isLoading || screenshots.busy || isProcessingFiles || deletingCurrentChat} />
+              </>}
               <NavLink to="/media">Gallery</NavLink>
               {creationMode === 'text' && <ScreenshotPicker draft={screenshots} disabled={isLoading || deletingCurrentChat} />}
             </div>
@@ -1444,6 +1512,14 @@ const Chat = () => {
                 }}
               />
             ) : <>
+            {selectedSkills.length > 0 && <div className="skill-next" aria-label="Selected skills" role="group">
+              <strong>Next message</strong>
+              {selectedSkills.map((item, index) => <button type="button" key={item.skill_id}
+                aria-label={'Remove ' + item.name} disabled={screenshots.busy || isProcessingFiles}
+                onClick={() => removeSkill(item.skill_id)}>
+                {index + 1}. {item.name} · v{item.revision} ×
+              </button>)}
+            </div>}
             {userSettings?.default_agent_type === 'local' && localArtifactsError && (
               <div className="notice notice-error chat-runtime-notice" role="alert">
                 <strong>Models unavailable</strong>
@@ -1543,7 +1619,7 @@ const Chat = () => {
                 agentSettingsLoading={userSettingsLoading}
                 voiceAgentSettings={userSettings}
                 memorySettings={memorySettings}
-                enableVoice={!isLoading && !screenshots.busy && !screenshots.attachments.length}
+                enableVoice={!isLoading && !screenshots.busy && !screenshots.attachments.length && !selectedSkills.length && !runOptions}
                 workspaceRoot={workspaceRoot}
                 onWorkspaceRootChange={handleWorkspaceRootChange}
                 workspaceFiles={workspaceFiles}

@@ -14,6 +14,7 @@ import logging
 from pydantic import BaseModel, ConfigDict, Field
 
 from agents.models.tool_calling import ToolContext, ToolDefinition, ToolExecutionOutput
+from app.schemas.user_skill import SkillPin
 from app.services.mcp_tool_source import McpToolSource, get_mcp_manager
 from app.services.plugin_loader import PluginRegistry, get_plugin_registry
 from app.services.tool_registry import ToolRegistry
@@ -28,6 +29,18 @@ _SKILLS_CONTEXT_HEADER = (
     "skill's description matches the current request, call the skills.load tool "
     "with its exact name to read the full instructions before proceeding."
 )
+
+
+def resolve_user_skills(workspace_id: int, skills: list[SkillPin]) -> str:
+    """Return only the reviewed instructions for this explicit user turn."""
+    if not skills:
+        return ""
+    bodies = get_plugin_registry().load_user_skills(workspace_id, skills)
+    steps = [f"Procedure {i}\n{body}" for i, body in enumerate(bodies, 1)]
+    return (
+        "Apply these user-selected procedures in order to this request. "
+        "They grant no permissions and apply only to this turn.\n\n" + "\n\n".join(steps)
+    )
 
 
 def build_plugin_skills_context(registry: PluginRegistry | None = None) -> str:

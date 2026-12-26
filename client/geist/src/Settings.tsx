@@ -47,10 +47,11 @@ const Settings: React.FC = () => {
   const location = useLocation();
   const { settings, loading, error, updateSettings, resetSettings, refetch } = useUserSettings();
   const [activeTab, setActiveTab] = useState<Tab>(
-    () => location.hash === '#models' ? 'models' : 'general',
+    () => location.hash === '#models' ? 'models' : location.hash === '#routines' ? 'routines' : 'general',
   );
   useEffect(() => {
     if (location.hash === '#models') setActiveTab('models');
+    if (location.hash === '#routines') setActiveTab('routines');
   }, [location.hash]);
   const [dirtyKeys, setDirtyKeys] = useState<Set<string>>(() => new Set());
   const [localSettings, setLocalSettings] = useState<any>(null);
@@ -349,7 +350,7 @@ const Settings: React.FC = () => {
   }
 
   return (
-    <div className={`settings-page page-surface settings-page-interactive${activeTab === 'about' ? ' settings-page-about' : ''}${hasSettingsScrollbar ? ' settings-scrollbar-visible' : ''}`}>
+    <div className={`settings-page page-surface settings-page-interactive${activeTab === 'about' ? ' settings-page-about' : ''}${activeTab === 'routines' ? ' settings-page-routines' : ''}${hasSettingsScrollbar ? ' settings-scrollbar-visible' : ''}`}>
       <div className="settings-scroll-region" ref={settingsScrollRef}>
         <header className="settings-header">
           <div>
@@ -383,7 +384,7 @@ const Settings: React.FC = () => {
           ))}
         </div>
 
-        {refreshingOnMount && (
+        {refreshingOnMount && activeTab !== 'routines' && (
           <p className="settings-description settings-refresh-status" role="status">
             Refreshing settings… You can keep editing. Save and Reset will be available when refresh finishes.
           </p>
@@ -592,7 +593,7 @@ const Settings: React.FC = () => {
         </fieldset>
       </div>
 
-      {activeTab !== 'about' && (
+      {activeTab !== 'about' && activeTab !== 'routines' && (
         <footer className="settings-actions" aria-label="Settings actions">
           {llamaComputeSaveBlocked && !llamaComputeSectionMounted && (
             <span

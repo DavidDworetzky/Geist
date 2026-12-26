@@ -25,6 +25,7 @@ from agents.models.tool_calling import (
     ModelEvent,
     ModelRequestConfig,
     ModelTurn,
+    ModelUsage,
     ToolCall,
     ToolDefinition,
     ToolExecutionOutput,
@@ -648,7 +649,7 @@ def test_mlx_lm_native_turn_preserves_tool_history_and_parses_call(tool_format):
         )
     )
 
-    rendered_messages, rendered_tools = backend.stream_messages.call_args.args
+    rendered_messages, rendered_tools, _ = backend.stream_messages.call_args.args
     assert rendered_messages[1] == {"role": "assistant", "content": "Earlier answer"}
     assert rendered_tools[0]["function"]["name"] == safe_name
     turn = events[-1].turn
@@ -838,7 +839,9 @@ def test_qwen3_stream_warns_for_unsupported_penalties_and_cross_chunk_stop(caplo
     make_sampler.assert_called_once_with(temp=1.0, top_p=0.95, top_k=20)
     make_logits_processors.assert_called_once_with()
     assert "presence/frequency penalties" in caplog.text
-    backend._stream_prompt.assert_called_once_with("rendered prompt", "sampler", logits_processors)
+    backend._stream_prompt.assert_called_once_with(
+        "rendered prompt", "sampler", logits_processors, None
+    )
     assert stream.gi_frame is None
 
 
@@ -878,7 +881,7 @@ def test_non_qwen_stream_omits_top_k_and_empty_logits_processors():
 
     make_sampler.assert_called_once_with(temp=0.7, top_p=0.9)
     make_logits_processors.assert_called_once_with()
-    backend._stream_prompt.assert_called_once_with("rendered prompt", "sampler", None)
+    backend._stream_prompt.assert_called_once_with("rendered prompt", "sampler", None, None)
 
 
 def test_mlx_lm_uses_a_thread_local_generation_stream():
@@ -980,12 +983,16 @@ def test_mlx_lm_reuses_an_exact_conversation_prefix(monkeypatch):
     with patch.dict(sys.modules, modules):
         assert "".join(backend.stream_messages([{"role": "user", "content": "x"}])) == "A"
         backend.tokenizer.encode.side_effect = ([1, 2, 9, 3, 4],)
-        assert "".join(backend.stream_messages([{"role": "user", "content": "y"}])) == "B"
+        backend.stop = "Beta"  # Delay the final delta until the generation lock is released.
+        events = backend.stream_model_turn([ChatMessage("user", "y")], [], ModelRequestConfig())
+        assert next(events).text == "B"
+        assert backend.last_stats["cached_prompt_tokens"] == 3
+        backend.last_stats = {"prompt_tokens": 100, "generation_tokens": 55}
+        assert next(events).turn.usage == ModelUsage(5, 1)
 
     assert calls[0][0][2] == (1, 2)
     assert calls[1][0][2] == (3, 4)
     assert calls[1][1]["prompt_cache"] is prompt_cache
-    assert backend.last_stats["cached_prompt_tokens"] == 3
     cache_module.make_prompt_cache.assert_called_once_with(backend.model)
 
 
@@ -1090,4 +1097,3 @@ def test_mlx_runtime_imports_with_installed_setuptools():
 
     result = mx.add(mx.array([1.0, 2.0]), mx.array([3.0, 4.0]))
     assert result.tolist() == [4.0, 6.0]
-

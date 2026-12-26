@@ -248,7 +248,7 @@ def test_upgrade_adopts_pre_mcp_schema(tmp_path, missing_permissions, missing_mc
 
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "4d3ac1958b02"
+                "65e195a70b4c"
             }
             assert connection.execute(text("SELECT COUNT(*) FROM mcp_server")).scalar_one() == 0
     finally:
@@ -273,6 +273,8 @@ def test_versioned_compute_parent_upgrade_adds_permissions(tmp_path):
             connection.execute(text("ALTER TABLE user_settings DROP COLUMN agent_permissions"))
             connection.execute(text("ALTER TABLE user_settings DROP COLUMN agentic_mode_enabled"))
             connection.execute(text("DROP TABLE agent_goal"))
+            connection.execute(text("DROP TABLE page_version"))
+            connection.execute(text("DROP TABLE routine_delivery"))
             connection.execute(text("DROP TABLE agent_routine_run"))
             connection.execute(text("DROP TABLE agent_routine"))
         config = _alembic_config()
@@ -280,7 +282,7 @@ def test_versioned_compute_parent_upgrade_adds_permissions(tmp_path):
         upgrade_database()
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "4d3ac1958b02"
+                "65e195a70b4c"
             }
             connection.execute(text("SELECT agent_permissions FROM user_settings"))
     finally:
@@ -329,7 +331,7 @@ def test_upgrade_adopts_combined_unversioned_legacy_schema(tmp_path):
 
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "4d3ac1958b02"
+                "65e195a70b4c"
             }
             assert connection.execute(text("SELECT COUNT(*) FROM mcp_server")).scalar_one() == 0
             assert connection.execute(text("SELECT COUNT(*) FROM media_job")).scalar_one() == 0
@@ -380,7 +382,7 @@ def test_one_off_migration_preserves_existing_disabled_routine(tmp_path):
                 )
             ).one() == ("Existing", "Keep this prompt", 0, "2026-01-01 00:00:00", 0)
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "4d3ac1958b02"
+                "65e195a70b4c"
             }
     finally:
         Session.remove()
@@ -459,7 +461,7 @@ def test_bare_alembic_upgrade_seeds_default_workspace(tmp_path):
             ).one()
             assert row == ("default", None, "Local Workspace", None, None)
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "4d3ac1958b02"
+                "65e195a70b4c"
             }
             assert connection.execute(text("SELECT COUNT(*) FROM mcp_server")).scalar_one() == 0
     finally:
@@ -491,7 +493,7 @@ def test_upgrade_adopts_workspace_schema_missing_only_local_artifact(tmp_path):
 
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "4d3ac1958b02"
+                "65e195a70b4c"
             }
             columns = {
                 row[1] for row in connection.execute(text("PRAGMA table_info(user_settings)"))
@@ -585,7 +587,7 @@ def test_legacy_adoption_preserves_data_and_backup(
 
     _validate_legacy_schema(Base.metadata, engine)
     with engine.connect() as connection:
-        assert MigrationContext.configure(connection).get_current_heads() == ("4d3ac1958b02",)
+        assert MigrationContext.configure(connection).get_current_heads() == ("65e195a70b4c",)
         assert connection.execute(text("SELECT user_id, workspace_key FROM geist_user")).one() == (
             52,
             "default",
@@ -619,6 +621,38 @@ def test_legacy_adoption_preserves_data_and_backup(
     with engine.connect() as connection:
         assert connection.execute(text("SELECT COUNT(*) FROM geist_user")).scalar_one() == 1
         assert connection.execute(text("SELECT COUNT(*) FROM agent_goal")).scalar_one() == 1
+
+
+def test_upgrade_preserves_routine_runs_and_keeps_monitor_reference(legacy_database):
+    from app.models.database.geist_user import GeistUser
+
+    _, engine = legacy_database
+    Base.metadata.create_all(engine)
+    config = _alembic_config()
+    command.stamp(config, "head")
+    command.downgrade(config, "4d3ac1958b02")
+    with engine.begin() as connection:
+        connection.execute(GeistUser.__table__.insert().values(user_id=52, username="operator"))
+        connection.execute(text(
+            "INSERT INTO agent_routine (routine_id,user_id,name,prompt,interval_minutes,enabled,run_once_requested) "
+            "VALUES (41,52,'Existing','Keep me',60,1,0)"
+        ))
+        connection.execute(text(
+            "INSERT INTO agent_routine_run (run_id,routine_id,user_id,scheduled_for,started_at,status) "
+            "VALUES (11,41,52,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'succeeded')"
+        ))
+    upgrade_database()
+    upgrade_database()
+    with engine.connect() as connection:
+        assert connection.execute(text(
+            "SELECT prompt,scheduled_count,approval_status,max_turns FROM agent_routine WHERE routine_id=41"
+        )).one() == ("Keep me", 0, "approved", 8)
+        assert connection.execute(text(
+            "SELECT status,skill_revision FROM agent_routine_run WHERE run_id=11"
+        )).one() == ("succeeded", None)
+        assert not connection.execute(text("PRAGMA foreign_key_check")).all()
+        assert any(row[3]=="predecessor_routine_id" and row[6]=="RESTRICT"
+                   for row in connection.execute(text("PRAGMA foreign_key_list(agent_routine)")))
 
 
 def test_adopts_complete_unversioned_pre_media_database(legacy_database):
@@ -656,7 +690,7 @@ def test_unversioned_pre_routine_run_history_schema_not_classified_as_current(le
     upgrade_database()
     _validate_legacy_schema(Base.metadata, engine)
     with engine.connect() as connection:
-        assert set(MigrationContext.configure(connection).get_current_heads()) == {"4d3ac1958b02"}
+        assert set(MigrationContext.configure(connection).get_current_heads()) == {"65e195a70b4c"}
         assert connection.execute(text("SELECT COUNT(*) FROM agent_routine_run")).scalar_one() == 0
 
 
@@ -784,6 +818,8 @@ def test_upgrade_preserves_existing_oauth_connection(legacy_database, versioned)
         if versioned:
             # Reproduce this PR's original schema before the main branch merge.
             connection.execute(text("DROP TABLE agent_goal"))
+            connection.execute(text("DROP TABLE page_version"))
+            connection.execute(text("DROP TABLE routine_delivery"))
             connection.execute(text("DROP TABLE agent_routine_run"))
             connection.execute(text("DROP TABLE agent_routine"))
             for column in (
@@ -806,7 +842,7 @@ def test_upgrade_preserves_existing_oauth_connection(legacy_database, versioned)
 
     _validate_legacy_schema(Base.metadata, engine)
     with engine.connect() as connection:
-        assert MigrationContext.configure(connection).get_current_heads() == ("4d3ac1958b02",)
+        assert MigrationContext.configure(connection).get_current_heads() == ("65e195a70b4c",)
         assert connection.execute(
             text("SELECT provider, client_id, credential_id FROM mcp_oauth_connection")
         ).one() == ("google", "test-client", "a" * 32)
@@ -843,7 +879,7 @@ def test_routine_cron_and_run_history_upgrade_preserves_existing_routines(tmp_pa
 
         with engine.connect() as connection:
             assert set(MigrationContext.configure(connection).get_current_heads()) == {
-                "4d3ac1958b02"
+                "65e195a70b4c"
             }
             assert connection.execute(
                 text(

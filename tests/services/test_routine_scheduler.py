@@ -29,6 +29,19 @@ def _routine(routine_id=1, name="digest", user_id=1) -> AgentRoutineModel:
     )
 
 
+def test_replacement_process_stays_paused_until_explicit_resume(monkeypatch):
+    monkeypatch.setenv("GEIST_ROUTINE_START_PAUSED", "1")
+    claimed = []
+    scheduler = RoutineScheduler(
+        runner=lambda *_: None,
+        due_loader=lambda: [_routine()],
+        routine_claimer=lambda item: claimed.append(item.routine_id) or True,
+    )
+    assert scheduler.run_due_once() == 0 and not claimed
+    scheduler.resume()
+    assert scheduler.run_due_once() == 1 and claimed == [1]
+
+
 def test_run_due_once_claims_before_running():
     order = []
 
@@ -395,9 +408,7 @@ def test_run_routine_local_override_shares_active_cache_and_never_evicts_default
         "get_active_agent",
         lambda agent_type: active_calls.append(agent_type) or cached_default_agent,
     )
-    monkeypatch.setattr(
-        main, "_phase_out_agent_safely", lambda agent: phased_out.append(agent)
-    )
+    monkeypatch.setattr(main, "_phase_out_agent_safely", lambda agent: phased_out.append(agent))
     monkeypatch.setattr(
         main.UserSettingsService,
         "get_or_create_workspace_settings_by_id",
@@ -428,7 +439,9 @@ def test_run_routine_local_override_shares_active_cache_and_never_evicts_default
         non_default_local = _routine(user_id=42)
         non_default_local.agent_type = "local"
         non_default_local.model = "meta-llama/Llama-3.2-3B-Instruct"
-        with pytest.raises(RoutineExecutionError, match="does not match the active workspace local"):
+        with pytest.raises(
+            RoutineExecutionError, match="does not match the active workspace local"
+        ):
             main.run_routine(non_default_local)
 
         assert main.agent_cache[main.AgentType.LOCALAGENT] is cached_default_agent
@@ -513,3 +526,212 @@ def test_user_settings_local_override_with_unset_default_and_strict_zdr_endpoint
         ),
     )
     assert created_endpoints == ["https://openrouter.ai/api/v1/chat/completions"]
+
+
+def test_pause_between_claims_and_resume_without_duplicate_worker(monkeypatch):
+    ran = []
+    claim_ids = []
+
+    def run(routine, cancellation):
+        ran.append(routine.routine_id)
+        scheduler.pause()
+        assert not cancellation.is_set()
+
+    def claim(routine):
+        claim_ids.append(routine.routine_id)
+        return True
+
+    scheduler = RoutineScheduler(
+        runner=run,
+        due_loader=lambda: [_routine(1), _routine(2)] if not ran else [_routine(2)],
+        routine_claimer=claim,
+    )
+    assert scheduler.run_due_once() == 1
+    assert scheduler.run_due_once() == 0
+    assert ran == claim_ids == [1]
+    scheduler.resume()
+    assert scheduler.run_due_once() == 1
+    assert ran == claim_ids == [1, 2]
+
+
+def test_drain_allows_current_result_then_prevents_claims_until_resume(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    finalized = []
+    successful = []
+    item = _routine()
+    item.active_run_id = 71
+
+    def runner(routine, cancellation):
+        entered.set()
+        release.wait(timeout=3)
+        if not cancellation.is_set():
+            successful.append(routine.active_run_id)
+
+    monkeypatch.setattr(
+        "app.services.routine_scheduler.next_due_at", lambda user_id: item.next_run_at
+    )
+    monkeypatch.setattr(
+        "app.services.routine_scheduler.finish_routine_run", lambda *args, **kwargs: True
+    )
+    scheduler = RoutineScheduler(
+        runner=runner,
+        poll_interval_seconds=3600,
+        due_loader=lambda: [item],
+        routine_claimer=lambda routine: True,
+        on_finalized=finalized.append,
+    )
+    try:
+        scheduler.start()
+        assert entered.wait(timeout=2)
+        first_thread = scheduler._thread
+        scheduler.start()
+        assert scheduler._thread is first_thread
+        assert scheduler.drain(timeout=0) is False
+        status = scheduler.health(1)
+        assert status["active_run_id"] == 71 and status["paused"] and status["healthy"]
+        assert status["next_due_at"] == item.next_run_at and status["last_poll_at"]
+        release.set()
+        assert scheduler.drain(timeout=2) is True
+        assert successful == finalized == [71]
+        assert scheduler.health(1)["active_run_id"] is None
+        assert scheduler.run_due_once() == 0
+    finally:
+        release.set()
+        scheduler.stop(timeout=2)
+
+
+def test_cancel_active_records_once_even_when_provider_exits_immediately(monkeypatch):
+    entered = threading.Event()
+    recorded = []
+    callbacks = []
+    item = _routine()
+    item.active_run_id = 35
+
+    def runner(routine, cancellation):
+        entered.set()
+        cancellation.wait(timeout=3)
+        return 11
+
+    def finish(routine, status, error, *, chat_id):
+        recorded.append((routine.active_run_id, status))
+        return True
+
+    monkeypatch.setattr("app.services.routine_scheduler.finish_routine_run", finish)
+    scheduler = RoutineScheduler(
+        runner=runner,
+        due_loader=lambda: [item],
+        routine_claimer=lambda routine: True,
+        on_finalized=callbacks.append,
+        poll_interval_seconds=3600,
+    )
+    try:
+        scheduler.start()
+        assert entered.wait(timeout=2)
+        assert not scheduler.cancel_active(run_id=36)
+        assert scheduler.cancel_active(run_id=35)
+        assert scheduler.drain(timeout=2)
+        assert recorded == [(35, "cancelled")] and callbacks == [35]
+        assert not scheduler.cancel_active()
+    finally:
+        scheduler.stop(timeout=2)
+
+
+@pytest.mark.parametrize("during_finish", [False, True])
+def test_task_deadline_is_tighter_than_global_and_late_success_cannot_replace_it(
+    monkeypatch, during_finish
+):
+    release = threading.Event()
+    outcomes = []
+    callbacks = []
+    linked = []
+    item = _routine()
+    item.active_run_id = 39
+    item.timeout_seconds = 0.025
+
+    def worker(routine, cancellation):
+        release.wait(timeout=3)
+        return 17
+
+    def finish(routine, status, error, *, chat_id):
+        outcomes.append((status, error, chat_id))
+        if during_finish:
+            release.set()
+            scheduler._active_run.join(timeout=2)
+            assert not scheduler._active_run.is_alive()
+        return True
+
+    monkeypatch.setattr("app.services.routine_scheduler.finish_routine_run", finish)
+    monkeypatch.setattr(
+        "app.services.routine_scheduler.attach_interrupted_chat",
+        lambda routine, chat_id: linked.append((routine.active_run_id, chat_id)),
+    )
+    scheduler = RoutineScheduler(
+        runner=worker,
+        run_timeout_seconds=60,
+        due_loader=lambda: [item],
+        routine_claimer=lambda routine: True,
+        on_finalized=callbacks.append,
+    )
+    try:
+        assert scheduler.run_due_once() == 0
+        assert scheduler.blocked is not during_finish
+        assert scheduler.drain(timeout=0) is during_finish
+        assert outcomes[0][0] == "timed_out" and "already" in outcomes[0][1]
+        assert outcomes[0][2] is None and callbacks == [39]
+    finally:
+        release.set()
+        assert scheduler.drain(timeout=2)
+    assert not scheduler.blocked and len(outcomes) == 1 and callbacks == [39]
+    assert linked == [(39, 17)]
+
+
+def test_revocation_after_claim_does_not_start_runner(monkeypatch):
+    item = _routine()
+    item.active_run_id = 40
+    item.skill_id = "0" * 32
+    item.skill_revision = 2
+    outcomes = []
+
+    def revoked(routine):
+        raise ValueError("Pinned skill unavailable")
+
+    def finish(routine, status, error, *, chat_id):
+        outcomes.append((status, error))
+        return True
+
+    monkeypatch.setattr("app.services.routine_scheduler.resolve_routine_skill", revoked)
+    monkeypatch.setattr("app.services.routine_scheduler.finish_routine_run", finish)
+    scheduler = RoutineScheduler(
+        runner=lambda *args: pytest.fail("Revoked skill executed"),
+        due_loader=lambda: [item],
+        routine_claimer=lambda routine: True,
+    )
+    assert scheduler.run_due_once() == 0
+    assert outcomes == [("paused", "Pinned skill unavailable")]
+
+
+def test_unconfirmed_skill_after_provider_return_preserves_the_chat(monkeypatch):
+    item = _routine()
+    item.active_run_id = 41
+    item.skill_id = "a" * 32
+    item.skill_revision = 1
+    outcomes = []
+
+    def unavailable(routine):
+        raise RuntimeError("Database unavailable")
+
+    def finish(routine, status, error, *, chat_id):
+        outcomes.append((status, chat_id))
+        return True
+
+    monkeypatch.setattr("app.services.routine_scheduler.resolve_routine_skill", lambda _: "Task")
+    monkeypatch.setattr("app.services.routine_scheduler.check_routine_access", unavailable)
+    monkeypatch.setattr("app.services.routine_scheduler.finish_routine_run", finish)
+    scheduler = RoutineScheduler(
+        runner=lambda *_: 91,
+        due_loader=lambda: [item],
+        routine_claimer=lambda routine: True,
+    )
+    assert scheduler.run_due_once() == 0
+    assert outcomes == [("outcome_unknown", 91)]

@@ -1,4 +1,5 @@
 import datetime
+import threading
 
 from app.models.database.database import SessionLocal
 
@@ -71,6 +72,51 @@ def test_overdue_routine_outcome_is_unknown_without_replaying_or_rewriting_claim
     assert get_routine(routine.routine_id).last_status == "running"
 
 
+def test_restart_uses_claim_deadlines_in_routines_and_history_before_inbox_read(
+    workspace_client, monkeypatch
+):
+    from app.models.database.agent_routine import (
+        claim_routine_run,
+        create_routine,
+        get_routine,
+        list_routine_runs,
+    )
+
+    now = datetime.datetime.utcnow()
+    expected = {}
+    for name, age, timeout, status in (
+        ("Interrupted", 120, 5, "outcome_unknown"),
+        ("Still within budget", 120, 900, "running"),
+        ("Finalizing", 32, 30, "running"),
+    ):
+        started = now - datetime.timedelta(seconds=age)
+        item = create_routine(
+            1,
+            name,
+            "Work",
+            5,
+            now=started - datetime.timedelta(minutes=5),
+            timeout_seconds=timeout,
+            repeat_count=1,
+        )
+        assert claim_routine_run(item, now=started)
+        expected[item.routine_id] = status
+
+    # Neither a shorter nor a longer replacement timeout changes an existing claim.
+    for timeout in (1, 3600):
+        monkeypatch.setattr(
+            workspace_client.app.state.routine_scheduler, "run_timeout_seconds", timeout
+        )
+        items = workspace_client.get("/api/v1/routines/").json()
+        assert {row["routine_id"]: row["last_status"] for row in items} == expected
+        for key, status in expected.items():
+            [row] = workspace_client.get(f"/api/v1/routines/{key}/runs").json()
+            assert row["status"] == status
+            assert get_routine(key).last_status == "running"
+            [stored] = list_routine_runs(key, 1)
+            assert stored.status == "running" and stored.finished_at is None
+
+
 def test_routine_http_ownership_validation_and_disabled_run_now(workspace_client):
     from app.models.database.agent_routine import create_routine
 
@@ -121,7 +167,12 @@ def test_routine_cron_validation_model_choice_and_runs_endpoint(workspace_client
         {"name": "Apr31", "prompt": "Work", "cron_expression": "0 9 31 4 *"},
         {"name": "TooFast", "prompt": "Work", "cron_expression": "* * * * *"},
         {"name": "BadCron", "prompt": "Work", "cron_expression": "not a cron"},
-        {"name": "BadTz", "prompt": "Work", "cron_expression": "0 9 * * *", "timezone": "Mars/Phobos"},
+        {
+            "name": "BadTz",
+            "prompt": "Work",
+            "cron_expression": "0 9 * * *",
+            "timezone": "Mars/Phobos",
+        },
         {
             "name": "Mismatch",
             "prompt": "Work",
@@ -150,7 +201,10 @@ def test_routine_cron_validation_model_choice_and_runs_endpoint(workspace_client
     )
     assert blank_cron.status_code == 200
     assert blank_cron.json()["cron_expression"] is None
-    assert workspace_client.delete(f"/api/v1/routines/{blank_cron.json()['routine_id']}").status_code == 200
+    assert (
+        workspace_client.delete(f"/api/v1/routines/{blank_cron.json()['routine_id']}").status_code
+        == 200
+    )
 
     created = workspace_client.post(
         "/api/v1/routines/",
@@ -233,3 +287,156 @@ def test_routine_cron_validation_model_choice_and_runs_endpoint(workspace_client
 
     foreign = create_routine(2, "Foreign", "Private", 60)
     assert workspace_client.get(f"/api/v1/routines/{foreign.routine_id}/runs").status_code == 404
+
+
+def test_one_time_preview_creation_limits_and_request_validation(workspace_client):
+    base = "/api/v1/routines"
+    future = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=5)).isoformat()
+    preview = workspace_client.post(base + "/preview", json={"run_at": future})
+    assert preview.status_code == 200
+    assert preview.json()["occurrences"] == [future]
+    assert workspace_client.get(base + "/").json() == []
+    for body in (
+        {"run_at": "2000-01-01T12:00Z"},
+        {"run_at": "2100-01-01T12:00"},
+        {"run_at": future, "repeat_count": 2},
+        {"run_at": future, "cron_expression": "0 9 * * *"},
+        {"repeat_count": 0},
+        {"repeat_count": 10_001},
+        {"repeat_count": True},
+        {"repeat_count": 1.25},
+        {"missed_policy": "all"},
+        {"allowed_tools": ["*"]},
+        {"allowed_tools": ["tool with spaces"]},
+        {"max_turns": 25},
+        {"max_tool_calls": -1},
+        {"timeout_seconds": 4},
+        {"skill_revision": 2},
+        {"skill_id": "f" * 32},
+        {"approval_status": "approved"},
+    ):
+        assert (
+            workspace_client.post(
+                base + "/", json={"name": "Bad", "prompt": "Review", **body}
+            ).status_code
+            == 422
+        ), body
+    options = {
+        "run_at": future,
+        "max_turns": 4,
+        "max_tool_calls": 0,
+        "timeout_seconds": 45,
+        "allowed_tools": [],
+        "missed_policy": "skip",
+    }
+    created = workspace_client.post(
+        base + "/", json={"name": "Future", "prompt": "Review", **options}
+    )
+    assert created.status_code == 200
+    result = created.json()
+    assert all(result[k] == v for k, v in options.items())
+    assert result["next_run_at"] == future and result["repeat_count"] == 1
+    path = f"{base}/{result['routine_id']}"
+    assert workspace_client.put(path, json={"scheduled_count": 10}).status_code == 422
+    assert workspace_client.put(path, json={"max_turns": None}).status_code == 422
+    assert workspace_client.put(path, json={"run_at": "2000-01-01T12:00Z"}).status_code == 422
+    updated = workspace_client.put(path, json={"allowed_tools": ["docs.find"]})
+    assert updated.json()["allowed_tools"] == ["docs.find"]
+    assert workspace_client.put(path, json={"allowed_tools": None}).json()["allowed_tools"] is None
+
+
+def test_suggestion_review_is_workspace_scoped_and_single_use(workspace_client):
+    from app.models.database.agent_routine import create_routine
+
+    base = "/api/v1/routines"
+    path = base + "/suggestions"
+    other = create_routine(2, "Foreign", "Private", suggestion=True)
+    suggestion = workspace_client.post(
+        path, json={"name": "Digest", "prompt": "Review", "enabled": True}
+    ).json()
+    assert suggestion["approval_status"] == "pending" and suggestion["next_run_at"] is None
+    assert not suggestion["enabled"]
+    assert workspace_client.get(path).json() == [suggestion]
+    assert workspace_client.get(base + "/").json() == []
+    identifier = suggestion["routine_id"]
+    assert workspace_client.post(f"{base}/{identifier}/run_now").status_code == 404
+    assert workspace_client.put(f"{base}/{identifier}", json={"enabled": True}).status_code == 404
+    for decision in ("accept", "dismiss"):
+        assert workspace_client.post(f"{path}/{other.routine_id}/{decision}").status_code == 404
+    accepted = workspace_client.post(f"{path}/{identifier}/accept").json()
+    assert accepted["enabled"] and accepted["approval_status"] == "approved"
+    assert accepted["next_run_at"] and workspace_client.get(path).json() == []
+    assert workspace_client.post(f"{path}/{identifier}/accept").status_code == 404
+    again = workspace_client.post(path, json={"name": "Other", "prompt": "Review"}).json()
+    assert workspace_client.post(f"{path}/{again['routine_id']}/dismiss").status_code == 200
+    assert workspace_client.post(f"{path}/{again['routine_id']}/accept").status_code == 404
+    assert len(workspace_client.get(base + "/").json()) == 1
+
+
+def test_scheduler_controls_authentication_workspace_and_health(workspace_client, monkeypatch):
+    from app.models.database.agent_routine import create_routine
+    from app.services.routine_scheduler import RoutineScheduler
+
+    base = "/api/v1/routines/scheduler"
+    create_routine(2, "Other", "Private", interval_minutes=5)
+    due = create_routine(1, "Mine", "Review", interval_minutes=90)
+    scheduler = RoutineScheduler(lambda *_: None, enabled=True)
+    monkeypatch.setattr(workspace_client.app.state, "routine_scheduler", scheduler)
+    for route in ("health", "pause", "resume", "cancel", "drain"):
+        assert (
+            workspace_client.request(
+                "GET" if route == "health" else "POST",
+                base + "/" + route,
+                headers={"Authorization": "invalid"},
+            ).status_code
+            == 401
+        )
+    response = workspace_client.get(base + "/health")
+    assert response.status_code == 200
+    status = response.json()
+    assert (
+        datetime.datetime.fromisoformat(status["next_due_at"]).replace(tzinfo=None)
+        == due.next_run_at
+    )
+    assert status["version"] == 1
+    assert status["enabled"] and not status["running"] and status["active_run_id"] is None
+    assert workspace_client.post(base + "/pause").json()["paused"]
+    assert not workspace_client.post(base + "/resume").json()["paused"]
+    assert workspace_client.post(base + "/drain?timeout_seconds=0").json()["paused"]
+    assert workspace_client.post(base + "/drain?timeout_seconds=31").status_code == 422
+    assert workspace_client.post(base + "/cancel").status_code == 422
+
+
+def test_cancellation_requires_the_displayed_run_id(workspace_client, monkeypatch):
+    from app.models.database.agent_routine import create_routine, list_routine_runs
+    from app.services.routine_scheduler import RoutineScheduler
+
+    entered = threading.Event()
+    stopped = threading.Event()
+
+    def worker(item, cancellation):
+        entered.set()
+        if cancellation.wait(timeout=5):
+            stopped.set()
+
+    routine = create_routine(
+        1, "Current", "Work", 5, now=datetime.datetime.utcnow() - datetime.timedelta(minutes=6)
+    )
+    scheduler = RoutineScheduler(worker, enabled=True, poll_interval_seconds=3600)
+    monkeypatch.setattr(workspace_client.app.state, "routine_scheduler", scheduler)
+    base = "/api/v1/routines/scheduler"
+    try:
+        scheduler.start()
+        assert entered.wait(timeout=2)
+        active = workspace_client.get(base + "/health").json()["active_run_id"]
+        assert active is not None
+        assert workspace_client.post(base + "/cancel").status_code == 422
+        assert workspace_client.post(base + "/cancel?run_id=0").status_code == 422
+        stale = workspace_client.post(base + f"/cancel?run_id={active + 1}")
+        assert stale.json()["active_run_id"] == active and not stopped.is_set()
+        assert workspace_client.post(base + f"/cancel?run_id={active}").status_code == 200
+        assert stopped.wait(timeout=2) and scheduler.drain(timeout=2)
+        [run] = list_routine_runs(routine.routine_id, 1)
+        assert run.status == "cancelled" and run.run_id == active
+    finally:
+        scheduler.stop()

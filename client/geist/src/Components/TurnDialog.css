@@ -1,0 +1,262 @@
+.turn-dialog {
+  width: min(450px, 94vw);
+  max-height: 90vh;
+  max-width: 96vw;
+  padding: 0 20px 20px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--geist-color-text);
+  background: var(--geist-color-surface);
+  border: 1px solid var(--geist-color-border-strong);
+  border-radius: var(--geist-radius-lg);
+  box-shadow: var(--geist-shadow-panel);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.turn-dialog-wide {
+  width: min(880px, 94vw);
+}
+
+.turn-dialog::backdrop {
+  background: rgb(0 0 0 / 58%);
+}
+
+.turn-dialog header,
+.turn-actions,
+.skill-next {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.turn-dialog header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  justify-content: space-between;
+  background: var(--geist-color-surface);
+  border-bottom: 1px solid var(--geist-color-border);
+  padding-block: 14px;
+  margin-bottom: 15px;
+}
+
+.turn-dialog h2,
+.turn-dialog h3,
+.turn-dialog p {
+  margin: 0;
+}
+
+.turn-dialog h2 {
+  font-size: 1.15rem;
+}
+
+.turn-dialog h3 {
+  font-size: 1rem;
+}
+
+.turn-dialog small,
+.turn-dialog p {
+  color: var(--geist-color-text-muted);
+}
+
+.turn-dialog > p {
+  margin-bottom: 10px;
+}
+
+.turn-dialog [role='alert'],
+.turn-dialog button.turn-danger:not(.button) {
+  color: var(--geist-color-danger);
+}
+
+.turn-dialog [role='status'] {
+  color: var(--geist-color-accent-strong);
+}
+
+.turn-dialog button:not(.button),
+.skill-next button {
+  padding: 7px 10px;
+  max-width: 100%;
+  min-width: 0;
+  font-weight: 600;
+  cursor: pointer;
+  color: inherit;
+  background: var(--geist-color-surface-strong);
+  border: 1px solid var(--geist-color-border-strong);
+  border-radius: var(--geist-radius-md);
+  overflow-wrap: anywhere;
+}
+
+.turn-dialog button:not(:disabled):hover,
+.turn-dialog button[aria-pressed='true'],
+.skill-next button:hover {
+  border-color: var(--geist-color-accent);
+}
+
+.turn-dialog button[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--geist-color-accent) 12%, var(--geist-color-surface));
+}
+
+.turn-dialog button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.turn-dialog header button:not(.button) {
+  font-size: 1.2rem;
+  line-height: 1;
+}
+
+.turn-fields,
+.turn-dialog label,
+.skill-list,
+.skill-turn-list,
+.turn-dialog .skill-list button {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  align-content: start;
+  text-align: left;
+}
+
+.turn-dialog label,
+.turn-dialog .skill-list button {
+  gap: 4px;
+}
+
+.turn-dialog fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+
+.turn-dialog summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.turn-dialog summary + .turn-fields {
+  padding-block: 12px 4px;
+}
+
+.turn-dialog fieldset label:has(input[type='checkbox']) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-block: 4px;
+}
+
+.turn-dialog input:not([type='checkbox']),
+.turn-dialog select,
+.turn-dialog textarea,
+.skill-instructions {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 11px;
+  color: inherit;
+  background: var(--geist-color-surface-muted);
+  border: 1px solid var(--geist-color-border-strong);
+  border-radius: var(--geist-radius-md);
+}
+
+.turn-dialog textarea {
+  resize: vertical;
+}
+
+.turn-dialog summary {
+  cursor: pointer;
+  color: var(--geist-color-accent-strong);
+}
+
+.skill-browser {
+  display: grid;
+  grid-template-columns: minmax(180px, 30%) minmax(0, 1fr);
+  gap: 20px;
+  margin-top: 6px;
+}
+
+.skill-list,
+.skill-turn-list {
+  max-height: 51vh;
+  padding: 4px;
+  margin: -4px;
+  overflow: auto;
+}
+
+.skill-instructions {
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 30vh;
+  line-height: 1.6;
+}
+
+.skill-welcome {
+  padding: 22px;
+  background: var(--geist-color-surface-muted);
+  border-radius: var(--geist-radius-lg);
+}
+
+.skill-welcome p {
+  margin-top: 10px;
+}
+
+.skill-turn-list label {
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 10px;
+  cursor: pointer;
+  background: var(--geist-color-surface-muted);
+  border-radius: var(--geist-radius-md);
+}
+
+.skill-turn-list small {
+  display: block;
+}
+
+.skill-bundle,
+.skill-review-entry {
+  border-top: 1px solid var(--geist-color-border);
+  padding-top: 14px;
+  margin-top: 6px;
+}
+
+.skill-bundle strong {
+  margin-right: auto;
+}
+
+.skill-next {
+  max-height: 15vh;
+  overflow: auto;
+  background: var(--geist-color-surface-muted);
+  border-radius: var(--geist-radius-md);
+  pointer-events: auto;
+  padding: 6px 10px;
+  font-size: 0.8rem;
+}
+
+.skill-next button {
+  padding: 4px 8px;
+}
+
+.ChatContent:has(.skill-next) .chat-history {
+  padding-bottom: calc(var(--chat-composer-clearance) + 15vh);
+}
+
+.ChatContent:has(.skill-next):has(.chat-image-draft) .chat-history {
+  padding-bottom: calc(var(--chat-composer-clearance) + 15vh + 116px);
+}
+
+@media (max-width: 640px) {
+  .turn-dialog {
+    padding-inline: 13px;
+  }
+  .skill-browser {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .skill-list {
+    max-height: 20vh;
+  }
+}

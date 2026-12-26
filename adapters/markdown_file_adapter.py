@@ -106,7 +106,7 @@ class MarkdownFileAdapter(BaseAdapter):
                     if file.lower().endswith((".md", ".markdown")):
                         full_path = os.path.join(root, file)
                         relative_path = os.path.relpath(full_path, self.file_root)
-                        markdown_files.append(relative_path)
+                        markdown_files.append(relative_path.replace(os.sep, "/"))
 
             return sorted(markdown_files)
         except Exception as e:

@@ -12,6 +12,9 @@ from app.models.database.mcp_security_policy import McpSecurityPolicy
 from app.models.database.mcp_server import McpServer
 from app.models.database.media import MediaJob
 from app.models.database.memory import MemoryEmbedding, MemoryFolder, MemoryRecord
+from app.models.database.page_monitor import PageVersion
 from app.models.database.provider_credential import ProviderCredential
+from app.models.database.run_activity import RoutineDelivery, RunUsage
 from app.models.database.user_settings import UserSettings
+from app.models.database.user_skill import UserSkill, UserSkillRevision, UserSkillSource
 from app.models.database.workflow import Workflow, WorkflowRun, WorkflowStep, WorkflowStepResult

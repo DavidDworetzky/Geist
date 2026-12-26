@@ -3,6 +3,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from agents.agent_type import AgentType
+from app.schemas.run_options import RunOptions
+from app.schemas.user_skill import SkillPin
 
 
 class VisionPreflight(BaseModel):
@@ -44,6 +46,8 @@ class CompleteTextParams(BaseModel):
     memory_mode: str = "public"
     folder_id: int | None = None
     workspace_root: str | None = None
+    run_options: RunOptions = Field(default_factory=RunOptions)
+    skills: list[SkillPin] = Field(default_factory=list, max_length=8)
 
 
 class SideConversationTurn(BaseModel):

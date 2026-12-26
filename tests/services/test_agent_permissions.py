@@ -16,6 +16,7 @@ from agents.models.tool_calling import (
 from app.services.agent_permissions import (
     AgentPermissions,
     load_agent_permissions,
+    load_execution_permissions,
     normalize_agent_permissions,
 )
 from app.services.tool_registry import ToolRegistry, WebSearchArguments
@@ -192,10 +193,14 @@ def test_load_agent_permissions_falls_back_on_missing_or_malformed():
     stored = Mock(agent_permissions={"mode": "bogus"})
     with patch("app.models.database.user_settings.get_user_settings", return_value=stored):
         assert load_agent_permissions(1) == AgentPermissions()
+        with pytest.raises(ValueError):
+            load_execution_permissions(1)
     with patch(
         "app.models.database.user_settings.get_user_settings", side_effect=RuntimeError("db down")
     ):
         assert load_agent_permissions(1) == AgentPermissions()
+        with pytest.raises(RuntimeError):
+            load_execution_permissions(1)
 
 
 @pytest.mark.parametrize("names", [["x" * 257], ["web.search"] * 257])

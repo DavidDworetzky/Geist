@@ -5,6 +5,7 @@ import pytest
 
 from app import main
 from app.models.completion import CompleteTextParams
+from app.models.database.agent_routine import create_routine
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -49,8 +50,7 @@ def test_routines_do_not_inherit_interactive_goal_budget(monkeypatch, workspace_
     orchestrator = Mock()
     orchestrator.stream.return_value = []
     monkeypatch.setattr(main, "chat_orchestrator", orchestrator)
-    main.run_routine(
-        SimpleNamespace(prompt="Scheduled work", user_id=1, routine_id=1, name="Test routine")
-    )
+    main.run_routine(create_routine(1, "Test routine", "Scheduled work"))
     assert orchestrator.stream.call_args.kwargs["agentic_mode"] is False
     assert orchestrator.stream.call_args.kwargs["interactive"] is False
+    assert orchestrator.stream.call_args.kwargs["run_options"].max_turns == 8

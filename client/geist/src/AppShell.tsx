@@ -49,6 +49,16 @@ const navItems: NavItem[] = [
     ),
   },
   {
+    name: 'Activity',
+    path: '/activity',
+    description: 'Results and usage',
+    icon: (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path fillRule="evenodd" d="M4 3h16l3 10v8H1v-8L4 3Zm1.5 2-2.1 7H9l1.5 3h3l1.5-3h5.6l-2.1-7h-13ZM3 14v5h18v-5h-4.75l-1.5 3h-5.5l-1.5-3H3Z" />
+      </svg>
+    ),
+  },
+  {
     name: 'Settings',
     path: '/settings',
     description: 'Defaults',
@@ -81,6 +91,7 @@ const navItems: NavItem[] = [
 ];
 
 function pageTitle(pathname: string): string {
+  if (pathname.startsWith('/activity')) return 'Activity';
   if (pathname.startsWith('/workflows')) return 'Workflows';
   if (pathname.startsWith('/files')) return 'Files';
   if (pathname.startsWith('/media')) return 'Media';

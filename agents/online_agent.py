@@ -26,6 +26,7 @@ from agents.models.tool_calling import (
     ModelEvent,
     ModelRequestConfig,
     ModelTurn,
+    ModelUsage,
     ToolDefinition,
 )
 from agents.models.tool_calling import (
@@ -671,11 +672,16 @@ class OnlineAgent(BaseAgent):
         payload = apply_zdr_payload_policy(payload, base_url=self.base_url)
 
         text_parts: list[str] = []
-        if any(message.images for message in messages):
-            from app.services.privacy_policy import is_openrouter_endpoint
+        from urllib.parse import urlsplit
 
-            if is_openrouter_endpoint(self.base_url):
-                payload.setdefault("provider", {})["allow_fallbacks"] = False
+        from app.services.privacy_policy import is_openrouter_endpoint
+
+        openrouter = is_openrouter_endpoint(self.base_url)
+        if openrouter or urlsplit(self.base_url).hostname == "api.openai.com":
+            payload["stream_options"] = {"include_usage": True}
+        if openrouter and any(message.images for message in messages):
+            payload.setdefault("provider", {})["allow_fallbacks"] = False
+        usage = ModelUsage()
         call_parts: dict[int, dict[str, str]] = {}
         reasoning_details: list[dict[str, Any]] = []
         finish_reason: str | None = None
@@ -706,6 +712,8 @@ class OnlineAgent(BaseAgent):
                 except json.JSONDecodeError:
                     self.logger.warning("Ignoring invalid provider SSE data")
                     continue
+                if chunk.get("usage"):
+                    usage = ModelUsage.from_provider(chunk["usage"], reported_usd=openrouter)
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
@@ -764,6 +772,7 @@ class OnlineAgent(BaseAgent):
                 tool_calls=calls,
                 finish_reason=finish_reason,
                 reasoning_details=reasoning_details,
+                usage=usage,
                 reasoning_model=self.model if reasoning_details else None,
                 reasoning_endpoint=self._openai_chat_url() if reasoning_details else None,
             )
@@ -896,6 +905,7 @@ class OnlineAgent(BaseAgent):
                 text="".join(text_parts),
                 tool_calls=calls,
                 finish_reason=data.get("stop_reason"),
+                usage=ModelUsage.from_provider(data.get("usage")),
             )
         )
 

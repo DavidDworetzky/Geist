@@ -618,7 +618,10 @@ def test_routines_create_tool_requires_opt_in_capability_and_approval(monkeypatc
         assert payload["name"] == "Weekday briefing"
         assert payload["cron_expression"] == "0 9 * * 1-5"
         assert payload["timezone"] == "America/Chicago"
-        stored = list_routines(42)
+        assert payload["approval_status"] == "pending"
+        assert not payload["enabled"]
+        assert list_routines(42) == []
+        stored = list_routines(42, suggestions=True)
         assert len(stored) == 1
         assert stored[0].cron_expression == "0 9 * * 1-5"
     finally:

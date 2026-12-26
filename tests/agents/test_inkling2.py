@@ -279,7 +279,7 @@ def test_mlx_lm_backend_inkling2_defaults_streaming_and_tool_turn(
     monkeypatch.setattr(
         backend,
         "_stream_prompt",
-        lambda prompt, sampler, logits_processors=None: iter(raw_chunks),
+        lambda prompt, sampler, logits_processors=None, turn_stats=None: iter(raw_chunks),
     )
 
     plain_stream = "".join(backend.stream_messages([{"role": "user", "content": "Hi"}]))
@@ -298,7 +298,7 @@ def test_mlx_lm_backend_inkling2_defaults_streaming_and_tool_turn(
 
     provider_name = provider_tool_name("weather.get")
 
-    def closing_stream(messages, tools=None):
+    def closing_stream(messages, tools=None, turn_stats=None):
         try:
             yield "<|message_model|><|content_thinking|>plan<|end_message|>"
             yield "<|message_model|><|content_text|>Checking "
