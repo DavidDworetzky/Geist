@@ -1496,6 +1496,8 @@ const Chat = () => {
                 <TurnOptions value={runOptions} onChange={setRunOptions}
                   disabled={isLoading || screenshots.busy || isProcessingFiles || deletingCurrentChat} />
               </>}
+              {selectedChatId && !isLoading && creationMode === 'text' && !side.isOpen &&
+                <NavLink to={'/agents?chat=' + selectedChatId + '#review'}>Review</NavLink>}
               <NavLink to="/media">Gallery</NavLink>
               {creationMode === 'text' && <ScreenshotPicker draft={screenshots} disabled={isLoading || deletingCurrentChat} />}
             </div>

@@ -49,6 +49,7 @@ from app.api.v1.endpoints.profiles import router as profiles_router
 from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
 from app.api.v1.endpoints.public_pages import router as public_pages_router
 from app.api.v1.endpoints.recall import router as recall_router
+from app.api.v1.endpoints.reviews import router as reviews_router
 from app.api.v1.endpoints.routines import router as routines_router
 from app.api.v1.endpoints.security import router as security_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
@@ -1282,6 +1283,21 @@ def _run_routine(
     return chat_id
 
 
+def _review_backend(route):
+    if route.mode == "local":
+        return get_active_agent(AgentType.LOCALAGENT)
+    settings = UserSettingsService.get_default_workspace_settings()
+    config = AgentFactoryConfig.from_user_settings(settings, AgentConfigRequest(agent_type="online"))
+    if settings.default_online_provider != route.provider or config.model != route.model:
+        raise ValueError("Selected review model has changed")
+    # The operator confirmed exactly one provider. Never redirect selected excerpts to a backup.
+    return AgentFactory.create_agent(
+        agent_type="online", agent_context=get_default_agent_context(),
+        endpoint=config.endpoint, model=config.model, backup_providers=[],
+        generation_config=config.generation_config,
+    )
+
+
 def _run_owned_routine(routine, cancellation: threading.Event | None = None) -> int | None:
     with profile_scope(int(routine.user_id)):
         return run_routine(routine, cancellation)
@@ -1329,6 +1345,8 @@ def create_app(
     app.state.ready = False
     app.state.job_worker = None
     app.state.routine_scheduler = routine_scheduler
+    app.state.reviewer = chat_orchestrator
+    app.state.review_backend = _review_backend
 
     # agent routes, for agentic flows.
     agent_router = APIRouter()
@@ -1782,6 +1800,7 @@ def create_app(
     app.include_router(recall_router, prefix="/api/v1/recall", tags=["recall"])
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
     app.include_router(profiles_router, prefix="/api/v1/profiles", tags=["profiles"])
+    app.include_router(reviews_router, prefix="/api/v1/reviews", tags=["reviews"])
     app.include_router(activity_router, prefix="/api/v1/activity", tags=["activity"])
     app.include_router(user_skills_router, prefix="/api/v1/skills", tags=["skills"])
     app.include_router(public_pages_router, prefix="/api/v1/public-pages", tags=["public pages"])
@@ -1806,6 +1825,8 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
+        if request.url.path.startswith(("/api/v1/reviews", "/api/v1/profiles")):
+            return JSONResponse(status_code=422, content={"detail": "Invalid local agent request."})
         # Pydantic normally echoes invalid inputs, including malformed data URLs.
         if request.url.path.startswith(("/agent/complete_text", "/agent/vision/")) and (
             not isinstance(exc.body, dict)
