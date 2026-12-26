@@ -276,18 +276,21 @@ def test_covered_paths_reject_untracked_hidden_linked_and_secret_content(setup):
     assert not project_checkpoints.history(project)
 
 
-def test_foreground_terminal_tracks_only_attributed_changes_and_blocks_other_roots(
-    setup, monkeypatch
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_terminal_never_claims_concurrent_saves_and_blocks_other_roots(
+    setup, monkeypatch, succeeds
 ):
     client, root, project = setup
     assert coverage(client, project, PATHS).is_success
     ctx = context(root, "foreground")
     begin_project_turn(ctx, "Update files", editing=True)
     manual = root / "manual.txt"
-    manual.write_text("before the command", encoding="utf-8")
 
     def command(_command, _timeout):
         (root / "a.txt").write_text("command edit", encoding="utf-8")
+        manual.write_text("saved during command", encoding="utf-8")
+        if not succeeds:
+            raise RuntimeError("synthetic failure")
         return "completed"
 
     workspace = CodingWorkspace(None)
@@ -295,19 +298,29 @@ def test_foreground_terminal_tracks_only_attributed_changes_and_blocks_other_roo
         workspace, "_execution_environment_for_context", lambda _ctx: SimpleNamespace(run=command)
     )
     try:
-        assert workspace.run(ctx, "synthetic", 1) == "completed"
+        workspace.file_operation(ctx, "write_file", {"path": "src/b.py", "content": "file edit"})
+        if succeeds:
+            assert workspace.run(ctx, "synthetic", 1) == "completed"
+        else:
+            with pytest.raises(RuntimeError, match="synthetic failure"):
+                workspace.run(ctx, "synthetic", 1)
     finally:
         project_checkpoints.finish(ctx.run_id)
     checkpoint = project_checkpoints.history(project)[0]["id"]
     impact = project_checkpoints.preview(project, checkpoint)
-    assert [item["status"] for item in impact["files"]] == ["restorable", "unchanged", "conflict"]
+    assert [item["status"] for item in impact["files"]] == ["conflict", "restorable", "conflict"]
+    for path in ["manual.txt", "a.txt"]:
+        with pytest.raises(ProjectError):
+            project_checkpoints.restore(project, checkpoint, impact["revision"], [path])
+    assert manual.read_text() == "saved during command"
     second = root.parent / "second"
     second.mkdir()
     workspace_root_registry.set_workspace_root(1, str(second), chat_id=7)
     assert client.get(URL + "/checkpoints/" + checkpoint).status_code == 409
     with pytest.raises(ProjectError):
-        project_checkpoints.restore(project, checkpoint, impact["revision"], ["a.txt"])
+        project_checkpoints.restore(project, checkpoint, impact["revision"], ["src/b.py"])
     assert (root / "a.txt").read_text() == "command edit"
+    assert (root / "src/b.py").read_text() == "file edit"
 
 
 def test_retention_conflict_and_in_progress_guard(setup):

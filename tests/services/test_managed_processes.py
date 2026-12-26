@@ -115,6 +115,27 @@ def test_cancel_root_switch_shutdown_and_restart(terminal, tmp_path):
         terminal.poll(owner, job["handle"])
 
 
+@pytest.mark.parametrize("replacement", [False, True])
+def test_watcher_revokes_a_removed_or_replaced_project(terminal, tmp_path, replacement):
+    root = tmp_path / "active"
+    root.mkdir()
+    processes.workspace_root_registry.set_workspace_root(2, str(root), chat_id=17)
+    owner = Owner.current(2, 17)
+    source = "import time; print('ready'); time.sleep(30)"
+    job = terminal.start(owner, "run", LocalExecutionEnvironment(), command(source), 20, None)
+    await_output(terminal, owner, job["handle"], "ready")
+    root.rename(tmp_path / "moved")
+    if replacement:
+        root.mkdir()
+    deadline = time.monotonic() + 5
+    while terminal.status()["active"] and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert terminal.status() == {"active": 0, "orphaned": 0}
+    assert terminal.jobs(owner) == []
+    with pytest.raises(ProcessError):
+        terminal.poll(owner, job["handle"])
+
+
 def test_registry_requires_fresh_approval_and_obeys_task_policy(terminal):
     registry = ToolRegistry()
     registry.add_source(ManagedTerminalSource(CodingWorkspace(LocalExecutionEnvironment())))
@@ -141,6 +162,13 @@ def test_registry_requires_fresh_approval_and_obeys_task_policy(terminal):
     handle = json.loads(result.content)["handle"]
     send = ToolCall.create("terminal.input", {"handle": handle, "text": "approved\n"})
     assert registry.execute(send, context).error == "approval_required"
+    disabled = AgentPermissions(mode="auto_approve", disabled_tools=frozenset({"terminal.start"}))
+    revoked = replace(
+        context,
+        invocation_approval=InvocationApproval(send),
+        task_policy=TaskPolicy(lambda _: disabled),
+    )
+    assert registry.execute(send, revoked).error == "workspace_unavailable"
     result = registry.execute(send, replace(context, invocation_approval=InvocationApproval(send)))
     assert result.status == "succeeded"
     wait = ToolCall.create("terminal.wait", {"handle": handle})

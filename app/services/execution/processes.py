@@ -25,6 +25,7 @@ MAX_PROCESSES = 8
 MAX_PER_CHAT = 3
 MAX_HISTORY = 32
 RETAIN_SECONDS = 900
+ROOT_CHECK_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,15 @@ class Owner:
         require_chat(workspace_id, chat_id)
         root, _ = workspace_root_registry.resolve_workspace_root(workspace_id, chat_id)
         return cls(workspace_id, chat_id, root_identity(root))
+
+    def root_is_current(self) -> bool:
+        try:
+            root, _ = workspace_root_registry.resolve_workspace_root(
+                self.workspace_id, self.chat_id
+            )
+            return root_identity(root) == self.root_key
+        except (OSError, ValueError):
+            return False
 
 
 class _Job:
@@ -68,7 +78,7 @@ class _Job:
             launch = prepare(environment, command, self.handle, self.lifetime, stack)
             if self.cancellation and self.cancellation.is_set():
                 raise ProcessError("This turn was cancelled.")
-            self.child, self.cleanup = spawn(launch)
+            self.child, self.cleanup = spawn(launch, self.lifetime)
             self.resources = stack.pop_all()
         try:
             threading.Thread(target=self._watch, daemon=True, name="geist-terminal").start()
@@ -110,13 +120,23 @@ class _Job:
         try:
             reader.start()
             writer.start()
-            while self.child.poll() is None:
+            next_check = self.started
+            while True:
                 if self.cancellation and self.cancellation.is_set():
                     state = "cancelled"
                     break
-                if time.monotonic() - self.started >= self.lifetime:
+                now = time.monotonic()
+                if now - self.started >= self.lifetime:
                     state = "timed_out"
                     break
+                if self.child.poll() is not None:
+                    break
+                if now >= next_check:
+                    next_check = now + ROOT_CHECK_SECONDS
+                    if not self.owner.root_is_current():
+                        self.revoked = True
+                        state = "terminated"
+                        break
                 if self.stop.wait(0.05):
                     state = "terminated"
                     break
@@ -240,6 +260,9 @@ class ProcessManager:
         ):
             raise ProcessError("Terminal input was blocked or exceeded 4096 bytes.")
         with self._lock:
+            if not owner.root_is_current():
+                job.revoked = True
+                job.stop.set()
             if (
                 self._closed
                 or job.stop.is_set()
@@ -277,12 +300,8 @@ class ProcessManager:
                 owner = job.owner
                 if owner.workspace_id != workspace_id or (chat_id and owner.chat_id != chat_id):
                     continue
-                if changed_only:
-                    root, _ = workspace_root_registry.resolve_workspace_root(
-                        workspace_id, owner.chat_id
-                    )
-                    if root_identity(root) == owner.root_key:
-                        continue
+                if changed_only and owner.root_is_current():
+                    continue
                 job.revoked = True
                 job.stop.set()
                 if job.done.is_set() and not job.orphaned:

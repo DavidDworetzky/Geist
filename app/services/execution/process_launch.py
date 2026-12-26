@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shlex
-import signal
 import subprocess  # nosec B404 - approved execution environments only
 import sys
 from collections.abc import Callable
@@ -137,31 +136,15 @@ def _remove_container(launch: Launch) -> bool:
         return False
 
 
-def spawn(launch: Launch) -> tuple[subprocess.Popen[bytes], Callable[[], bool]]:
+def spawn(launch: Launch, lifetime: int) -> tuple[subprocess.Popen[bytes], Callable[[], bool]]:
     if sys.platform == "win32":
         from app.services.execution.windows_job import spawn_in_job
 
         process, stop = spawn_in_job(launch.argv, launch.cwd, launch.env)
     else:
-        process = subprocess.Popen(  # nosec B603 - command passed through the selected backend
-            launch.argv,
-            cwd=launch.cwd,
-            env=launch.env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            bufsize=0,
-            start_new_session=True,
-        )
+        from app.services.execution.posix_job import spawn_in_job as spawn_in_posix_job
 
-        def stop() -> bool:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                return False
-            return True
+        process, stop = spawn_in_posix_job(launch.argv, launch.cwd, launch.env, lifetime)
 
     def cleanup() -> bool:
         stopped = stop()

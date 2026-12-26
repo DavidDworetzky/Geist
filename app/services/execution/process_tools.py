@@ -65,9 +65,14 @@ class ManagedTerminalSource:
         def handler(ctx: ToolContext, arguments: Any) -> ToolExecutionOutput:
             if not self._available(ctx) or not ctx.chat_id:
                 raise ProcessError("Local terminal access is unavailable.")
+            blocked = {"terminal.run"}
+            if isinstance(arguments, Input):
+                blocked.update(("terminal.start", "terminal.input"))
+            if blocked & ctx.disabled_tools:
+                raise ProcessError("Terminal execution was disabled.")
             if ctx.task_policy:
                 current = ctx.task_policy.permission_loader(ctx.workspace_id)
-                if "terminal.run" in current.disabled_tools:
+                if blocked & current.disabled_tools:
                     raise ProcessError("Terminal execution was disabled.")
             owner = Owner.current(ctx.workspace_id, ctx.chat_id)
             if owner.root_key != root_identity(ctx.workspace_root):

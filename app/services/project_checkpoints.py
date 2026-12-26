@@ -170,7 +170,7 @@ def _digest(project: Project, path: str) -> str | None:
 
 @contextmanager
 def record_changes(context: ToolContext, path: str | None = None) -> Iterator[dict[str, Any]]:
-    """Attribute changes only around an approved file edit or foreground command."""
+    """Only a file tool's matching write receipt can authorize a later restore."""
     key = sha256(context.run_id)[:32]
     with project_lock:
         project = _active.get(key)
@@ -183,11 +183,11 @@ def record_changes(context: ToolContext, path: str | None = None) -> Iterator[di
                 raise ProjectError("The workspace changed.")
             project.check_current()
             files = _load(project, key)
-            candidates = [
-                name
+            candidates = {
+                name: item["after"]
                 for name, item in files.items()
                 if (path is None or name == path) and _digest(project, name) == item["after"]
-            ]
+            }
     edit: dict[str, Any] = {}
     if not project:
         yield edit
@@ -196,18 +196,32 @@ def record_changes(context: ToolContext, path: str | None = None) -> Iterator[di
         yield edit
     finally:
         with project_lock:
-            if key in _active:
-                for name in candidates:
-                    if path is None:
-                        files[name]["after"] = _digest(project, name) or "unavailable"
-                    elif edit.get("before_sha256") == files[name]["after"]:
-                        # A failed edit or an unrelated simultaneous write must never
-                        # turn a manual change into an agent-attributed postimage.
-                        files[name]["after"] = edit["after_sha256"]
-                with SessionLocal.begin() as session:
-                    row = session.get(ProjectCheckpoint, key)
-                    if row:
-                        row.snapshot = json.dumps(files, ensure_ascii=False)
+            if key in _active and candidates:
+                _record_results(project, key, candidates, path, edit)
+
+
+def _record_results(
+    project: Project, key: str, candidates: dict[str, str], path: str | None, edit: dict[str, Any]
+) -> None:
+    updates = {}
+    for name, expected in candidates.items():
+        if path is None:
+            # Even a failed or read-only command can overlap a user's save.
+            # Keep the snapshot for review without claiming that change.
+            if _digest(project, name) != expected:
+                updates[name] = "unavailable"
+        elif edit.get("before_sha256") == expected:
+            updates[name] = edit["after_sha256"]
+    if not updates:
+        return
+    with SessionLocal.begin() as session:
+        row = session.get(ProjectCheckpoint, key)
+        if row:
+            latest = json.loads(str(row.snapshot))
+            for name, after in updates.items():
+                if latest[name]["after"] == candidates[name]:
+                    latest[name]["after"] = after
+            row.snapshot = json.dumps(latest, ensure_ascii=False)
 
 
 def _inspect(project: Project, files: dict[str, dict[str, str]]) -> list[dict[str, Any]]:
