@@ -134,10 +134,11 @@ class OnlineAgent(BaseAgent):
 
     def _get_api_key_from_env(self) -> str | None:
         """Resolve provider API key from OS Keychain / vault first, then environment variables."""
+        from app.environment import operator_credentials_available
         from app.services.provider_credentials import ProviderCredentialService
 
         resolved = ProviderCredentialService.resolve_provider_api_key(base_url=self.base_url)
-        if resolved:
+        if resolved or not operator_credentials_available():
             return resolved
         for provider in PROVIDERS.values():
             if provider.base_url and provider.base_url.rstrip("/") in self.base_url:

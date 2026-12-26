@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useLayoutEffect, useCallback, useMemo } from 'react';
+import { profileStorageKey } from './agentProfiles';
 import useCompleteText from './Hooks/useCompleteText';
 import useChatImages from './Hooks/useChatImages';
 import { ScreenshotDraft, ScreenshotPicker } from './Components/ChatImages';
@@ -62,7 +63,7 @@ function getInitialDrawerState(): ChatDrawerState {
     return 'minimized';
   }
 
-  return window.localStorage.getItem(CHAT_DRAWER_STORAGE_KEY) === 'expanded' ? 'expanded' : 'minimized';
+  return window.localStorage.getItem(profileStorageKey(CHAT_DRAWER_STORAGE_KEY)) === 'expanded' ? 'expanded' : 'minimized';
 }
 function getInitialChatTitles(): ChatTitles {
   if (typeof window === 'undefined') {
@@ -70,7 +71,7 @@ function getInitialChatTitles(): ChatTitles {
   }
 
   try {
-    const savedTitles = JSON.parse(window.localStorage.getItem(CHAT_TITLES_STORAGE_KEY) || '{}');
+    const savedTitles = JSON.parse(window.localStorage.getItem(profileStorageKey(CHAT_TITLES_STORAGE_KEY)) || '{}');
     return savedTitles && typeof savedTitles === 'object' ? savedTitles : {};
   } catch {
     return {};
@@ -644,7 +645,7 @@ const Chat = () => {
 
   const setDrawerState = useCallback((nextState: ChatDrawerState) => {
     setChatDrawerState(nextState);
-    window.localStorage.setItem(CHAT_DRAWER_STORAGE_KEY, nextState);
+    window.localStorage.setItem(profileStorageKey(CHAT_DRAWER_STORAGE_KEY), nextState);
     if (nextState === 'minimized') {
       setEditingChatId(null);
       setChatTitleDraft('');
@@ -712,7 +713,7 @@ const Chat = () => {
       delete titles[String(session.id)];
       setChatTitles(titles);
       try {
-        window.localStorage.setItem(CHAT_TITLES_STORAGE_KEY, JSON.stringify(titles));
+        window.localStorage.setItem(profileStorageKey(CHAT_TITLES_STORAGE_KEY), JSON.stringify(titles));
       } catch {
         setDeleteError('Chat deleted. Could not remove the cached chat name.');
       }
@@ -749,7 +750,7 @@ const Chat = () => {
 
     const nextTitles = { ...chatTitles, [String(editingChatId)]: normalizedTitle };
     try {
-      window.localStorage.setItem(CHAT_TITLES_STORAGE_KEY, JSON.stringify(nextTitles));
+      window.localStorage.setItem(profileStorageKey(CHAT_TITLES_STORAGE_KEY), JSON.stringify(nextTitles));
       setChatTitles(nextTitles);
       cancelEditingChatTitle();
     } catch {

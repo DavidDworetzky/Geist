@@ -556,7 +556,10 @@ def _consume_next() -> bool:
         queued.status = "waiting_for_device"
         db.commit()
         cancelled = _cancel[job_id] = threading.Event()
-    _process(job_id, spec, cancelled, workspace)
+    from app.models.database.geist_user import profile_scope
+
+    with profile_scope(int(workspace)):
+        _process(job_id, spec, cancelled, workspace)
     return True
 
 

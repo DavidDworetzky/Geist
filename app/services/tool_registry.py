@@ -8,6 +8,7 @@ import os
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextvars import copy_context
 from dataclasses import replace
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
 
@@ -34,6 +35,7 @@ from agents.models.tool_calling import (
     ToolSemanticTag,
     tool_requires_approval,
 )
+from app.environment import provider_setting
 from app.runtime_config import default_markdown_root
 from app.security.operator import OperatorCapability
 from app.services import media, video_loras
@@ -690,7 +692,7 @@ class ToolRegistry:
                     content="Tool execution is stopped",
                     error="tool_execution_stopped",
                 )
-            future = self._executor.submit(invoke)
+            future = self._executor.submit(copy_context().run, invoke)
             self._pending_futures.add(future)
             future.add_done_callback(self._forget_future)
         try:
@@ -1064,7 +1066,7 @@ def build_default_tool_registry(
     def email_send(context: ToolContext, arguments: EmailSendArguments) -> ToolExecutionOutput:
         from adapters.sendgrid_adapter import SendGridAdapter
 
-        api_key = os.getenv("SENDGRID_API_KEY")
+        api_key = provider_setting("SENDGRID_API_KEY")
         from_email = os.getenv("SENDGRID_FROM_EMAIL")
         if not api_key or not from_email:
             raise RuntimeError("SendGrid is not configured")
@@ -1084,7 +1086,7 @@ def build_default_tool_registry(
     def sms_send(context: ToolContext, arguments: SmsSendArguments) -> ToolExecutionOutput:
         from adapters.sms_adapter import SMSAdapter
 
-        token = os.getenv("TWILIO_TOKEN")
+        token = provider_setting("TWILIO_TOKEN")
         sid = os.getenv("TWILIO_SID")
         source = os.getenv("TWILIO_SOURCE")
         if not token or not sid or not source:

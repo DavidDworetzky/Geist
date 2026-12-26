@@ -229,6 +229,7 @@ def test_legacy_plaintext_rows_read_transparently_and_migrate_in_place(
     assert set(second_pass) == {
         "chat_session", "memory_record", "file_uploads", "media_job", "agent_routine",
         "user_skill", "user_skill_revision", "user_skill_source", "page_version",
+        "agent_profile", "project_preferences", "project_checkpoint", "queued_turn", "channel_pair",
     }
     assert not any(second_pass.values())
 

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models.database.database import Base, SessionLocal
 from app.models.database.encrypted_types import EncryptedLargeBinary, EncryptedString
+from app.models.database.geist_user import bound_profile
 
 
 # Create logger for this module
@@ -159,6 +160,11 @@ def update_chat_history(
     Method to update chat history by ID
     Adds a new user-AI message pair to the conversation
     """
+    active = bound_profile()
+    if active is not None:
+        if user_id is not None and user_id != active.workspace_id:
+            raise ValueError("Chat no longer available")
+        user_id = active.workspace_id
     with SessionLocal() as session:
         chat_session = None
         if session_id is not None:
@@ -168,7 +174,8 @@ def update_chat_history(
             if (chat_session is None and (require_existing or vision is not None)) or (
                 chat_session is not None
                 and user_id is not None
-                and chat_session.user_id not in (None, user_id)
+                and chat_session.user_id != user_id
+                and (active is not None or chat_session.user_id is not None)
             ):
                 raise ValueError("Chat no longer available")
 
@@ -257,6 +264,12 @@ def update_chat_history(
         return chat_session
 
 
+def _history_query(session: Session):
+    owner = bound_profile()
+    query = session.query(ChatSession)
+    return query.filter_by(user_id=owner.workspace_id) if owner is not None else query
+
+
 def get_chat_history(chat_session_id: int) -> ChatHistory:
     """
     Retrieves chat history for a specific session ID
@@ -269,7 +282,7 @@ def get_chat_history(chat_session_id: int) -> ChatHistory:
     """
     with SessionLocal() as session:
         chat_session = (
-            session.query(ChatSession)
+            _history_query(session)
             .filter(ChatSession.chat_session_id == chat_session_id)
             .first()
         )
@@ -310,7 +323,7 @@ def get_paginated_chat_history(
     """
     with SessionLocal() as session:
         chat_session = (
-            session.query(ChatSession)
+            _history_query(session)
             .filter(ChatSession.chat_session_id == chat_session_id)
             .first()
         )
@@ -352,7 +365,7 @@ def get_all_chat_history() -> list[ChatHistory]:
         List[ChatHistory]: List of ChatHistory DTOs containing chat histories and their session IDs
     """
     with SessionLocal() as session:
-        chat_sessions = session.query(ChatSession).all()
+        chat_sessions = _history_query(session).all()
         return [
             ChatHistory(
                 chat_history=chat_session.chat_history,
@@ -384,7 +397,7 @@ def get_paginated_chat_sessions(page: int = 1, page_size: int = 20) -> list[Chat
     with SessionLocal() as session:
         # Order by create_date desc to show newest sessions first
         chat_sessions = (
-            session.query(ChatSession)
+            _history_query(session)
             .order_by(ChatSession.create_date.desc())
             .offset(offset)
             .limit(page_size)

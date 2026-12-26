@@ -13,7 +13,7 @@ def protected_client(monkeypatch):
     monkeypatch.setenv("GEIST_OPERATOR_TOKEN", "m" * 43)
     monkeypatch.delenv("GEIST_OPERATOR_TOKEN_FILE", raising=False)
     monkeypatch.setattr(
-        "app.security.operator.get_default_workspace",
+        "app.security.operator.get_root_workspace",
         lambda: WorkspaceModel(1, "default", "Local Workspace"),
     )
     app = FastAPI()

@@ -1,9 +1,9 @@
 import logging
-import os
 
 import httpx
 from fastapi import HTTPException
 
+from app.environment import provider_setting
 from app.models.live_voice import LiveSessionRequest, LiveSessionResponse
 
 
@@ -46,7 +46,7 @@ LIVE_PROVIDER = {
 
 
 async def create_live_session(offer: LiveSessionRequest) -> LiveSessionResponse:
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = provider_setting("OPENAI_API_KEY")
     if not api_key:
         raise HTTPException(503, "Set OPENAI_API_KEY on the server to use GPT-Live.")
 

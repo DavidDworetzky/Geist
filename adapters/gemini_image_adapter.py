@@ -16,6 +16,7 @@ import httpx
 from adapters.async_tool import async_tool
 from adapters.image_gen_base import BaseImageGenAdapter
 from adapters.tool_modes import online_tool
+from app.environment import provider_setting
 
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ class GeminiImageAdapter(BaseImageGenAdapter):
 
     def __init__(self, gemini_api_key: str | None = None, **kwargs):
         super().__init__(**kwargs)
-        self.gemini_api_key = gemini_api_key or os.getenv("GEMINI_API_KEY")
+        self.gemini_api_key = gemini_api_key or provider_setting("GEMINI_API_KEY")
         self.gemini_base_url = os.getenv("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL).rstrip("/")
         self.gemini_image_model = os.getenv("GEMINI_IMAGE_MODEL", DEFAULT_GEMINI_IMAGE_MODEL)
 

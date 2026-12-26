@@ -15,6 +15,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import copy_context
 from typing import Any
 
 import numpy as np
@@ -282,7 +283,7 @@ class VoiceSessionService:
         if self._closed:
             raise RuntimeError("Voice session is closed")
         return await asyncio.get_running_loop().run_in_executor(
-            self._worker, functools.partial(function, *args, **kwargs)
+            self._worker, copy_context().run, functools.partial(function, *args, **kwargs)
         )
 
     async def process_with_agent(

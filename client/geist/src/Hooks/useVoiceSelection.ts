@@ -1,3 +1,4 @@
+import { profileStorageKey } from '../agentProfiles';
 import { useCallback, useState } from 'react';
 import {
   DEFAULT_VOICE_SELECTION,
@@ -70,7 +71,7 @@ export function resolveVoiceSelection(
 function loadSelection(): VoiceSelection {
   let saved: Partial<VoiceSelection> | null = null;
   try {
-    saved = JSON.parse(localStorage.getItem(VOICE_SELECTION_KEY) || 'null');
+    saved = JSON.parse(localStorage.getItem(profileStorageKey(VOICE_SELECTION_KEY)) || 'null');
   } catch {
     saved = null;
   }
@@ -95,7 +96,7 @@ export default function useVoiceSelection(enabled: boolean) {
   const setSelection = useCallback((selection: VoiceSelection) => {
     setSaved(selection);
     try {
-      localStorage.setItem(VOICE_SELECTION_KEY, JSON.stringify(selection));
+      localStorage.setItem(profileStorageKey(VOICE_SELECTION_KEY), JSON.stringify(selection));
     } catch {
       // Storage can be disabled in private browsers.
     }

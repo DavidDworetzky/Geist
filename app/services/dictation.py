@@ -1,11 +1,11 @@
 """Dictation transcription helper supporting local and API STT providers."""
 
 import io
-import os
 import wave
 
 from fastapi import HTTPException
 
+from app.environment import provider_setting
 from app.services.stt import create_stt_adapter
 
 
@@ -50,7 +50,7 @@ def transcribe_dictation(
     if provider == "whisper":
         from adapters.whisper_adapter import WhisperAdapter
 
-        api_key = os.getenv("OPENAI_API_KEY")
+        api_key = provider_setting("OPENAI_API_KEY")
         if not api_key:
             raise HTTPException(503, "Set OPENAI_API_KEY on the server to use Whisper dictation.")
         if stt_language and stt_language != "auto":

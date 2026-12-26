@@ -45,6 +45,7 @@ from app.api.v1.endpoints.memory import router as memory_router
 from app.api.v1.endpoints.memory_sync import router as memory_sync_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
+from app.api.v1.endpoints.profiles import router as profiles_router
 from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
 from app.api.v1.endpoints.public_pages import router as public_pages_router
 from app.api.v1.endpoints.recall import router as recall_router
@@ -77,7 +78,7 @@ from app.models.database.chat_session import (
     get_paginated_chat_sessions,
 )
 from app.models.database.database import SessionLocal
-from app.models.database.geist_user import get_default_workspace
+from app.models.database.geist_user import bound_profile, get_default_workspace, profile_scope
 from app.models.database.mcp_security_policy import get_or_create_mcp_security_policy
 from app.models.database.memory import MemoryFolder
 from app.models.user_settings import AgentConfigRequest, AgentFactoryConfig
@@ -142,7 +143,6 @@ load_dotenv()
 DEFAULT_API_URL = "https://api.openai.com/v1"
 DEFAULT_LOCAL_MODEL = default_local_model_id()
 UI_HIDDEN_TOOL_NAMES = frozenset({"adapter.JobStatusAdapter.check_async_tool"})
-openai_key = os.getenv("OPENAI_API_KEY")
 enhanced_logging = (os.getenv("ENHANCED_LOGGING") or "").strip().lower() in ("true", "1", "yes")
 
 # in memory agent cache
@@ -212,13 +212,20 @@ def get_envs() -> dict[str, str]:
     return load_environment_dictionary()
 
 
+def _online_signature() -> str:
+    from app.online_configuration import revision
+
+    owner = bound_profile()
+    return f"{owner.workspace_key}:{revision}" if owner is not None else revision
+
+
 def get_or_create_agent(agent_type: AgentType):
     if agent_type in _LOCAL_AGENT_TYPES:
         return _get_or_create_local_agent(agent_type)
 
     with _agent_cache_lock:
-        if agent_type == AgentType.HTTPAGENT:
-            from app.online_configuration import revision as signature
+        if agent_type in (AgentType.HTTPAGENT, AgentType.GPT4AGENT):
+            signature = _online_signature()
 
             previous = _agent_cache_signatures[agent_type]
             if previous is not None and signature != previous:
@@ -627,7 +634,7 @@ def _chat_restricted(workspace_id: int, chat_id: int | None) -> bool:
                 .first()
             )
             if chat is not None:
-                if chat.user_id not in (None, workspace_id):
+                if chat.user_id != workspace_id:
                     raise HTTPException(404, "Chat unavailable")
                 if chat.local_only_taint:
                     return True
@@ -1275,7 +1282,12 @@ def _run_routine(
     return chat_id
 
 
-routine_scheduler = RoutineScheduler(run_routine, on_finalized=deliver_local)
+def _run_owned_routine(routine, cancellation: threading.Event | None = None) -> int | None:
+    with profile_scope(int(routine.user_id)):
+        return run_routine(routine, cancellation)
+
+
+routine_scheduler = RoutineScheduler(_run_owned_routine, on_finalized=deliver_local)
 
 
 # App factory function
@@ -1769,6 +1781,7 @@ def create_app(
     app.include_router(memory_sync_router, prefix="/api/v1/internal/memory-sync", tags=["memory"])
     app.include_router(recall_router, prefix="/api/v1/recall", tags=["recall"])
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
+    app.include_router(profiles_router, prefix="/api/v1/profiles", tags=["profiles"])
     app.include_router(activity_router, prefix="/api/v1/activity", tags=["activity"])
     app.include_router(user_skills_router, prefix="/api/v1/skills", tags=["skills"])
     app.include_router(public_pages_router, prefix="/api/v1/public-pages", tags=["public pages"])
@@ -1946,7 +1959,13 @@ def _parse_agent_type(agent_type: str) -> AgentType:
 
 def _get_cached_agent_or_404(agent_type: str):
     parsed_type = _parse_agent_type(agent_type)
-    agent = agent_cache.get(parsed_type)
+    with _agent_cache_lock:
+        agent = agent_cache.get(parsed_type)
+        if (
+            parsed_type in (AgentType.HTTPAGENT, AgentType.GPT4AGENT)
+            and _agent_cache_signatures[parsed_type] != _online_signature()
+        ):
+            agent = None
     if not agent:
         raise HTTPException(status_code=404, detail=f"No active agent of type {parsed_type.value}")
     return agent
@@ -1958,7 +1977,7 @@ def get_gpt4_client():
     """
     agent_context = get_default_agent_context()
     return OnlineAgent(
-        agent_context=agent_context, base_url=DEFAULT_API_URL, model="gpt-4", api_key=openai_key
+        agent_context=agent_context, base_url=DEFAULT_API_URL, model="gpt-4"
     )
 
 

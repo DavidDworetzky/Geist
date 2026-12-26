@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { profileUrl } from '../agentProfiles';
 import { ChatImageRequest } from '../chatTypes';
 import { getAgentTypeFromSettings } from './useCompleteText';
 import { UserSettings } from './useUserSettings';
@@ -32,7 +33,7 @@ function readImage(file: File): Promise<NewImage> {
 }
 
 export function savedImageUrl(chatId: number, id: string) {
-  return `/agent/chat_sessions/${chatId}/images/${encodeURIComponent(id)}`;
+  return profileUrl(`/agent/chat_sessions/${chatId}/images/${encodeURIComponent(id)}`);
 }
 
 export default function useChatImages(

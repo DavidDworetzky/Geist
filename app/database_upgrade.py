@@ -230,6 +230,15 @@ def _inspect_legacy_schema(metadata, engine) -> tuple[str, list[str]]:
     missing_tables.difference_update(
         {
             "chat_image",
+            "agent_profile",
+            "project_preferences",
+            "project_checkpoint",
+            "session_control",
+            "queued_turn",
+            "channel_pair",
+            "channel_receipt",
+            "event_source",
+            "routine_event",
             "user_skill",
             "user_skill_revision",
             "user_skill_source",

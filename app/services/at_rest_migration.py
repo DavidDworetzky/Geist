@@ -20,6 +20,11 @@ from app.security.storage_key import get_column_subkey, get_storage_master_key
 logger = logging.getLogger(__name__)
 
 _PROCEDURES = {
+    "agent_profile": (("profile_key",), ("name",)),
+    "project_preferences": (("workspace_id", "chat_id", "root_key"), ("settings",)),
+    "project_checkpoint": (("checkpoint_id",), ("snapshot",)),
+    "queued_turn": (("item_id",), ("prompt",)),
+    "channel_pair": (("pair_id",), ("destination",)),
     "agent_routine": (("routine_id",), ("page_url", "access_policy")),
     "user_skill": (("skill_id",), ("name",)),
     "user_skill_revision": (("skill_id", "revision"), ("instructions",)),

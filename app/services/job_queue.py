@@ -16,8 +16,10 @@ import logging
 import os
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
+from app.models.database.geist_user import profile_scope
 from app.models.database.job import (
     Job,
     claim_next_job,
@@ -129,7 +131,11 @@ class JobWorker:
             return True
 
         try:
-            result = handler(job.to_dict()["payload"])
+            payload = job.to_dict()["payload"]
+            if job.user_id is not None and payload.get("user_id", job.user_id) != job.user_id:
+                raise ValueError("Job owner mismatch")
+            with profile_scope(int(job.user_id)) if job.user_id is not None else nullcontext():
+                result = handler(payload)
         except Exception as e:
             logger.exception(f"Job {job_id} ({kind}) failed on attempt {job.attempts}")
             mark_job_failed(
