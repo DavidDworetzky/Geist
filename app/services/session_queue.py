@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -326,6 +327,8 @@ class SessionWorker:
         self.is_active = is_active
         self._stop = threading.Event()
         self._paused = threading.Event()
+        if os.getenv("GEIST_QUEUE_START_PAUSED") == "1":
+            self._paused.set()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -383,15 +386,23 @@ class SessionWorker:
         if self._thread:
             self._thread.join(timeout=5)
 
-    def summary(self, workspace_id: int | None = None) -> dict[str, int]:
+    def status(self, owners: tuple[int, ...]) -> dict[str, int | bool]:
+        return {
+            **self.summary(owners),
+            "paused": self._paused.is_set(),
+            "available": bool(self._thread and self._thread.is_alive() and not self._stop.is_set()),
+        }
+
+    def summary(self, workspace_id: int | tuple[int, ...] | None = None) -> dict[str, int]:
         with SessionLocal() as db:
             rows = db.query(QueuedTurn.status, func.count()).filter(QueuedTurn.status.in_(OPEN))
             guards = db.query(SessionControl.user_id, SessionControl.chat_id).filter(
                 SessionControl.pending_run.is_not(None)
             )
             if workspace_id is not None:
-                rows = rows.filter(QueuedTurn.user_id == workspace_id)
-                guards = guards.filter(SessionControl.user_id == workspace_id)
+                owners = (workspace_id,) if isinstance(workspace_id, int) else workspace_id
+                rows = rows.filter(QueuedTurn.user_id.in_(owners))
+                guards = guards.filter(SessionControl.user_id.in_(owners))
             counts = dict.fromkeys(OPEN, 0)
             for status, count in rows.group_by(QueuedTurn.status):
                 counts[status] = count

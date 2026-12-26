@@ -732,11 +732,11 @@ def _scheduled_query(session):
     )
 
 
-def next_due_at(user_id: int) -> datetime.datetime | None:
+def next_due_at(user_id: int | tuple[int, ...]) -> datetime.datetime | None:
     with SessionLocal() as session:
         row = (
             _scheduled_query(session)
-            .filter(AgentRoutine.user_id == user_id)
+            .filter(AgentRoutine.user_id.in_((user_id,) if isinstance(user_id, int) else user_id))
             .with_entities(AgentRoutine.next_run_at)
             .first()
         )

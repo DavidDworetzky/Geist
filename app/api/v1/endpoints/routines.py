@@ -22,6 +22,7 @@ from app.models.database.agent_routine import (
     update_routine,
 )
 from app.models.database.database import SessionLocal
+from app.models.database.geist_user import DEFAULT_WORKSPACE_KEY, get_default_workspace
 from app.schemas.routine import (
     RoutineCreate,
     RoutinePreview,
@@ -59,20 +60,26 @@ def _local_scheduler_operator(operator: OperatorPrincipal = Depends(_require_exe
     return operator
 
 
+def _device_scheduler_operator(operator: OperatorPrincipal = Depends(_local_scheduler_operator)):
+    if get_default_workspace().workspace_key != DEFAULT_WORKSPACE_KEY:
+        raise HTTPException(status_code=403, detail="Use Personal to manage the shared scheduler.")
+    return operator
+
+
 @router.get("/scheduler/health", response_model=SchedulerHealth)
 def scheduler_health(request: Request, operator=Depends(_local_scheduler_operator)):
     return request.app.state.routine_scheduler.health(operator.workspace_id)
 
 
 @router.post("/scheduler/pause", response_model=SchedulerHealth)
-def pause_scheduler(request: Request, operator=Depends(_local_scheduler_operator)):
+def pause_scheduler(request: Request, operator=Depends(_device_scheduler_operator)):
     scheduler = request.app.state.routine_scheduler
     scheduler.pause()
     return scheduler.health(operator.workspace_id)
 
 
 @router.post("/scheduler/resume", response_model=SchedulerHealth)
-def resume_scheduler(request: Request, operator=Depends(_local_scheduler_operator)):
+def resume_scheduler(request: Request, operator=Depends(_device_scheduler_operator)):
     scheduler = request.app.state.routine_scheduler
     try:
         scheduler.resume()
@@ -85,7 +92,7 @@ def resume_scheduler(request: Request, operator=Depends(_local_scheduler_operato
 def drain_scheduler(
     request: Request,
     timeout_seconds: float = Query(default=5, ge=0, le=30, allow_inf_nan=False),
-    operator=Depends(_local_scheduler_operator),
+    operator=Depends(_device_scheduler_operator),
 ):
     scheduler = request.app.state.routine_scheduler
     scheduler.drain(timeout=timeout_seconds)
@@ -99,7 +106,7 @@ def cancel_active_run(
     operator=Depends(_local_scheduler_operator),
 ):
     scheduler = request.app.state.routine_scheduler
-    scheduler.cancel_active(run_id=run_id)
+    scheduler.cancel_active(run_id=run_id, owners=(operator.workspace_id,))
     return scheduler.health(operator.workspace_id)
 
 

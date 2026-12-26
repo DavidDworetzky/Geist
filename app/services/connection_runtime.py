@@ -101,6 +101,22 @@ class ConnectionRuntime:
                     if not any(item["active"] for item in source_status(db, owner)):
                         self.stop_listener(owner)
 
+    def counts(self, owners: tuple[int, ...]) -> dict[str, int]:
+        with self._control, SessionLocal() as db:
+            return {
+                "paired": db.query(ChannelPair).filter(
+                    ChannelPair.user_id.in_(owners), ChannelPair.paired_at.is_not(None)
+                ).count(),
+                "inbound": sum(
+                    owner in owners and not worker.stop.is_set() and worker.worker.is_alive()
+                    for owner, worker in self._inbound.items()
+                ),
+                "listening": sum(
+                    owner in owners and listener.worker.is_alive()
+                    for owner, listener in self._listeners.items()
+                ),
+            }
+
     def status(self, owner: int, *, details: bool = False) -> dict:
         with self._control, SessionLocal() as db:
             pair = db.query(ChannelPair).filter_by(user_id=owner).first()

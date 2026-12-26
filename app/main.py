@@ -39,6 +39,7 @@ from agents.prompt.prompt import AGENT_PROMPTS, TOOL_USE_PROMPT
 from app.api.v1.endpoints.activity import router as activity_router
 from app.api.v1.endpoints.connections import problem_handler
 from app.api.v1.endpoints.connections import router as connections_router
+from app.api.v1.endpoints.desktop_work import router as desktop_work_router
 from app.api.v1.endpoints.files import router as files_router
 from app.api.v1.endpoints.jobs import router as jobs_router
 from app.api.v1.endpoints.mcp import router as mcp_router
@@ -1868,6 +1869,9 @@ def create_app(
     app.include_router(profiles_router, prefix="/api/v1/profiles", tags=["profiles"])
     app.include_router(reviews_router, prefix="/api/v1/reviews", tags=["reviews"])
     app.include_router(activity_router, prefix="/api/v1/activity", tags=["activity"])
+    app.include_router(
+        desktop_work_router, prefix="/api/v1/activity/notifications/device", tags=["desktop"]
+    )
     app.include_router(connections_router, prefix="/api/v1/connections", tags=["connections"])
     app.include_router(sessions_router, prefix="/api/v1/sessions", tags=["sessions"])
     app.include_router(user_skills_router, prefix="/api/v1/skills", tags=["skills"])

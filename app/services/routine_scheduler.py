@@ -104,6 +104,7 @@ class RoutineScheduler:
         self._paused = os.getenv("GEIST_ROUTINE_START_PAUSED") == "1"
         self._drain_waiters = 0
         self._active_run_id: int | None = None
+        self._active_owner: int | None = None
         self._claimed = False
         self._last_poll_at: datetime.datetime | None = None
         self._poll_failed = False
@@ -114,13 +115,15 @@ class RoutineScheduler:
             self._active_run and self._active_run.is_alive() and self._run_cancellation.is_set()
         )
 
-    def health(self, workspace_id: int) -> dict:
+    def health(self, workspace_id: int | tuple[int, ...]) -> dict:
         due_at = next_due_at(workspace_id)
         with self._control_lock:
             running = bool(
                 self._thread and self._thread.is_alive() and not self._stop_event.is_set()
             )
             active = self._claimed or bool(self._active_run and self._active_run.is_alive())
+            owners = (workspace_id,) if isinstance(workspace_id, int) else workspace_id
+            active = active and self._active_owner in owners
             return {
                 "enabled": self.enabled,
                 "running": running,
@@ -149,8 +152,10 @@ class RoutineScheduler:
             self._paused = False
             self._wake.set()
 
-    def cancel_active(self, *, run_id: int | None = None) -> bool:
+    def cancel_active(self, *, run_id: int | None = None, owners: tuple[int, ...] | None = None) -> bool:
         with self._control_lock:
+            if owners is not None and self._active_owner not in owners:
+                return False
             if not self._claimed or (run_id is not None and self._active_run_id != run_id):
                 return False
             self._run_cancellation.set()
@@ -336,6 +341,7 @@ class RoutineScheduler:
                     if claimed:
                         self._run_cancellation = threading.Event()
                         self._active_run_id = routine.active_run_id
+                        self._active_owner = getattr(routine, "user_id", None)
                         self._claimed = True
             except Exception:
                 self._poll_failed = True
