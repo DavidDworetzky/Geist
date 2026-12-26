@@ -126,6 +126,18 @@ def test_mlx_processor_and_weights_verified(tmp_path, monkeypatch):
         verify(MLX, tmp_path, verify_weights=False)
 
 
+def test_text_only_llama_runner_observes_cancellation_before_client_access():
+    agent = _agent(LlamaServerRunner(model_manager=MagicMock(), server_manager=MagicMock()))
+    cancel = threading.Event()
+    cancel.set()
+    assert not agent.vision_ready()
+    assert not list(
+        agent.stream_model_turn(
+            [ChatMessage("user", "hello")], [], ModelRequestConfig(), cancellation=cancel
+        )
+    )
+
+
 def test_llama_vision_sends_inline_images_to_private_server_only(tmp_path):
     model = tmp_path / GGUF.filename
     manager = MagicMock()

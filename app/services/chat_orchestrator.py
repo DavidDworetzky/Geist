@@ -754,9 +754,12 @@ class ChatOrchestrator:
             enable_tools = agentic_mode = enable_intent_router = False
         conversation = ConversationState(chat_id=chat_id, user_id=workspace_id)
         conversation.add_system_prompt(system_prompt)
+        require_existing = vision is not None and chat_id is not None
         if chat_id is not None:
             try:
-                conversation.hydrate(self._history_messages(self.history_loader(chat_id)))
+                loaded_history = self.history_loader(chat_id)
+                require_existing = require_existing or bool(loaded_history)
+                conversation.hydrate(self._history_messages(loaded_history))
             except Exception as error:
                 logger.warning("Could not hydrate chat %s: %s", chat_id, error)
         run = conversation.begin_run(prompt)
@@ -843,6 +846,8 @@ class ChatOrchestrator:
                 omit_history_excerpts(snapshot["transcript"], run.transcript)
                 snapshot["new_ai_message"] = ai_message
                 snapshot["memory_enabled"] = memory_enabled
+                if require_existing:
+                    snapshot["require_existing"] = True
                 snapshot["memory_mode"] = memory_mode
                 snapshot["folder_id"] = folder_id
                 snapshot["orchestration"] = runtime.snapshot() if runtime is not None else None
@@ -1159,6 +1164,10 @@ class ChatOrchestrator:
                         )
                         responses = backend.stream_model_turn(
                             model_messages, [], config, cancellation=cancellation
+                        )
+                    elif getattr(backend, "supports_cancellation", False) is True:
+                        responses = backend.stream_model_turn(
+                            model_messages, tools, config, cancellation=cancellation
                         )
                     else:
                         responses = backend.stream_model_turn(model_messages, tools, config)

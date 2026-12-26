@@ -41,11 +41,13 @@ async def upload_file(
 
         file_id = storage_result["file_id"]
         needs_processing = True
+        retry_failed = False
         if storage_result.get("duplicate", False):
             uploaded = await run_in_threadpool(get_file_upload_by_id, file_id)
             if uploaded is None or uploaded.user_id != current_workspace.workspace_id:
                 raise HTTPException(status_code=403, detail="Access denied")
-            needs_processing = uploaded.processing_status in ("waiting", "processing")
+            retry_failed = uploaded.processing_status == "failed"
+            needs_processing = retry_failed or uploaded.processing_status in ("waiting", "processing")
             if not needs_processing:
                 storage_result["processing_status"] = {
                     "status": uploaded.processing_status,
@@ -56,6 +58,7 @@ async def upload_file(
                 enqueue_file_processing,
                 file_id,
                 current_workspace.workspace_id,
+                reprocess=retry_failed,
             )
             storage_result["processing_status"] = {
                 "status": "processing" if getattr(job, "status", None) == "running" else "waiting",

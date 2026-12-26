@@ -572,6 +572,7 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
         repo_id="Qwen/Qwen3-VL-2B-Instruct-GGUF",
         revision="52d6c8ffea26cc873ac5ad116f8631268d7eb503",
         filename="Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+        sha256="089d75c52f4b7ffc56ba998ffc50aae89fcafc755f9e7208aacca281dca6c2ae",
         projector_filename="mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf",
         size_bytes=1_552_463_168,
         quantization="Q4_K_M",

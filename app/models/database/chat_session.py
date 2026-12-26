@@ -153,6 +153,7 @@ def update_chat_history(
     folder_id: int | None = None,
     local_only_taint: bool | None = None,
     vision: Any = None,
+    require_existing: bool = False,
 ) -> ChatSession:
     """
     Method to update chat history by ID
@@ -162,12 +163,16 @@ def update_chat_history(
         chat_session = None
         if session_id is not None:
             chat_session = lock_chat_for_append(session, session_id)
-            if chat_session is None or (
-                user_id is not None and chat_session.user_id not in (None, user_id)
+            # Text clients can choose an id for their first turn. A vision
+            # ticket for a saved chat must never recreate it after deletion.
+            if (chat_session is None and (require_existing or vision is not None)) or (
+                chat_session is not None
+                and user_id is not None
+                and chat_session.user_id not in (None, user_id)
             ):
                 raise ValueError("Chat no longer available")
 
-        if not session_id or not chat_session:
+        if chat_session is None:
             from app.services.privacy_policy import get_workspace_privacy_mode
 
             effective_taint = (

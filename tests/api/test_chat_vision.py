@@ -75,6 +75,17 @@ def send(client, ticket, chat_id=None, ids=(), temporary=False, stream=False):
     )
 
 
+def test_explicit_id_creation_is_for_text_only(chat):
+    text = update_chat_history("hello", "hi", session_id=67543, user_id=1)
+    assert text.chat_session_id == 67543
+    with pytest.raises(ValueError, match="Chat no longer available"):
+        update_chat_history("hello", "hi", session_id=67544, user_id=1, vision=object())
+    with pytest.raises(ValueError, match="Chat no longer available"):
+        update_chat_history("hello", "hi", session_id=67543, user_id=2)
+    with SessionLocal() as db:
+        assert db.get(ChatSession, 67544) is None
+
+
 def test_image_lifecycle_and_destination_binding(chat):
     client, agent = chat
     check = preflight(client)
@@ -118,7 +129,7 @@ def test_image_lifecycle_and_destination_binding(chat):
         assert not db.query(ChatImage).count()
         assert db.get(ChatSession, other)
     with pytest.raises(ValueError):
-        update_chat_history("late", "write", session_id=chat_id, user_id=1)
+        update_chat_history("late", "write", session_id=chat_id, user_id=1, require_existing=True)
 
 
 def test_block_invalid_or_changed_route_before_dispatch(chat):
@@ -154,6 +165,33 @@ def test_temporary_local_image_only_lives_in_request(chat):
         assert db.query(ChatImage).count() == 0
         text = db.query(ChatSession).one().chat_history
         assert "data:image" not in text and "image_ids" not in text and "blue" in text
+
+
+def test_incognito_uses_stored_memory_flag_only_after_creation(chat):
+    client, agent = chat
+    agent.model_id = "local"
+    agent.vision_ready = lambda: True
+    preflight(client)
+    update_user_settings(1, {"privacy_mode": "local_only"})
+    token = preflight(client).json()["image_consent"]
+    assert send(client, token).status_code == 422  # New chat with memory off
+    private = update_chat_history("private", "test", user_id=1, memory_enabled=False)
+    assert preflight(client, private.chat_session_id).status_code == 422
+    assert not agent.calls
+    regular = update_chat_history("regular", "test", user_id=1, memory_enabled=True)
+    token = preflight(client, regular.chat_session_id).json()["image_consent"]
+    # A stale request flag cannot override the persisted setting.
+    assert send(client, token, regular.chat_session_id).json()["image_ids"]
+
+
+def test_strict_zdr_allows_https_loopback_but_not_unknown_hosts(chat):
+    client, agent = chat
+    preflight(client)
+    update_user_settings(1, {"privacy_mode": "strict_zdr"})
+    agent.base_url = "https://127.0.0.1:443/v1"
+    assert preflight(client).status_code == 200
+    agent.base_url = "https://127.0.0.1.example.test/v1"
+    assert preflight(client).status_code == 403
 
 
 def test_native_formats_and_no_backup():

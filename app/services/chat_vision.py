@@ -26,6 +26,7 @@ from app.models.database.database import SessionLocal
 from app.services.privacy_policy import (
     PrivacyMode,
     enforce_online_inference_policy,
+    is_local_loopback_endpoint,
     is_openrouter_endpoint,
     normalize_privacy_mode,
 )
@@ -144,16 +145,26 @@ class Review:
     mode: PrivacyMode
     operator: str
 
-    def check(self):
+    def check_retention(self, memory_enabled: bool) -> None:
+        # Incognito combines Local-Only with Memory Off. Either control
+        # can also be used independently in a regular chat.
+        if self.mode == "local_only" and not memory_enabled and not self.temporary:
+            raise HTTPException(422, "Incognito screenshots must be temporary.")
+
+    def check(self, *, new_chat_memory: bool = True):
         if self.route.grant is not None:
             if self.temporary or self.mode == "local_only":
                 raise HTTPException(
                     422, "Use a local vision model in Local-Only or Incognito mode."
                 )
             enforce_online_inference_policy(self.route.destination, privacy_mode=self.mode)
-            if self.mode == "strict_zdr" and not is_openrouter_endpoint(self.route.destination):
+            if self.mode == "strict_zdr" and not (
+                is_openrouter_endpoint(self.route.destination)
+                or is_local_loopback_endpoint(self.route.destination)
+            ):
                 raise HTTPException(422, "This endpoint cannot enforce Strict ZDR for screenshots.")
         if self.chat is None:
+            self.check_retention(new_chat_memory)
             if self.ids:
                 raise HTTPException(422, "Open the original chat to use a saved image.")
             return False
@@ -165,8 +176,7 @@ class Review:
             )
             if chat is None:
                 raise HTTPException(404, "Chat unavailable")
-            if self.mode == "local_only" and not chat.memory_enabled and not self.temporary:
-                raise HTTPException(422, "Incognito screenshots must be temporary.")
+            self.check_retention(chat.memory_enabled)
             grants = (
                 session.query(ChatImage.grants)
                 .filter_by(user_id=self.workspace, chat_id=self.chat)
@@ -262,6 +272,7 @@ class VisionTurn:
         req = self.request
         if req.temporary:
             return
+        req.check_retention(chat.memory_enabled)
         if chat.user_id != req.workspace or (
             req.chat is not None and chat.chat_session_id != req.chat
         ):
@@ -295,9 +306,7 @@ def authorize(params, workspace, chat, agent):
         ticket = _tickets.pop(params.image_consent or "", None)
     if not ticket or ticket[0] <= time.monotonic() or request != ticket[1]:
         raise HTTPException(422, _CHANGED)
-    request.check()
-    if request.mode == "local_only" and not params.memory_enabled and not request.temporary:
-        raise HTTPException(422, "Incognito screenshots must be temporary.")
+    request.check(new_chat_memory=params.memory_enabled)
     return VisionTurn(request, params._attachments)
 
 

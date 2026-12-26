@@ -90,6 +90,7 @@ class LlamaServerRunner(BaseRunner):
 
     supports_native_tool_calling = False
     supports_vision = False
+    supports_cancellation = True
 
     def __init__(
         self,

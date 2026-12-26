@@ -54,7 +54,8 @@ def test_upload_returns_before_extraction_and_worker_persists_text(file_app, mon
         assert extract.call_count == 1
 
 
-def test_failed_extraction_is_failed_job_and_reprocess_can_recover(file_app, monkeypatch):
+@pytest.mark.parametrize("reupload", [False, True])
+def test_failed_extraction_is_failed_job_and_reprocess_can_recover(file_app, monkeypatch, reupload):
     extract = Mock(return_value={"success": False, "error": "bad document"})
     monkeypatch.setattr(
         "app.services.file_processor.TextExtractionService.extract_text_from_file", extract
@@ -71,10 +72,17 @@ def test_failed_extraction_is_failed_job_and_reprocess_can_recover(file_app, mon
             == "bad document"
         )
         extract.return_value = {"success": True, "text": "recovered"}
-        retry = client.post(f"/files/{data['file_id']}/reprocess").json()
+        if reupload:
+            retry = client.post("/files/upload", files={"file": ("notes.txt", b"hello")}).json()
+            assert retry["duplicate"] and retry["file_id"] == data["file_id"]
+            retry_id = retry["processing_status"]["job_id"]
+        else:
+            retry = client.post(f"/files/{data['file_id']}/reprocess").json()
+            retry_id = retry["processing_result"]["job_id"]
+        assert retry_id != data["processing_status"]["job_id"]
         assert extract.call_count == 1
         JobWorker().run_once()
-        assert get_job(retry["processing_result"]["job_id"]).status == "succeeded"
+        assert get_job(retry_id).status == "succeeded"
         assert get_file_upload_by_id(data["file_id"]).extracted_text == "recovered"
         status = client.get(f"/files/{data['file_id']}/status").json()
         assert status["processing_status"] == "searchable" and status["processing_error"] is None

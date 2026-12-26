@@ -38,6 +38,7 @@ class LocalAgent(BaseAgent):
     # Local runners have different chat templates. Until a runner explicitly
     # implements native tools, the orchestrator deliberately advertises none.
     supports_native_tool_calling = False
+    supports_cancellation = True
 
     def __init__(
         self,
@@ -331,7 +332,10 @@ class LocalAgent(BaseAgent):
             raise ValueError(f"Runner {self.runner_type} does not support native tool calling")
         native_stream = getattr(self.runner, "stream_model_turn", None)
         if callable(native_stream):
-            if cancellation is not None and self.vision_ready():
+            if (
+                cancellation is not None
+                and getattr(self.runner, "supports_cancellation", False) is True
+            ):
                 yield from native_stream(messages, tools, config, cancellation=cancellation)
             else:
                 yield from native_stream(messages, tools, config)

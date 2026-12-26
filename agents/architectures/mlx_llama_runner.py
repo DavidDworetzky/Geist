@@ -50,6 +50,7 @@ class MLXLlamaRunner(BaseRunner):
     """Run Llama through Geist's manual MLX code or the mlx-lm adapter."""
 
     IMPLEMENTATIONS = {"manual", "mlx_lm"}
+    supports_cancellation = True
 
     def __init__(self):
         self._request_lock = threading.Lock()
