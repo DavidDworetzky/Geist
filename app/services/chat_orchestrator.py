@@ -63,6 +63,7 @@ from app.services.tool_approvals import (
     session_grants,
     tool_arguments_fingerprint,
 )
+from app.services.tool_discovery import DeferredCatalog
 from app.services.tool_intent_router import ToolIntentDecision, ToolIntentRouter
 from app.services.tool_registry import ToolRegistry
 
@@ -1186,6 +1187,7 @@ class ChatOrchestrator:
                 )
                 if not metadata_inspection.allowed:
                     tools = [tool for tool in tools if not tool.untrusted_external]
+            discovery = DeferredCatalog.create(tools, self.registry, context) if enable_tools else None
             offered_tool_names = {tool.name for tool in tools}
             history_answer = False
 
@@ -1203,6 +1205,9 @@ class ChatOrchestrator:
                 if cancellation.is_set():
                     yield ChatStreamEvent("cancelled", cancelled_payload())
                     return
+                if discovery is not None and not history_answer:
+                    tools = discovery.offered(include_history=HISTORY_SEARCH in offered_tool_names)
+                    offered_tool_names = {tool.name for tool in tools}
 
                 completed_turn = None
                 with run.persistence_lock:
@@ -1368,7 +1373,10 @@ class ChatOrchestrator:
 
                 queued_media = False
                 completed_turn.tool_calls = [
-                    self._new_invocation(call, context) for call in completed_turn.tool_calls
+                    ToolCall.create(call.name, call.arguments)
+                    if discovery is not None and discovery.is_lookup(call.name)
+                    else self._new_invocation(call, context)
+                    for call in completed_turn.tool_calls
                 ]
                 assistant_message = ChatMessage(
                     role="assistant",
@@ -1415,10 +1423,12 @@ class ChatOrchestrator:
                             f"{doom_count} times in a row with identical arguments"
                         )
 
-                    definition = (
-                        self.registry.get(call.name, context)
-                        if call.name in offered_tool_names else None
-                    )
+                    definition = None
+                    if call.name in offered_tool_names:
+                        definition = (
+                            discovery.resolve(call.name) if discovery is not None
+                            else self.registry.get(call.name, context)
+                        )
                     denied_by_task = bool(
                         definition and not policy.allows_arguments(definition, call.arguments)
                     )
@@ -1474,7 +1484,12 @@ class ChatOrchestrator:
                         return
 
                     security_block: ToolResult | None = None
-                    if call.name not in offered_tool_names:
+                    if discovery is not None and definition is None:
+                        security_block = ToolResult(
+                            call=call, status="failed", content="Tool no longer available.",
+                            error="tool_unavailable",
+                        )
+                    elif call.name not in offered_tool_names:
                         security_block = ToolResult(
                             call=call,
                             status="failed",
@@ -1671,14 +1686,16 @@ class ChatOrchestrator:
                             InvocationApproval(call) if invocation_approved else None
                         )
                         meter.tools += 1
-                        result = self.registry.execute(
-                            call,
-                            replace(
-                                context,
-                                invocation_approval=invocation_approval,
-                            ),
-                            expected_approval_fingerprint=expected_fingerprint,
-                        )
+                        if discovery is not None and discovery.is_lookup(call.name):
+                            result = discovery.lookup(call)
+                        else:
+                            result = self.registry.execute(
+                                call,
+                                replace(context, invocation_approval=invocation_approval),
+                                expected_approval_fingerprint=(
+                                    fingerprint if discovery is not None else expected_fingerprint
+                                ),
+                            )
                     if cancellation.is_set():
                         yield ChatStreamEvent("cancelled", cancelled_payload())
                         return
