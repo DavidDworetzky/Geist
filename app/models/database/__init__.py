@@ -18,6 +18,7 @@ from app.models.database.page_monitor import PageVersion
 from app.models.database.project import ProjectCheckpoint, ProjectPreferences
 from app.models.database.provider_credential import ProviderCredential
 from app.models.database.run_activity import RoutineDelivery, RunUsage
+from app.models.database.session_control import QueuedTurn, SessionControl
 from app.models.database.user_settings import UserSettings
 from app.models.database.user_skill import UserSkill, UserSkillRevision, UserSkillSource
 from app.models.database.workflow import Workflow, WorkflowRun, WorkflowStep, WorkflowStepResult

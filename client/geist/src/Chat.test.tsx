@@ -266,6 +266,26 @@ describe('Chat history panel', () => {
   }
 
   const response = (body: unknown, ok = true) => ({ ok, json: async () => body } as Response);
+
+  it('edits a saved question in a separate chat without sending the draft or leaking it on navigation', async () => {
+    global.fetch = jest.fn(async (url: RequestInfo | URL) => {
+      if (String(url).endsWith('/branch')) return response({ chat_id: 61, draft: 'Editable question' });
+      if (String(url).includes('/api/v1/sessions/')) {
+        return response({ items: [], branch: null, interrupted: null, context: { excluded: [] } });
+      }
+      return response({ chat_history: [{ user: 'Editable question', ai: 'Original answer', turn_id: 'turn' }], total_messages: 1 });
+    });
+    openChat('/chat/42');
+    fireEvent.click(await screen.findByRole('button', { name: 'Session' }));
+    await screen.findByText('Background prompt');
+    fireEvent.click(screen.getByText('Branch'));
+    fireEvent.click(screen.getByText('Edit prompt in new branch'));
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/chat_history/61/')));
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Editable question');
+    expect(mockCompleteText).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Other chat'));
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue(''));
+  });
   const emptyHistory = { total_messages: 0, chat_history: [] };
 
   it('reviews selected requests, then pins the approved revision to a fresh chat exactly once', async () => {

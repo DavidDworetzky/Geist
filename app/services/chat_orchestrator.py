@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import httpx
 from pydantic import ValidationError
 
 from agents.model_load_errors import ModelMemoryError
@@ -53,6 +54,7 @@ from app.services.history_search_tool import (
 )
 from app.services.mcp_security import McpSecurityInspector, security_inspector
 from app.services.run_usage import AuxiliaryModel, RunMeter
+from app.services.session_context import ContextConflictError, InterruptionGuard, active_context
 from app.services.task_policy import TaskPolicy
 from app.services.tool_approvals import (
     DEFAULT_APPROVAL_TIMEOUT_SECONDS,
@@ -205,6 +207,12 @@ class RunControlRegistry:
         with self._lock:
             return bool(self._runs)
 
+    def active_chat(self, workspace_id: int, chat_id: int) -> bool:
+        with self._lock:
+            return any(
+                c.workspace_id == workspace_id and c.chat_id == chat_id for c in self._runs.values()
+            )
+
     def enqueue(
         self, run_id: str, workspace_id: int, instruction_id: str, text: str
     ) -> dict[str, str] | None:
@@ -334,7 +342,9 @@ class ChatOrchestrator:
         security: McpSecurityInspector = security_inspector,
         security_policy_loader: Callable[[int], McpSecurityPolicyModel] = _default_security_policy,
         usage_writer: Callable[[RunUsage], None] | None = None,
+        session_controls: bool = False,
     ) -> None:
+        self.session_controls = session_controls
         self.usage_writer = usage_writer
         self.security = security
         self.security_policy_loader = security_policy_loader
@@ -723,7 +733,7 @@ class ChatOrchestrator:
             return str(error)
         if isinstance(error, MalformedToolCallError):
             return "The model returned malformed tool calls and exhausted its recovery budget. Please try again."
-        if isinstance(error, CheckpointRecoveryError):
+        if isinstance(error, CheckpointRecoveryError | ContextConflictError):
             return str(error)
         message = str(error)
         if message.startswith(
@@ -767,20 +777,42 @@ class ChatOrchestrator:
         task_context: Callable[[], str] | None = None,
         check_access: Callable[[], None] | None = None,
         parent_policy: TaskPolicy | None = None,
+        queued_text: bool = False,
     ) -> Iterator[ChatStreamEvent]:
         if vision is not None:
             enable_tools = agentic_mode = enable_intent_router = False
         conversation = ConversationState(chat_id=chat_id, user_id=workspace_id)
         conversation.add_system_prompt(system_prompt)
-        require_existing = vision is not None and chat_id is not None
+        require_existing = (vision is not None or queued_text) and chat_id is not None
+        prepared = None
+        blocked_goal = None
         if chat_id is not None:
             try:
                 loaded_history = self.history_loader(chat_id)
                 require_existing = require_existing or bool(loaded_history)
-                conversation.hydrate(self._history_messages(loaded_history))
+                if self.session_controls:
+                    prepared, blocked_goal = active_context(
+                        workspace_id, chat_id, getattr(loaded_history, "chat_history", loaded_history)
+                    )
+                conversation.hydrate(
+                    self._history_messages(loaded_history) if prepared is None else prepared
+                )
+            except ContextConflictError as error:
+                yield ChatStreamEvent("error", {
+                    "code": "session_review_required", "message": str(error), "chat_id": chat_id
+                })
+                yield ChatStreamEvent("done", {"run_id": None, "chat_id": chat_id})
+                return
             except Exception as error:
+                if self.session_controls or queued_text:
+                    raise
                 logger.warning("Could not hydrate chat %s: %s", chat_id, error)
         run = conversation.begin_run(prompt)
+        guard = (
+            InterruptionGuard(workspace_id, chat_id, run.run_id)
+            if self.session_controls and interactive and not queued_text
+            else None
+        )
         user_id = workspace_id
         options = run_options or RunOptions()
         meter = RunMeter.start(run.run_id, user_id, backend, routine_id, occurrence_id)
@@ -961,6 +993,8 @@ class ChatOrchestrator:
                             f"workspace:{workspace_id}:chat:{persisted_chat_id}",
                         )
                 run.mark_persisted(persisted_chat_id)
+                if guard:
+                    guard.finish(persisted_chat_id, status)
                 if (
                     runtime is not None
                     and runtime.state.goal_id is not None
@@ -1077,6 +1111,8 @@ class ChatOrchestrator:
                         "Saved goal is invalid. Start a new chat; the checkpoint is preserved."
                     )
                 resume = saved if saved and saved.get("goal_status") != "complete" else None
+                if resume and blocked_goal and resume.get("goal_id") == blocked_goal:
+                    resume = None
                 if cancellation.is_set():
                     yield ChatStreamEvent("cancelled", cancelled_payload())
                     return
@@ -1106,7 +1142,9 @@ class ChatOrchestrator:
                         raise CheckpointRecoveryError(
                             "Saved goal transcript is incomplete. Start a new chat; the checkpoint is preserved."
                         )
-                    run.transcript = self._model_context(run.transcript)
+                    run.transcript = self._model_context(
+                        run.transcript if prepared is None else prepared
+                    )
                     for item in runtime.state.instructions:
                         if item.get("status") == "queued":
                             run.transcript.append(ChatMessage(role="user", content=item["text"]))
@@ -1280,6 +1318,7 @@ class ChatOrchestrator:
                         )
                 responses = None
                 malformed_error = None
+                received = False
                 try:
                     policy.check_active(context)
                     if vision is not None:
@@ -1306,6 +1345,7 @@ class ChatOrchestrator:
                         meter.begin_turn(options.max_turns)
                         responses = backend.stream_model_turn(model_messages, tools, config)
                     for event in responses:
+                        received = True
                         if cancellation.is_set():
                             yield ChatStreamEvent("cancelled", cancelled_payload())
                             return
@@ -1315,12 +1355,25 @@ class ChatOrchestrator:
                             with run.persistence_lock:
                                 if cancellation.is_set() or run.persisted:
                                     continue
+                                if guard:
+                                    guard.observe("partial", runtime.state.goal_id if runtime else None)
                                 pending_text.append(event.text)
                             yield ChatStreamEvent("delta", {"text": event.text})
                         elif event.kind == "turn_complete":
                             completed_turn = event.turn
                             if completed_turn is not None:
                                 meter.measurements.append(completed_turn.usage)
+                except (httpx.TransportError, ConnectionError, TimeoutError):
+                    # Never append a failed attempt to history when the durable
+                    # queue can safely reconnect without replaying any effects.
+                    if (
+                        queued_text and not interactive and not received and not tools
+                        and not cancellation.is_set() and not meter.tools
+                        and options.profile == "no_tools" and options.max_turns == 1
+                    ):
+                        yield ChatStreamEvent("offline", {"run_id": run.run_id, "chat_id": chat_id})
+                        return
+                    raise
                 except MalformedToolCallError as error:
                     malformed_error = error
                 finally:
@@ -1709,6 +1762,8 @@ class ChatOrchestrator:
                             InvocationApproval(call) if invocation_approved else None
                         )
                         meter.tools += 1
+                        if guard and definition and definition.side_effect != "read":
+                            guard.observe("action", runtime.state.goal_id if runtime else None)
                         if discovery is not None and discovery.is_lookup(call.name):
                             result = discovery.lookup(call)
                         else:
@@ -1781,6 +1836,16 @@ class ChatOrchestrator:
                     for artifact in result.artifacts:
                         yield ChatStreamEvent("artifact", artifact)
                     yield ChatStreamEvent("tool_call", state)
+
+                    if (
+                        guard and definition and definition.side_effect != "read"
+                        and result.error in {"tool_timeout", "tool_execution_failed", "outcome_unknown"}
+                    ):
+                        # Never feed an ambiguous write back to a model that can
+                        # immediately try it again in this or a resumed goal.
+                        raise ContextConflictError(
+                            "The action may already have happened. Check its outcome in Session tools."
+                        )
 
                     if call.name == HISTORY_SEARCH:
                         # Retrieved text cannot authorize a follow-up action or data transfer.
@@ -1973,7 +2038,9 @@ class ChatOrchestrator:
                     "chat_id": persisted_chat_id,
                     "message": self._public_error_message(error),
                     **memory_failure,
-                    "code": "checkpoint_recovery_required"
+                    "code": "session_review_required"
+                    if isinstance(error, ContextConflictError)
+                    else "checkpoint_recovery_required"
                     if isinstance(error, CheckpointRecoveryError)
                     else "malformed_tool_call"
                     if isinstance(error, MalformedToolCallError)

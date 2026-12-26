@@ -54,6 +54,7 @@ from app.api.v1.endpoints.recall import router as recall_router
 from app.api.v1.endpoints.reviews import router as reviews_router
 from app.api.v1.endpoints.routines import router as routines_router
 from app.api.v1.endpoints.security import router as security_router
+from app.api.v1.endpoints.sessions import router as sessions_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
 from app.api.v1.endpoints.user_skills import router as user_skills_router
 from app.api.v1.endpoints.voice import router as voice_router
@@ -129,6 +130,8 @@ from app.services.routine_access import check_routine_access
 from app.services.routine_scheduler import RoutineExecutionError, RoutineScheduler
 from app.services.run_inbox import deliver_local
 from app.services.run_usage import save_usage
+from app.services.session_context import allow_memory_lookup
+from app.services.session_queue import Claim, SessionWorker
 from app.services.tool_approvals import approval_registry as tool_approval_registry
 from app.services.tool_intent_router import ToolIntentRouter
 from app.services.tool_registry import build_default_tool_registry
@@ -195,6 +198,7 @@ _tool_registry.add_source(get_mcp_tool_source())
 install_plugin_support(_tool_registry)
 chat_orchestrator = ChatOrchestrator(
     _tool_registry,
+    session_controls=True,
     usage_writer=save_usage,
     run_controls=run_controls,
     security_policy_loader=get_or_create_mcp_security_policy,
@@ -684,7 +688,7 @@ def _run_chat_completion(
         workspace_id,
         params.prompt,
         chat_session_id=chat_id,
-        memory_enabled=memory_enabled,
+        memory_enabled=memory_enabled and allow_memory_lookup(workspace_id, chat_id),
         memory_mode=memory_mode,
         folder_id=folder_id,
     )
@@ -790,7 +794,7 @@ def _stream_chat_events(
                 workspace_id,
                 params.prompt,
                 chat_session_id=chat_id,
-                memory_enabled=memory_enabled,
+                memory_enabled=memory_enabled and allow_memory_lookup(workspace_id, chat_id),
                 memory_mode=memory_mode,
                 folder_id=folder_id,
             )
@@ -1311,6 +1315,49 @@ def _run_owned_routine(routine, cancellation: threading.Event | None = None) -> 
 routine_scheduler = RoutineScheduler(_run_owned_routine, on_finalized=deliver_local)
 
 
+def _run_session_prompt(claim: Claim, cancellation: threading.Event):
+    settings = claim.authorize()
+    local = settings.default_agent_type == "local"
+    agent_type = AgentType.LOCALAGENT if local else AgentType.HTTPAGENT
+    with media.text_turn(local):
+        if local:
+            agent = get_active_agent(agent_type)
+        else:
+            agent = UserSettingsService.create_agent_from_workspace_settings(
+                claim.owner, get_default_agent_context(), AgentConfigRequest(agent_type="online")
+            )
+            # This agent is owned by this turn. Never reroute saved prompts.
+            if hasattr(agent, "backup_providers"):
+                agent.backup_providers = []
+
+        def authorize() -> None:
+            claim.authorize()
+            _check_chat_route(_chat_restricted(claim.owner, claim.chat_id), agent_type, agent)
+
+        try:
+            authorize()
+            yield from chat_orchestrator.stream(
+                backend=agent,
+                workspace_id=claim.owner,
+                chat_id=claim.chat_id,
+                prompt=claim.prompt,
+                config=ModelRequestConfig(max_tokens=settings.default_max_tokens),
+                system_prompt=chat_system_prompt(False),
+                interactive=False,
+                enable_tools=False,
+                run_options=RunOptions(profile="no_tools", max_turns=1, max_tool_calls=0, timeout_seconds=300),
+                local_only_taint=_chat_restricted(claim.owner, claim.chat_id),
+                cancellation=cancellation,
+                check_access=authorize,
+                queued_text=True,
+            )
+        finally:
+            if not local:
+                close = getattr(getattr(agent, "client", None), "close", None)
+                if callable(close):
+                    close()
+
+
 # App factory function
 def create_app(
     web_dir: str | Path | None = None,
@@ -1329,6 +1376,8 @@ def create_app(
             process_manager.startup()
             app.state.job_worker = start_worker()
             media.start()
+            if app.state.job_worker is not None:
+                await run_in_threadpool(app.state.session_worker.start)
             routine_scheduler.start()
             app.state.connections.start()
             app.state.ready = True
@@ -1336,6 +1385,7 @@ def create_app(
         finally:
             app.state.ready = False
             await run_in_threadpool(app.state.connections.shutdown)
+            await run_in_threadpool(app.state.session_worker.stop)
             try:
                 await run_in_threadpool(app.state.recall.shutdown)
             except Exception:
@@ -1358,6 +1408,7 @@ def create_app(
     app.state.review_backend = _review_backend
     app.state.connections = ConnectionRuntime(routine_scheduler.wake)
     app.add_exception_handler(ConnectionRequestError, problem_handler)
+    app.state.session_worker = SessionWorker(_run_session_prompt, run_controls.active_chat)
 
     # agent routes, for agentic flows.
     agent_router = APIRouter()
@@ -1818,6 +1869,7 @@ def create_app(
     app.include_router(reviews_router, prefix="/api/v1/reviews", tags=["reviews"])
     app.include_router(activity_router, prefix="/api/v1/activity", tags=["activity"])
     app.include_router(connections_router, prefix="/api/v1/connections", tags=["connections"])
+    app.include_router(sessions_router, prefix="/api/v1/sessions", tags=["sessions"])
     app.include_router(user_skills_router, prefix="/api/v1/skills", tags=["skills"])
     app.include_router(public_pages_router, prefix="/api/v1/public-pages", tags=["public pages"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
@@ -1845,6 +1897,8 @@ def create_app(
             return JSONResponse(status_code=422, content={"detail": "Invalid local agent request."})
         if request.url.path.startswith("/api/v1/connections"):
             return JSONResponse(status_code=422, content={"detail": "Invalid connection request."})
+        if request.url.path.startswith("/api/v1/sessions/"):
+            return JSONResponse(status_code=422, content={"detail": "Invalid session request."})
         # Pydantic normally echoes invalid inputs, including malformed data URLs.
         if request.url.path.startswith(("/agent/complete_text", "/agent/vision/")) and (
             not isinstance(exc.body, dict)
