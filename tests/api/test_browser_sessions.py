@@ -379,9 +379,11 @@ def test_same_origin_policy_fixture_requires_host_injection(feature, monkeypatch
 def test_profile_and_chat_ownership_and_stopping_only_owned_windows(feature):
     client = feature.client
     personal = opened(feature)
+    assert client.get(ROOT).json()["profile"] == {"key": "default", "name": "Personal"}
     personal_window = feature.connections[0]
     created = client.post("/api/v1/profiles/", json={"name": "Work"}).json()
     work = {"X-Geist-Profile": created["key"]}
+    assert client.get(ROOT, headers=work).json()["profile"] == created
     assert not client.get(ROOT, headers=work).json()["sessions"]
     assert (
         client.post(ROOT, headers=work, json={"chat_id": feature.chat, "url": URL}).status_code

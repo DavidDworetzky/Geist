@@ -70,6 +70,25 @@ def test_native_status_is_redacted_and_queue_controls_are_scoped(workspace_clien
     assert client.post(control, json={"action": "cancel_queue"}).json()["work"]["queue"]["queued"] == 0
 
 
+def test_desktop_drain_holds_prompt_claims_before_waiting_for_routines(workspace_client, monkeypatch):
+    from app.models.database.chat_session import update_chat_history
+
+    client = workspace_client
+    chat = update_chat_history("Source", "Answer", user_id=1, memory_enabled=False)
+    queue = f"/api/v1/sessions/{chat.chat_session_id}/queue"
+    assert client.post(queue, json={"prompt": "Hold this", "expires_in": 180}).status_code == 201
+    worker = client.app.state.session_worker
+    observed = []
+
+    def drain(timeout):
+        observed.append((timeout, worker.run_due_once(), worker.summary(1)["queued"]))
+
+    monkeypatch.setattr(client.app.state.routine_scheduler, "drain", drain)
+    health = client.post(DEVICE + "/scheduler/drain?timeout_seconds=3").json()
+    assert health["work"]["queue"]["paused"]
+    assert observed == [(3, False, 1)]
+
+
 def test_device_api_requires_managed_operator(workspace_client, monkeypatch):
     monkeypatch.delenv("GEIST_OPERATOR_TOKEN", raising=False)
     monkeypatch.delenv("GEIST_OPERATOR_TOKEN_FILE", raising=False)

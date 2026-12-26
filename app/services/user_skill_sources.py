@@ -34,6 +34,7 @@ _PRIVATE = re.compile(
     r"""["']?\s*(?:[:=]|\bis\b)\s*\S"""
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r"|\b(?:gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[A-Za-z0-9_-]{12,}"
+    r"|[0-9]{5,16}:[A-Za-z0-9_-]{20,}"
     r"|\b[\w.+-]{1,128}@[\w.-]{1,255}\.[a-z]{2,}\b"
     r"|\b\d{3}-\d{2}-\d{4}\b"
     r"|\b(?:\d[ -]?){13,19}\b"

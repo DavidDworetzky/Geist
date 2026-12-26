@@ -18,12 +18,12 @@ const original = global.fetch;
 
 beforeEach(() => {
   global.fetch = jest.fn().mockResolvedValueOnce({ ok: true, json: async () => options });
-  render(<MemoryRouter initialEntries={['/agents?chat=5#review']}><ReviewPanel /></MemoryRouter>);
 });
 
 afterEach(() => { global.fetch = original; });
 
 test('confirms the exact online context including optional read access', async () => {
+  render(<MemoryRouter initialEntries={['/agents?chat=5#review']}><ReviewPanel /></MemoryRouter>);
   fireEvent.change(await screen.findByLabelText('Reviewer model'), { target: { value: 'online' } });
   const button = screen.getByRole('button', { name: 'Review and save to chat' });
   const confirm = screen.getByLabelText(/Send questions.*Example/);
@@ -43,6 +43,7 @@ test('confirms the exact online context including optional read access', async (
 });
 
 test('limits local research to three questions and aborts on stop', async () => {
+  render(<MemoryRouter initialEntries={['/agents?chat=5#review']}><ReviewPanel /></MemoryRouter>);
   const add = await screen.findByRole('button', { name: 'Add a question' });
   fireEvent.click(add);
   fireEvent.click(add);

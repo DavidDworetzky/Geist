@@ -7,8 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.utils import get_current_workspace
-from app.models.database.agent_profile import public_key
-from app.models.database.geist_user import WorkspaceModel
+from app.models.database.agent_profile import PERSONAL, public_key
+from app.models.database.geist_user import DEFAULT_WORKSPACE_KEY, WorkspaceModel
 from app.security.operator import OperatorCapability, OperatorPrincipal, require_operator_capability
 from app.services.browser_reader import BrowserError
 from app.services.browser_runtime import trusted_runtime
@@ -52,11 +52,15 @@ class OpenSession(Navigate):
 @router.get("")
 def status(owner: Owner, sessions: Sessions) -> dict:
     runtime = trusted_runtime()
+    key = public_key(owner)
     return {
         "available": runtime is not None,
         "package": runtime.package if runtime else None,
         "version": runtime.version if runtime else None,
-        "profile": {"key": public_key(owner), "name": owner.display_name or "Personal"},
+        "profile": {
+            "key": key,
+            "name": PERSONAL if key == DEFAULT_WORKSPACE_KEY else owner.display_name,
+        },
         "sessions": sessions.list_sessions(owner.workspace_id),
     }
 

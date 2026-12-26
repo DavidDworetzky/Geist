@@ -9,7 +9,7 @@
 }
 .review-form legend { font-weight: 650; padding: 0; }
 .review-form p { margin: 0; }
-.review-row { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; }
+.review-row { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
 .review-row label { flex: 1 1 210px; }
 .review-form .review-excerpts {
   max-height: 310px;

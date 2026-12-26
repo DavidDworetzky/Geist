@@ -235,6 +235,23 @@ def test_export_requires_explicit_eligible_and_owned_dependencies(workspace_clie
     assert protected["privacy_mode"] == "local_only" and protected["chats"][0]["local_only"]
 
 
+def test_messaging_credentials_cannot_move_between_profiles_in_free_text(workspace_client):
+    selected = populate()
+    synthetic = "123456:" + "fake-Only_" * 3
+    with SessionLocal.begin() as db:
+        row = db.get(ChatSession, 5)
+        turns = json.loads(row.chat_history)
+        turns[0]["user"] = "Pair with " + synthetic
+        row.chat_history = json.dumps(turns)
+    archive = export(workspace_client, selected)
+    assert archive["chats"][0]["turns"][0]["user"] == OMITTED
+    assert synthetic not in json.dumps(archive)
+    archive["skills"][0]["revisions"] = ["Use " + synthetic.replace(":", "\uff1a")]
+    rejected = workspace_client.post(BASE + "preview", json=archive)
+    assert rejected.status_code == 422
+    assert "fake-Only" not in rejected.text
+
+
 def test_invalid_archives_are_rejected_without_echo_or_mutation(workspace_client):
     client = workspace_client
     archive = export(client, populate())

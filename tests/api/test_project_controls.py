@@ -37,6 +37,8 @@ PATHS = ["a.txt", "src/b.py", "manual.txt"]
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
+    # The temporary Git index must be independent of command-line config inherited by pytest.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
     monkeypatch.setenv("GEIST_WORKSPACE_STATE_PATH", str(tmp_path / "workspace.json"))
     monkeypatch.delenv("GEIST_WORKSPACE_ROOT", raising=False)
     monkeypatch.delenv("GEIST_EXEC_WORKSPACE", raising=False)

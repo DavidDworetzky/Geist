@@ -45,7 +45,7 @@ _PROTECTED = re.compile(
     r"(?im)(?:^\s*(?:---\s*(?:end of )?file:|tool(?: output| result)?\s*:|assistant\s*:|user\s*:)"
     r"|[\"'](?:tool_calls|tool_call_id|chat_history|transcript)[\"']\s*:"
     r"|[\"']role[\"']\s*:\s*[\"'](?:user|assistant|tool|system)[\"']"
-    r"|(?:sk-|AIza|eyJ)[A-Za-z0-9_.-]{16,}|[0-9]{5,16}:[A-Za-z0-9_-]{20,})"
+    r"|(?:sk-|AIza|eyJ)[A-Za-z0-9_.-]{16,})"
 )
 
 

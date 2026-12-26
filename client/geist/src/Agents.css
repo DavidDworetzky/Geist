@@ -34,8 +34,13 @@
 .agent-card [role="alert"] { color: var(--geist-color-danger); }
 .agent-list { padding: 0; margin: 22px 0; }
 .agent-list li { justify-content: space-between; padding-block: 12px; border-block-start: 1px solid var(--geist-color-border); }
-.agent-create { align-items: end; }
+.agent-create { align-items: flex-end; }
 .agent-create label { display: grid; gap: 6px; min-width: 0; }
 .agent-unavailable { max-width: 520px; margin: 10vh auto 0; }
 @media (min-width: 721px) { .app-shell .sidebar { overflow-y: auto; } }
+@media (min-width: 721px) and (max-height: 735px) {
+  .app-shell .sidebar { padding-block: 10px 48px; }
+  .app-shell .primary-nav { gap: 3px; margin-top: 10px; }
+  .app-shell .primary-nav-link { min-height: 48px; padding-block: 4px; }
+}
 @media (max-width: 980px) { .agent-heading h1, .agent-switch span { display: none; } }

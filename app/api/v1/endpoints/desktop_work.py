@@ -127,6 +127,8 @@ def scheduler_control(
         except ValueError:
             raise HTTPException(409, "Wait for active work to finish.") from None
     elif action == "drain":
+        # Stop new prompts immediately, even if a routine takes the full drain timeout.
+        request.app.state.session_worker.pause()
         scheduler.drain(timeout=timeout_seconds)
     elif action == "cancel":
         if run_id is None:
