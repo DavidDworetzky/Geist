@@ -5,11 +5,13 @@ import pytest
 from adapters.workspace_file_adapter import WorkspaceFileAdapter
 
 
-def test_workspace_file_lifecycle_and_search(tmp_path):
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_workspace_file_lifecycle_and_search(tmp_path, newline):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text(
         "first line\nneedle = True\nlast line\n",
         encoding="utf-8",
+        newline=newline,
     )
     (tmp_path / "node_modules").mkdir()
     (tmp_path / "node_modules" / "ignored.js").write_text("needle", encoding="utf-8")
@@ -18,7 +20,7 @@ def test_workspace_file_lifecycle_and_search(tmp_path):
 
     assert adapter.list_files(pattern="*.py") == ["src/app.py"]
     excerpt = adapter.read_file("src/app.py", start_line=2, end_line=2)
-    assert excerpt["content"] == "needle = True\n"
+    assert excerpt["content"] == "needle = True" + newline
     assert excerpt["start_line"] == 2
     assert excerpt["end_line"] == 2
 

@@ -23,7 +23,9 @@ _write = [
 _execute = [*_write, Depends(require_operator_capability(OperatorCapability.TOOLS_EXECUTE))]
 
 
-def problem_handler(request: Request, error: ConnectionRequestError):
+def problem_handler(request: Request, error: Exception) -> JSONResponse:
+    if not isinstance(error, ConnectionRequestError):
+        raise error
     return JSONResponse(
         status_code=error.status,
         content={"detail": str(error)},
