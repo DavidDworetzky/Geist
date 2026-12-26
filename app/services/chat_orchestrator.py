@@ -715,6 +715,10 @@ class ChatOrchestrator:
 
     @staticmethod
     def _public_error_message(error: Exception) -> str:
+        from app.services.project_scope import ProjectError
+
+        if isinstance(error, ProjectError):
+            return str(error)
         if isinstance(error, ModelMemoryError):
             return str(error)
         if isinstance(error, MalformedToolCallError):
@@ -780,8 +784,13 @@ class ChatOrchestrator:
         user_id = workspace_id
         options = run_options or RunOptions()
         meter = RunMeter.start(run.run_id, user_id, backend, routine_id, occurrence_id)
+        from app.services.project_turn import ProjectTurn, begin_project_turn
+
+        project_turn: ProjectTurn | None = None
 
         def recheck_access() -> None:
+            if project_turn:
+                project_turn.check_access()
             if check_access is not None:
                 check_access()
             if task_context is not None:
@@ -831,7 +840,13 @@ class ChatOrchestrator:
         context.local_operator = local_operator
         context.local_video_library = local_operator and isinstance(backend, LocalAgent)
         if not interactive or not memory_enabled:
-            context = replace(context, disabled_tools=context.disabled_tools | {HISTORY_SEARCH})
+            context = replace(
+                context,
+                disabled_tools=context.disabled_tools | {
+                    HISTORY_SEARCH, "terminal.start", "terminal.input", "terminal.terminate",
+                    "terminal.poll", "terminal.wait",
+                },
+            )
         runtime: GoalRuntime | None = None
         run_instructions: list[dict[str, str]] = []
 
@@ -1040,6 +1055,11 @@ class ChatOrchestrator:
                 yield ChatStreamEvent("cancelled", cancelled_payload())
                 return
             authorize()
+            if interactive and memory_enabled and routine_id is None and vision is None:
+                project_turn = begin_project_turn(
+                    context, prompt,
+                    editing=catalog_enabled and enable_tools and not policy.read_only,
+                )
             available_tools = (
                 self.registry.definitions_for_context(context) if catalog_enabled else []
             )
@@ -1241,8 +1261,11 @@ class ChatOrchestrator:
                     parent.check_access()
                 if check_access is not None:
                     check_access()
-                if task_context:
-                    ephemeral = task_context()
+                if task_context or project_turn:
+                    ephemeral = "\n\n".join(filter(None, [
+                        task_context() if task_context else "",
+                        project_turn.context() if project_turn else "",
+                    ]))
                     if ephemeral:
                         # Keep selected instructions out of storage, replay and checkpoints.
                         # Preserve role alternation for local chat templates.
@@ -1965,6 +1988,17 @@ class ChatOrchestrator:
             if timer is not None:
                 timer.cancel()
             self.approvals.cancel_run(run.run_id)
+            if cancellation.is_set() or run.persisted_status != "completed":
+                from app.services.execution.processes import process_manager
+
+                process_manager.cancel_run(workspace_id, run.run_id)
+            if project_turn:
+                from app.services import project_checkpoints
+
+                try:
+                    project_checkpoints.finish(run.run_id)
+                except Exception:
+                    logger.exception("Could not finalize the working file checkpoint")
             self.orchestration_runs.finish(run.run_id)
             self.run_controls.finish(run.run_id)
             self.grants.clear(f"workspace:{workspace_id}:run:{run.run_id}")

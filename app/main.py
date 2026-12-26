@@ -112,6 +112,7 @@ from app.services.chat_orchestrator import (
 from app.services.connection_runtime import ConnectionRuntime
 from app.services.connections.base import ConnectionRequestError
 from app.services.conversation_search import resolve_citation, search_chat_messages
+from app.services.execution.processes import process_manager
 from app.services.goal_runtime import DatabaseGoalStore, GoalRuntimeRegistry
 from app.services.job_queue import start_worker, stop_worker
 from app.services.mcp_tool_source import get_mcp_tool_source
@@ -1325,6 +1326,7 @@ def create_app(
         try:
             await run_in_threadpool(app.state.recall.start)
             chat_orchestrator.registry.startup()
+            process_manager.startup()
             app.state.job_worker = start_worker()
             media.start()
             routine_scheduler.start()
@@ -1350,6 +1352,7 @@ def create_app(
         app.include_router(inference_client_router, prefix="/api/v1/inference-hosts")
     app.state.ready = False
     app.state.job_worker = None
+    app.state.coding_workspace = chat_orchestrator.registry.coding_workspace
     app.state.routine_scheduler = routine_scheduler
     app.state.reviewer = chat_orchestrator
     app.state.review_backend = _review_backend
@@ -1602,6 +1605,7 @@ def create_app(
         ),
     ):
         run_controls.cancel_chat(operator.workspace_id, chat_id)
+        process_manager.close_chat(operator.workspace_id, chat_id)
         chat_vision.delete_chat(operator.workspace_id, chat_id)
         workspace_root_registry.set_workspace_root(operator.workspace_id, None, chat_id=chat_id)
         return Response(status_code=204)
@@ -1656,6 +1660,7 @@ def create_app(
             chat_id=chat_id,
             run_id="catalog",
             operator_capabilities=_operator_capabilities(operator),
+            local_operator=operator.is_local_operator,
             workspace_root=active_workspace_root,
         )
         catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
@@ -1723,6 +1728,8 @@ def create_app(
             workspace_id=operator.workspace_id,
             chat_id=chat_id,
             run_id="catalog",
+            local_operator=operator.is_local_operator,
+            operator_capabilities=_operator_capabilities(operator),
             workspace_root=active_workspace_root,
         )
         catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
@@ -2137,6 +2144,9 @@ def _database_is_ready() -> bool:
 
 
 def _stop_runtime_services() -> None:
+    if process_manager.shutdown()["orphaned"]:
+        logger.warning("Could not confirm shutdown of all managed terminal processes")
+
     try:
         routine_scheduler.stop()
     except Exception:

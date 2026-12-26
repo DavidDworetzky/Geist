@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from adapters.workspace_file_adapter import WorkspaceFileAdapter
+from app.api.v1.endpoints.projects import router as projects_router
 from app.security.operator import (
     OperatorCapability,
     OperatorPrincipal,
@@ -21,6 +22,7 @@ from app.services.workspace_root_service import (
 
 
 router = APIRouter()
+router.include_router(projects_router)
 _require_tools_manage = require_operator_capability(OperatorCapability.TOOLS_MANAGE)
 
 

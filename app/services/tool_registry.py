@@ -50,6 +50,7 @@ from app.services.execution.base import (
     MAX_COMMAND_TIMEOUT_SECONDS,
 )
 from app.services.execution.docker import DockerExecutionEnvironment
+from app.services.execution.process_launch import ProcessError
 from app.services.execution.session import DockerSessionManager
 from app.services.goal_runtime import GoalRuntimeRegistry
 from app.services.history_search_tool import history_search_definition
@@ -359,11 +360,13 @@ class ToolRegistry:
             self._pending_futures.discard(future)
 
     def close_chat(self, workspace_id: int, chat_id: int) -> None:
+        from app.services.execution.processes import process_manager
         from app.services.tool_approvals import session_grants
         from app.services.workspace_root_service import workspace_root_registry
 
         scope = f"workspace:{workspace_id}:chat:{chat_id}"
         session_grants.clear(scope)
+        process_manager.close_chat(workspace_id, chat_id)
         workspace_root_registry.set_workspace_root(workspace_id, None, chat_id=chat_id)
         if self.session_manager is not None:
             self.session_manager.close_scope(scope)
@@ -721,7 +724,7 @@ class ToolRegistry:
                 content="The selected LoRAs are no longer available. Request a fresh preview.",
                 error="approval_stale",
             )
-        except WorkspaceOperationError as error:
+        except (ProcessError, WorkspaceOperationError) as error:
             return ToolResult(
                 call=call, status="failed", content=str(error), error="workspace_unavailable"
             )
@@ -1434,6 +1437,11 @@ def build_default_tool_registry(
                 ]
 
         registry.add_source(_NativeWorkspaceTerminalSource())
+
+    if workspace is not None and execution_environment is not None:
+        from app.services.execution.process_tools import ManagedTerminalSource
+
+        registry.add_source(ManagedTerminalSource(workspace))
 
     # Reflected adapter actions ride through the same registry as the curated
     # tools above (one registry, several sources) but stay disabled until an
