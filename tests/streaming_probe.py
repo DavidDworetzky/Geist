@@ -144,10 +144,15 @@ class ProbeMLXBackend(MLXLMBackend):
         self.probe = probe
         self.model_id = "Qwen/Qwen3.8-27B"
         self.supports_native_tool_calling = True
+        # Keep the real adapter's cleanup path without loading any model weights.
+        self._generation_lock = Lock()
+        self._small_m_wrappers = []
 
     def stream_messages(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        turn_stats: dict[str, Any] | None = None,
     ) -> Iterator[str]:
+        # No provider counts are available for synthetic segments.
         yield from self.probe.segments(messages, tools)
