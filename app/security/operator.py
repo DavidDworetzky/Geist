@@ -13,7 +13,7 @@ from pathlib import Path
 from fastapi import Depends, HTTPException, status
 from starlette.requests import HTTPConnection
 
-from app.models.database.geist_user import get_default_workspace
+from app.models.database.geist_user import get_root_workspace
 
 
 OPERATOR_TOKEN_ENVIRONMENT_VARIABLE = "GEIST_OPERATOR_TOKEN"  # nosec B105
@@ -156,7 +156,8 @@ def authenticate_operator(
     if authentication is None:
         raise _not_authenticated()
 
-    workspace = get_default_workspace()
+    workspace = get_root_workspace()
+    connection.state.operator_workspace = workspace
     principal = OperatorPrincipal(
         subject=authentication.subject,
         authentication_method=authentication.authentication_method,

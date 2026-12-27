@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from typing import Any, Protocol, TypeVar, cast
 
 from agents.model_catalog import QWEN3_VL_MODEL
@@ -135,7 +136,7 @@ class MLXLlamaRunner(BaseRunner):
                 self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="geist-mlx")
                 self._worker_thread = self._worker.submit(threading.current_thread).result()
             worker = self._worker
-        return worker.submit(function, *args, **kwargs).result()
+        return worker.submit(copy_context().run, function, *args, **kwargs).result()
 
     def _shutdown_worker(self) -> None:
         with self._worker_lock:

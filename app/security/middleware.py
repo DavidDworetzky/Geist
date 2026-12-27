@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from dataclasses import replace
 
 from fastapi import HTTPException
 from starlette.datastructures import MutableHeaders
@@ -8,7 +9,30 @@ from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.models.database.agent_profile import selected_profile
+from app.models.database.geist_user import WorkspaceModel, bind_profile
 from app.security.operator import authenticate_operator
+
+
+def _request_owner(connection: HTTPConnection) -> WorkspaceModel:
+    principal = authenticate_operator(connection)
+    root: WorkspaceModel = connection.state.operator_workspace
+    selectors = connection.headers.getlist("x-geist-profile")
+    selectors.extend(connection.query_params.getlist("__geist_profile"))
+    if not selectors:
+        return root
+    if (
+        len(selectors) != 1
+        or not principal.is_local_operator
+        or connection.scope["path"].startswith("/api/v1/internal/")
+    ):
+        raise HTTPException(403, "Profile selection denied")
+    try:
+        owner = selected_profile(root, selectors[0])
+    except ValueError:
+        raise HTTPException(403, "Profile unavailable") from None
+    connection.state.operator_principal = replace(principal, workspace_id=owner.workspace_id)
+    return owner
 
 
 DEFAULT_OPERATOR_AUTH_EXEMPT_PATHS = frozenset(
@@ -49,7 +73,7 @@ class OperatorAuthenticationMiddleware:
             send = _no_store(send)
 
         try:
-            authenticate_operator(HTTPConnection(scope))
+            owner = _request_owner(HTTPConnection(scope))
         except HTTPException as error:
             if scope["type"] == "http":
                 response = JSONResponse(
@@ -62,7 +86,8 @@ class OperatorAuthenticationMiddleware:
                 await _close_websocket(send, error)
             return
 
-        await self.app(scope, receive, send)
+        with bind_profile(owner):
+            await self.app(scope, receive, send)
 
 
 def _no_store(send: Send) -> Send:

@@ -656,6 +656,20 @@ describe('useCompleteText', () => {
     expect(result.current.error).toBe('Chat stream ended before a final response.');
   });
 
+  it('requires review when a socket closes after an action and never retries it', async () => {
+    global.fetch = jest.fn().mockResolvedValue(streamingResponse([
+      'event: run_started\ndata: {"run_id":"uncertain","chat_id":2}\n\n' +
+      'event: tool_call\ndata: {"id":"one","name":"synthetic.write","status":"running"}\n\n',
+    ])) as typeof fetch;
+    const { result } = renderHook(() => useCompleteText());
+    await act(async () => {
+      await result.current.completeText('One controlled action', 2);
+    });
+    expect(result.current.error).toMatch(/action may already have completed/);
+    expect(result.current.loading).toBe(false);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('ignores buffered events from a superseded stream', async () => {
     let staleReadCount = 0;
     let resolveStaleRead: ((result: {

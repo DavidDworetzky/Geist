@@ -40,6 +40,13 @@ logger = logging.getLogger(__name__)
 DEFAULT_QWEN3_MODEL_ID = "Qwen/Qwen3-8B"
 
 
+def _hub_auth() -> dict[str, Any]:
+    from app.services.provider_credentials import ProviderCredentialService
+
+    token = ProviderCredentialService.hugging_face_download_token()
+    return {"token": token} if token is not None else {}
+
+
 class VLLMRunner(BaseRunner):
     """Runner for vLLM/Qwen3-style model inference via Transformers."""
 
@@ -152,7 +159,7 @@ class VLLMRunner(BaseRunner):
             self.tokenizer = AutoTokenizer.from_pretrained(weights_dir)
         else:
             logger.info("Tokenizer not found locally, loading from hub")
-            self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+            self.tokenizer = AutoTokenizer.from_pretrained(self.model_id, **_hub_auth())
 
         config_path = os.path.join(weights_dir, "config.json")
         with open(config_path) as f:
@@ -184,10 +191,7 @@ class VLLMRunner(BaseRunner):
         model_id = self.model_id
         if model_id is None:
             raise RuntimeError("Runner model ID is not configured")
-        from app.services.provider_credentials import ProviderCredentialService
-
-        token = ProviderCredentialService.resolve_hugging_face_token()
-        auth_kwargs: dict[str, Any] = {"token": token} if token else {}
+        auth_kwargs = _hub_auth()
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_id, **auth_kwargs)
         self.model = AutoModelForCausalLM.from_pretrained(

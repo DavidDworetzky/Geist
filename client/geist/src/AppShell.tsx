@@ -9,6 +9,7 @@ import useUserSettings from './Hooks/useUserSettings';
 import useAvailableModels from './Hooks/useAvailableModels';
 import { useBranding } from './branding';
 import BrandMark from './Components/BrandMark';
+import ProfileSwitcher from './Components/ProfileSwitcher';
 
 interface ShellProps {
   children: ReactNode;
@@ -59,6 +60,16 @@ const navItems: NavItem[] = [
     ),
   },
   {
+    name: 'Agents',
+    path: '/agents',
+    description: 'Profiles and controls',
+    icon: (
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path fillRule="evenodd" d="M9 3a5 5 0 1 0 0 10A5 5 0 0 0 9 3Zm0 2a3 3 0 1 0 0 6A3 3 0 0 0 9 5ZM1 21a8 7 0 0 1 16 0h-2a6 5 0 0 0-12 0H1Zm15-9a4 4 0 1 0 0-8v2a2 2 0 1 1 0 4v2Zm1 2a7 7 0 0 1 6 7h-2a5 5 0 0 0-4-5v-2Z" />
+      </svg>
+    ),
+  },
+  {
     name: 'Settings',
     path: '/settings',
     description: 'Defaults',
@@ -91,6 +102,7 @@ const navItems: NavItem[] = [
 ];
 
 function pageTitle(pathname: string): string {
+  if (pathname.startsWith('/agents')) return 'Agents';
   if (pathname.startsWith('/activity')) return 'Activity';
   if (pathname.startsWith('/workflows')) return 'Workflows';
   if (pathname.startsWith('/files')) return 'Files';
@@ -343,8 +355,9 @@ export default function AppShell({ children }: ShellProps): JSX.Element {
 
       <section className="workspace">
         <header className="topbar">
-          <div>
+          <div className="agent-heading">
             <h1>{pageTitle(location.pathname)}</h1>
+            <ProfileSwitcher />
           </div>
           <RuntimeSummary />
         </header>

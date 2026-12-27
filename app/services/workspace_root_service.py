@@ -332,7 +332,11 @@ class WorkspaceRootRegistry:
                 else:
                     self._defaults[workspace_id] = validated
             self._persist_locked()
-            return validated
+        from app.services.execution.processes import process_manager
+
+        if self is workspace_root_registry:
+            process_manager.close_chat(workspace_id, chat_id, changed_only=True)
+        return validated
 
     def get_chat_workspace_root(self, workspace_id: int, chat_id: int) -> str | None:
         """Return the chat-specific workspace root if still valid, else None."""

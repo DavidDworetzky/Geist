@@ -6,6 +6,7 @@ import httpx
 
 from adapters.base_adapter import BaseAdapter
 from agents.models.chat_result import WorkArtifact
+from app.environment import provider_setting
 
 
 class ImageGenerationAdapter(BaseAdapter):
@@ -20,7 +21,7 @@ class ImageGenerationAdapter(BaseAdapter):
         max_image_bytes: int = 25_000_000,
         **kwargs,
     ):
-        self.api_key = api_key or os.getenv("OPENAI_API_KEY")
+        self.api_key = api_key or provider_setting("OPENAI_API_KEY")
         self.base_url = (
             base_url or os.getenv("OPENAI_IMAGE_BASE_URL") or "https://api.openai.com/v1"
         ).rstrip("/")

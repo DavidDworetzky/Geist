@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import httpx
 from pydantic import ValidationError
 
 from agents.model_load_errors import ModelMemoryError
@@ -33,6 +34,7 @@ from app.models.database.chat_session import get_chat_history, update_chat_histo
 from app.models.database.mcp_security_policy import McpSecurityPolicyModel
 from app.models.database.run_activity import RunUsage
 from app.schemas.run_options import RunOptions
+from app.schemas.user_skill import SkillPin
 from app.services import media, video_loras
 from app.services.agent_permissions import (
     AgentPermissions,
@@ -53,6 +55,7 @@ from app.services.history_search_tool import (
 )
 from app.services.mcp_security import McpSecurityInspector, security_inspector
 from app.services.run_usage import AuxiliaryModel, RunMeter
+from app.services.session_context import ContextConflictError, InterruptionGuard, active_context
 from app.services.task_policy import TaskPolicy
 from app.services.tool_approvals import (
     DEFAULT_APPROVAL_TIMEOUT_SECONDS,
@@ -63,6 +66,7 @@ from app.services.tool_approvals import (
     session_grants,
     tool_arguments_fingerprint,
 )
+from app.services.tool_discovery import DeferredCatalog
 from app.services.tool_intent_router import ToolIntentDecision, ToolIntentRouter
 from app.services.tool_registry import ToolRegistry
 
@@ -204,6 +208,12 @@ class RunControlRegistry:
         with self._lock:
             return bool(self._runs)
 
+    def active_chat(self, workspace_id: int, chat_id: int) -> bool:
+        with self._lock:
+            return any(
+                c.workspace_id == workspace_id and c.chat_id == chat_id for c in self._runs.values()
+            )
+
     def enqueue(
         self, run_id: str, workspace_id: int, instruction_id: str, text: str
     ) -> dict[str, str] | None:
@@ -333,7 +343,9 @@ class ChatOrchestrator:
         security: McpSecurityInspector = security_inspector,
         security_policy_loader: Callable[[int], McpSecurityPolicyModel] = _default_security_policy,
         usage_writer: Callable[[RunUsage], None] | None = None,
+        session_controls: bool = False,
     ) -> None:
+        self.session_controls = session_controls
         self.usage_writer = usage_writer
         self.security = security
         self.security_policy_loader = security_policy_loader
@@ -714,11 +726,15 @@ class ChatOrchestrator:
 
     @staticmethod
     def _public_error_message(error: Exception) -> str:
+        from app.services.project_scope import ProjectError
+
+        if isinstance(error, ProjectError):
+            return str(error)
         if isinstance(error, ModelMemoryError):
             return str(error)
         if isinstance(error, MalformedToolCallError):
             return "The model returned malformed tool calls and exhausted its recovery budget. Please try again."
-        if isinstance(error, CheckpointRecoveryError):
+        if isinstance(error, CheckpointRecoveryError | ContextConflictError):
             return str(error)
         message = str(error)
         if message.startswith(
@@ -759,28 +775,60 @@ class ChatOrchestrator:
         run_options: RunOptions | None = None,
         routine_id: int | None = None,
         occurrence_id: int | None = None,
+        skill_pins: list[SkillPin] | None = None,
         task_context: Callable[[], str] | None = None,
         check_access: Callable[[], None] | None = None,
         parent_policy: TaskPolicy | None = None,
+        queued_text: bool = False,
+        direct_chat: bool = False,
     ) -> Iterator[ChatStreamEvent]:
         if vision is not None:
             enable_tools = agentic_mode = enable_intent_router = False
         conversation = ConversationState(chat_id=chat_id, user_id=workspace_id)
         conversation.add_system_prompt(system_prompt)
-        require_existing = vision is not None and chat_id is not None
+        require_existing = (vision is not None or queued_text) and chat_id is not None
+        prepared = None
+        blocked_goal = None
         if chat_id is not None:
             try:
                 loaded_history = self.history_loader(chat_id)
                 require_existing = require_existing or bool(loaded_history)
-                conversation.hydrate(self._history_messages(loaded_history))
+                if self.session_controls:
+                    prepared, blocked_goal = active_context(
+                        workspace_id, chat_id, getattr(loaded_history, "chat_history", loaded_history)
+                    )
+                conversation.hydrate(
+                    self._history_messages(loaded_history) if prepared is None else prepared
+                )
+            except ContextConflictError as error:
+                yield ChatStreamEvent("error", {
+                    "code": "session_review_required", "message": str(error), "chat_id": chat_id
+                })
+                yield ChatStreamEvent("done", {"run_id": None, "chat_id": chat_id})
+                return
             except Exception as error:
+                if self.session_controls or queued_text:
+                    raise
                 logger.warning("Could not hydrate chat %s: %s", chat_id, error)
         run = conversation.begin_run(prompt)
+        # A synchronous chat cannot wait for an approval dialog, but it still needs the
+        # same interruption record and project checks as a streamed user turn.
+        user_turn = (interactive or direct_chat) and routine_id is None and not queued_text
+        guard = (
+            InterruptionGuard(workspace_id, chat_id, run.run_id)
+            if self.session_controls and user_turn
+            else None
+        )
         user_id = workspace_id
         options = run_options or RunOptions()
         meter = RunMeter.start(run.run_id, user_id, backend, routine_id, occurrence_id)
+        from app.services.project_turn import ProjectTurn, begin_project_turn
+
+        project_turn: ProjectTurn | None = None
 
         def recheck_access() -> None:
+            if project_turn:
+                project_turn.check_access()
             if check_access is not None:
                 check_access()
             if task_context is not None:
@@ -830,7 +878,13 @@ class ChatOrchestrator:
         context.local_operator = local_operator
         context.local_video_library = local_operator and isinstance(backend, LocalAgent)
         if not interactive or not memory_enabled:
-            context = replace(context, disabled_tools=context.disabled_tools | {HISTORY_SEARCH})
+            context = replace(
+                context,
+                disabled_tools=context.disabled_tools | {
+                    HISTORY_SEARCH, "terminal.start", "terminal.input", "terminal.terminate",
+                    "terminal.poll", "terminal.wait",
+                },
+            )
         runtime: GoalRuntime | None = None
         run_instructions: list[dict[str, str]] = []
 
@@ -945,6 +999,21 @@ class ChatOrchestrator:
                             f"workspace:{workspace_id}:chat:{persisted_chat_id}",
                         )
                 run.mark_persisted(persisted_chat_id)
+                if guard:
+                    guard.finish(persisted_chat_id, status)
+                if (
+                    status == "completed"
+                    and skill_pins
+                    and persisted_chat_id is not None
+                    and memory_enabled
+                    and memory_mode == "public"
+                    and folder_id is None
+                    and not local_only_taint
+                    and vision is None
+                ):
+                    from app.services.skill_curation import record_use
+
+                    record_use(workspace_id, skill_pins, persisted_chat_id, meter.started_at)
                 if (
                     runtime is not None
                     and runtime.state.goal_id is not None
@@ -1039,6 +1108,11 @@ class ChatOrchestrator:
                 yield ChatStreamEvent("cancelled", cancelled_payload())
                 return
             authorize()
+            if user_turn and memory_enabled and vision is None:
+                project_turn = begin_project_turn(
+                    context, prompt,
+                    editing=catalog_enabled and enable_tools and not policy.read_only,
+                )
             available_tools = (
                 self.registry.definitions_for_context(context) if catalog_enabled else []
             )
@@ -1056,6 +1130,8 @@ class ChatOrchestrator:
                         "Saved goal is invalid. Start a new chat; the checkpoint is preserved."
                     )
                 resume = saved if saved and saved.get("goal_status") != "complete" else None
+                if resume and blocked_goal and resume.get("goal_id") == blocked_goal:
+                    resume = None
                 if cancellation.is_set():
                     yield ChatStreamEvent("cancelled", cancelled_payload())
                     return
@@ -1085,7 +1161,9 @@ class ChatOrchestrator:
                         raise CheckpointRecoveryError(
                             "Saved goal transcript is incomplete. Start a new chat; the checkpoint is preserved."
                         )
-                    run.transcript = self._model_context(run.transcript)
+                    run.transcript = self._model_context(
+                        run.transcript if prepared is None else prepared
+                    )
                     for item in runtime.state.instructions:
                         if item.get("status") == "queued":
                             run.transcript.append(ChatMessage(role="user", content=item["text"]))
@@ -1186,6 +1264,7 @@ class ChatOrchestrator:
                 )
                 if not metadata_inspection.allowed:
                     tools = [tool for tool in tools if not tool.untrusted_external]
+            discovery = DeferredCatalog.create(tools, self.registry, context) if enable_tools else None
             offered_tool_names = {tool.name for tool in tools}
             history_answer = False
 
@@ -1203,6 +1282,9 @@ class ChatOrchestrator:
                 if cancellation.is_set():
                     yield ChatStreamEvent("cancelled", cancelled_payload())
                     return
+                if discovery is not None and not history_answer:
+                    tools = discovery.offered(include_history=HISTORY_SEARCH in offered_tool_names)
+                    offered_tool_names = {tool.name for tool in tools}
 
                 completed_turn = None
                 with run.persistence_lock:
@@ -1236,8 +1318,11 @@ class ChatOrchestrator:
                     parent.check_access()
                 if check_access is not None:
                     check_access()
-                if task_context:
-                    ephemeral = task_context()
+                if task_context or project_turn:
+                    ephemeral = "\n\n".join(filter(None, [
+                        task_context() if task_context else "",
+                        project_turn.context() if project_turn else "",
+                    ]))
                     if ephemeral:
                         # Keep selected instructions out of storage, replay and checkpoints.
                         # Preserve role alternation for local chat templates.
@@ -1252,6 +1337,7 @@ class ChatOrchestrator:
                         )
                 responses = None
                 malformed_error = None
+                received = False
                 try:
                     policy.check_active(context)
                     if vision is not None:
@@ -1278,6 +1364,7 @@ class ChatOrchestrator:
                         meter.begin_turn(options.max_turns)
                         responses = backend.stream_model_turn(model_messages, tools, config)
                     for event in responses:
+                        received = True
                         if cancellation.is_set():
                             yield ChatStreamEvent("cancelled", cancelled_payload())
                             return
@@ -1287,12 +1374,25 @@ class ChatOrchestrator:
                             with run.persistence_lock:
                                 if cancellation.is_set() or run.persisted:
                                     continue
+                                if guard:
+                                    guard.observe("partial", runtime.state.goal_id if runtime else None)
                                 pending_text.append(event.text)
                             yield ChatStreamEvent("delta", {"text": event.text})
                         elif event.kind == "turn_complete":
                             completed_turn = event.turn
                             if completed_turn is not None:
                                 meter.measurements.append(completed_turn.usage)
+                except (httpx.TransportError, ConnectionError, TimeoutError):
+                    # Never append a failed attempt to history when the durable
+                    # queue can safely reconnect without replaying any effects.
+                    if (
+                        queued_text and not interactive and not received and not tools
+                        and not cancellation.is_set() and not meter.tools
+                        and options.profile == "no_tools" and options.max_turns == 1
+                    ):
+                        yield ChatStreamEvent("offline", {"run_id": run.run_id, "chat_id": chat_id})
+                        return
+                    raise
                 except MalformedToolCallError as error:
                     malformed_error = error
                 finally:
@@ -1368,7 +1468,10 @@ class ChatOrchestrator:
 
                 queued_media = False
                 completed_turn.tool_calls = [
-                    self._new_invocation(call, context) for call in completed_turn.tool_calls
+                    ToolCall.create(call.name, call.arguments)
+                    if discovery is not None and discovery.is_lookup(call.name)
+                    else self._new_invocation(call, context)
+                    for call in completed_turn.tool_calls
                 ]
                 assistant_message = ChatMessage(
                     role="assistant",
@@ -1415,10 +1518,12 @@ class ChatOrchestrator:
                             f"{doom_count} times in a row with identical arguments"
                         )
 
-                    definition = (
-                        self.registry.get(call.name, context)
-                        if call.name in offered_tool_names else None
-                    )
+                    definition = None
+                    if call.name in offered_tool_names:
+                        definition = (
+                            discovery.resolve(call.name) if discovery is not None
+                            else self.registry.get(call.name, context)
+                        )
                     denied_by_task = bool(
                         definition and not policy.allows_arguments(definition, call.arguments)
                     )
@@ -1474,7 +1579,12 @@ class ChatOrchestrator:
                         return
 
                     security_block: ToolResult | None = None
-                    if call.name not in offered_tool_names:
+                    if discovery is not None and definition is None:
+                        security_block = ToolResult(
+                            call=call, status="failed", content="Tool no longer available.",
+                            error="tool_unavailable",
+                        )
+                    elif call.name not in offered_tool_names:
                         security_block = ToolResult(
                             call=call,
                             status="failed",
@@ -1671,14 +1781,19 @@ class ChatOrchestrator:
                             InvocationApproval(call) if invocation_approved else None
                         )
                         meter.tools += 1
-                        result = self.registry.execute(
-                            call,
-                            replace(
-                                context,
-                                invocation_approval=invocation_approval,
-                            ),
-                            expected_approval_fingerprint=expected_fingerprint,
-                        )
+                        if guard and definition and definition.side_effect != "read":
+                            guard.observe("action", runtime.state.goal_id if runtime else None)
+                        if discovery is not None and discovery.is_lookup(call.name):
+                            result = discovery.lookup(call)
+                        else:
+                            result = self.registry.execute(
+                                call,
+                                replace(context, invocation_approval=invocation_approval),
+                                expected_approval_fingerprint=(
+                                    expected_fingerprint if expected_fingerprint is not None
+                                    else fingerprint if discovery is not None else None
+                                ),
+                            )
                     if cancellation.is_set():
                         yield ChatStreamEvent("cancelled", cancelled_payload())
                         return
@@ -1741,6 +1856,16 @@ class ChatOrchestrator:
                     for artifact in result.artifacts:
                         yield ChatStreamEvent("artifact", artifact)
                     yield ChatStreamEvent("tool_call", state)
+
+                    if (
+                        guard and definition and definition.side_effect != "read"
+                        and result.error in {"tool_timeout", "tool_execution_failed", "outcome_unknown"}
+                    ):
+                        # Never feed an ambiguous write back to a model that can
+                        # immediately try it again in this or a resumed goal.
+                        raise ContextConflictError(
+                            "The action may already have happened. Check its outcome in Session tools."
+                        )
 
                     if call.name == HISTORY_SEARCH:
                         # Retrieved text cannot authorize a follow-up action or data transfer.
@@ -1933,7 +2058,9 @@ class ChatOrchestrator:
                     "chat_id": persisted_chat_id,
                     "message": self._public_error_message(error),
                     **memory_failure,
-                    "code": "checkpoint_recovery_required"
+                    "code": "session_review_required"
+                    if isinstance(error, ContextConflictError)
+                    else "checkpoint_recovery_required"
                     if isinstance(error, CheckpointRecoveryError)
                     else "malformed_tool_call"
                     if isinstance(error, MalformedToolCallError)
@@ -1948,6 +2075,17 @@ class ChatOrchestrator:
             if timer is not None:
                 timer.cancel()
             self.approvals.cancel_run(run.run_id)
+            if cancellation.is_set() or run.persisted_status != "completed":
+                from app.services.execution.processes import process_manager
+
+                process_manager.cancel_run(workspace_id, run.run_id)
+            if project_turn:
+                from app.services import project_checkpoints
+
+                try:
+                    project_checkpoints.finish(run.run_id)
+                except Exception:
+                    logger.exception("Could not finalize the working file checkpoint")
             self.orchestration_runs.finish(run.run_id)
             self.run_controls.finish(run.run_id)
             self.grants.clear(f"workspace:{workspace_id}:run:{run.run_id}")

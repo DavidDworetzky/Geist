@@ -13,12 +13,37 @@ class EnvironmentConfig:
     gemini_api_key: str | None
 
 
+def operator_credentials_available(workspace_id: int | None = None) -> bool:
+    """Only Personal may inherit process-wide provider credentials."""
+    from app.models.database.geist_user import (
+        DEFAULT_WORKSPACE_KEY,
+        bound_profile,
+        get_root_workspace,
+    )
+
+    owner = bound_profile()
+    if owner is not None:
+        return owner.workspace_key == DEFAULT_WORKSPACE_KEY and workspace_id in (None, owner.workspace_id)
+    return workspace_id is None or workspace_id == get_root_workspace().workspace_id
+
+
+def provider_setting(name: str) -> str | None:
+    if operator_credentials_available():
+        return os.getenv(name)
+    if name in ("OPENAI_API_KEY", "GEMINI_API_KEY"):
+        from app.services.provider_credentials import ProviderCredentialService
+
+        provider = "openai" if name == "OPENAI_API_KEY" else "gemini"
+        return ProviderCredentialService.resolve_provider_api_key(provider)
+    return None
+
+
 def load_environment() -> EnvironmentConfig:
-    openai_key = os.getenv("OPENAI_API_KEY")
-    twilio_key = os.getenv("TWILIO_TOKEN")
-    twilio_sid = os.getenv("TWILIO_SID")
-    twilio_source = os.getenv("TWILIO_SOURCE")
-    gemini_api_key = os.getenv("GEMINI_API_KEY")
+    openai_key = provider_setting("OPENAI_API_KEY")
+    twilio_key = provider_setting("TWILIO_TOKEN")
+    twilio_sid = provider_setting("TWILIO_SID")
+    twilio_source = provider_setting("TWILIO_SOURCE")
+    gemini_api_key = provider_setting("GEMINI_API_KEY")
 
     # Voice configuration
     voice_stt_provider = os.getenv("VOICE_STT_PROVIDER", "mms")  # Default to local MMS

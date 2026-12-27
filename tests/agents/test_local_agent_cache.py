@@ -506,6 +506,7 @@ def test_stalled_local_cleanup_does_not_hold_shared_cache_lock(monkeypatch):
         with geist_main._agent_cache_lock:
             geist_main._set_local_agent_cache(old, "old-signature")
             geist_main.agent_cache[AgentType.GPT4AGENT] = online
+            geist_main._agent_cache_signatures[AgentType.GPT4AGENT] = geist_main._online_signature()
         monkeypatch.setattr(
             geist_main, "_get_local_agent_factory_config", lambda: _factory_config("new")
         )

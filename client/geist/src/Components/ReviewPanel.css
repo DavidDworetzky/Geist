@@ -1,0 +1,35 @@
+.review-form, .review-form fieldset, .review-form label:not(.review-option), .review-row label {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.review-form { margin: 20px 0; justify-items: start; }
+.review-form fieldset {
+  width: 100%; border: 0; padding: 0; margin: 0; gap: 16px;
+}
+.review-form legend { font-weight: 650; padding: 0; }
+.review-form p { margin: 0; }
+.review-row { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
+.review-row label { flex: 1 1 210px; }
+.review-form .review-excerpts {
+  max-height: 310px;
+  overflow-y: auto;
+  border: 1px solid var(--geist-color-border);
+  border-radius: 10px;
+  padding: 10px;
+}
+.review-form .review-excerpts label {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  white-space: pre-wrap;
+  padding: 10px;
+  cursor: pointer;
+}
+.review-excerpts label + label { border-top: 1px solid var(--geist-color-border); }
+.review-excerpts strong { display: block; margin-bottom: 5px; }
+.review-form details { padding: 10px; background: var(--geist-color-surface-muted); border-radius: 8px; }
+.review-form summary { cursor: pointer; }
+.review-option { display: flex; align-items: baseline; gap: 8px; padding: 8px; }
+.review-result { border-block-start: 1px solid var(--geist-color-border); padding-block: 12px; }
+.review-result blockquote { margin-inline: 0; padding-inline-start: 14px; border-inline-start: 3px solid var(--geist-color-accent); }
+.review-result cite { display: block; color: var(--geist-color-text-muted); font-size: .88rem; }

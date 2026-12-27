@@ -15,6 +15,7 @@ from app.services.execution.docker import DockerExecutionEnvironment
 from app.services.execution.factory import configured_workspace_root, create_session_manager
 from app.services.execution.local import LocalExecutionEnvironment
 from app.services.execution.sandbox import NativeSandboxExecutionEnvironment
+from app.services.project_checkpoints import record_changes
 from app.services.workspace_root_service import validate_workspace_root
 
 
@@ -186,7 +187,13 @@ class CodingWorkspace:
                 # Without a trustworthy preimage a revert could delete a pre-existing file.
                 snapshot_ok = False
 
-        result = getattr(adapter, operation)(**arguments)
+        if operation in {"write_file", "edit_file"}:
+            relative = adapter._relative(adapter._resolve(arguments["path"], allow_missing=True))
+            with record_changes(context, relative) as edit:
+                result = getattr(adapter, operation)(**arguments)
+                edit.update(result)
+        else:
+            result = getattr(adapter, operation)(**arguments)
 
         if operation in {"write_file", "edit_file"} and isinstance(result, dict):
             from app.services.file_revert_service import file_revert_registry
@@ -238,6 +245,7 @@ class CodingWorkspace:
             )
         if environment is None:
             raise RuntimeError("Terminal execution is not configured")
-        if environment is self.environment and self.sessions:
-            return self.sessions.run_in_session(self.scope(context), command, timeout_seconds)
-        return environment.run(command, timeout_seconds)
+        with record_changes(context):
+            if environment is self.environment and self.sessions:
+                return self.sessions.run_in_session(self.scope(context), command, timeout_seconds)
+            return environment.run(command, timeout_seconds)

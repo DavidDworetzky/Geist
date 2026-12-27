@@ -30,6 +30,7 @@ from starlette.websockets import WebSocketState
 from agents.agent_context import AgentContext
 from agents.base_agent import BaseAgent
 from agents.prompt.prompt import AGENT_PROMPTS
+from app.environment import provider_setting
 from app.models.live_voice import (
     LiveSessionRequest,
     LiveSessionResponse,
@@ -227,12 +228,12 @@ def _build_provider_kwargs(
     provider_kwargs: dict[str, Any] = {}
 
     if stt_provider == "whisper":
-        provider_kwargs["whisper_api_key"] = os.getenv("OPENAI_API_KEY")
+        provider_kwargs["whisper_api_key"] = provider_setting("OPENAI_API_KEY")
     if stt_model:
         provider_kwargs["stt_model"] = stt_model
 
     if tts_provider == "openai":
-        provider_kwargs["api_key"] = os.getenv("OPENAI_API_KEY")
+        provider_kwargs["api_key"] = provider_setting("OPENAI_API_KEY")
 
     if tts_model:
         provider_kwargs["model"] = tts_model

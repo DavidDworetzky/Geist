@@ -26,10 +26,11 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from agents.model_catalog import PROVIDERS
-from app.models.database.geist_user import get_default_workspace
+from app.environment import operator_credentials_available
+from app.models.database.geist_user import bound_profile, get_default_workspace
 from app.models.database.provider_credential import (
     ProviderCredentialMetadata,
     delete_provider_credential,
@@ -578,13 +579,18 @@ def describe_credential_backend() -> str:
 
 
 def _resolve_workspace_id(workspace_id: int | None) -> int:
+    owner = bound_profile()
+    if owner is not None and workspace_id not in (None, owner.workspace_id):
+        raise ValueError("Provider belongs to another agent profile")
     if workspace_id is not None:
         return workspace_id
     return get_default_workspace().workspace_id
 
 
-def _resolve_env_api_key(descriptor: ProviderDescriptor) -> str | None:
+def _resolve_env_api_key(descriptor: ProviderDescriptor, workspace_id: int | None) -> str | None:
     """Return the first non-empty environment variable configured for a provider."""
+    if not operator_credentials_available(workspace_id):
+        return None
     for env_name in (descriptor.api_key_env, *descriptor.fallback_api_key_envs):
         if not env_name:
             continue
@@ -597,6 +603,7 @@ def _resolve_env_api_key(descriptor: ProviderDescriptor) -> str | None:
 def _status_for_provider(
     descriptor: ProviderDescriptor,
     metadata: ProviderCredentialMetadata | None,
+    workspace_id: int,
 ) -> ProviderCredentialStatus:
     if metadata is not None:
         source = "vault" if metadata.storage_backend == "master_key_vault" else "keychain"
@@ -609,7 +616,7 @@ def _status_for_provider(
             storage_backend=metadata.storage_backend,
             updated_at=metadata.updated_at,
         )
-    env_value = _resolve_env_api_key(descriptor)
+    env_value = _resolve_env_api_key(descriptor, workspace_id)
     if env_value is not None:
         return ProviderCredentialStatus(
             provider_id=descriptor.provider_id,
@@ -645,7 +652,7 @@ class ProviderCredentialService:
         }
         statuses: list[ProviderCredentialStatus] = []
         for provider_id, descriptor in supported_online_providers().items():
-            statuses.append(_status_for_provider(descriptor, stored_by_provider.get(provider_id)))
+            statuses.append(_status_for_provider(descriptor, stored_by_provider.get(provider_id), resolved_workspace_id))
         return statuses
 
     @staticmethod
@@ -659,7 +666,7 @@ class ProviderCredentialService:
         resolved_workspace_id = _resolve_workspace_id(workspace_id)
         descriptor = supported_online_providers()[canonical]
         metadata = get_provider_credential(resolved_workspace_id, canonical)
-        return _status_for_provider(descriptor, metadata)
+        return _status_for_provider(descriptor, metadata, resolved_workspace_id)
 
     @staticmethod
     def set_provider_api_key(
@@ -693,7 +700,7 @@ class ProviderCredentialService:
         if canonical.startswith(_BACKUP_PROVIDER_PREFIX):
             return metadata
         descriptor = supported_online_providers()[canonical]
-        return _status_for_provider(descriptor, metadata)
+        return _status_for_provider(descriptor, metadata, resolved_workspace_id)
 
     @staticmethod
     def delete_provider_api_key(
@@ -719,7 +726,7 @@ class ProviderCredentialService:
         if canonical.startswith(_BACKUP_PROVIDER_PREFIX):
             return None
         descriptor = supported_online_providers()[canonical]
-        return _status_for_provider(descriptor, None)
+        return _status_for_provider(descriptor, None, resolved_workspace_id)
 
     @staticmethod
     def resolve_provider_api_key(
@@ -762,7 +769,7 @@ class ProviderCredentialService:
 
         descriptor = supported_online_providers().get(canonical)
         if descriptor is not None:
-            return _resolve_env_api_key(descriptor)
+            return _resolve_env_api_key(descriptor, workspace_id)
         return None
 
     @staticmethod
@@ -777,6 +784,15 @@ class ProviderCredentialService:
             workspace_id=workspace_id,
             backend=backend,
         )
+
+    @staticmethod
+    def hugging_face_download_token() -> str | Literal[False] | None:
+        # Hub clients treat an omitted token or None as permission to use a
+        # machine-wide saved login. False explicitly requests anonymous access.
+        token = ProviderCredentialService.resolve_hugging_face_token()
+        if token is None and not operator_credentials_available():
+            return False
+        return token
 
     @staticmethod
     def scrub_backup_provider_secrets(

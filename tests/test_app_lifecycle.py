@@ -16,7 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 def _use_test_workspace(monkeypatch):
     monkeypatch.setattr(
-        "app.security.operator.get_default_workspace",
+        "app.security.operator.get_root_workspace",
         lambda: WorkspaceModel(1, "default", "Local Workspace"),
     )
 

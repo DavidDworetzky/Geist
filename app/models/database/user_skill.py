@@ -1,5 +1,7 @@
 """Workspace procedures, versioned independently from disposable source links."""
 
+from datetime import datetime
+
 from sqlalchemy import (
     Boolean,
     Column,
@@ -24,15 +26,17 @@ class UserSkill(Base):
     __tablename__ = "user_skill"
     __table_args__ = (UniqueConstraint("workspace_id", "name_key", name="uq_user_skill_name"),)
 
-    skill_id = Column(String(32), primary_key=True)
-    workspace_id = Column(
+    skill_id: str = Column(String(32), primary_key=True)
+    workspace_id: int = Column(
         Integer, ForeignKey("geist_user.user_id", ondelete="CASCADE"), nullable=False
     )
     name = Column(EncryptedText(aad="user_skill.name"), nullable=False)
     name_key = Column(String(64), nullable=False)
-    current_revision = Column(Integer, nullable=False)
-    enabled = Column(Boolean, nullable=False)
-    created_at = Column(DateTime(timezone=True), nullable=False)
+    current_revision: int = Column(Integer, nullable=False)
+    enabled: bool = Column(Boolean, nullable=False)
+    pinned: bool = Column(Boolean, nullable=False, default=False, server_default="0")
+    archived_at = Column(DateTime, nullable=True)
+    created_at: datetime = Column(DateTime(timezone=True), nullable=False)
 
 
 class UserSkillRevision(Base):

@@ -10,13 +10,14 @@ test('renders the requested sidebar navigation in order', () => {
   const navigationLinks = within(navigation).getAllByRole('link');
 
   expect(within(sidebar).getByText(/Geist/i)).toBeInTheDocument();
-  expect(navigationLinks).toHaveLength(7);
+  expect(navigationLinks).toHaveLength(8);
   expect(navigationLinks[0]).toHaveAccessibleName(/Chat/);
   expect(navigationLinks[1]).toHaveAccessibleName(/Media/);
   expect(navigationLinks[2]).toHaveAccessibleName(/Models/);
   expect(navigationLinks[3]).toHaveAccessibleName(/Activity/);
-  expect(navigationLinks[4]).toHaveAccessibleName(/Settings/);
-  expect(navigationLinks[5]).toHaveAccessibleName('Tools Tools and MCPs');
-  expect(navigationLinks[6]).toHaveAccessibleName(/Files/);
+  expect(navigationLinks[4]).toHaveAccessibleName(/Agents/);
+  expect(navigationLinks[5]).toHaveAccessibleName(/Settings/);
+  expect(navigationLinks[6]).toHaveAccessibleName('Tools Tools and MCPs');
+  expect(navigationLinks[7]).toHaveAccessibleName(/Files/);
   expect(within(navigation).queryByText(/Workflows/i)).not.toBeInTheDocument();
 });

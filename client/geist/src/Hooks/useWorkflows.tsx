@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { profileUrl } from '../agentProfiles';
 import axios from 'axios';
 
 export interface WorkflowStep {
@@ -52,7 +53,7 @@ const useWorkflows = () => {
         setLoading(true);
         setError(null);
         try {
-            const response = await axios.get<Workflow[]>('/api/v1/workflows/');
+            const response = await axios.get<Workflow[]>(profileUrl('/api/v1/workflows/'));
             setWorkflows(response.data);
         } catch (err) {
             setError('Failed to fetch workflows');
@@ -66,7 +67,7 @@ const useWorkflows = () => {
         setLoading(true);
         setError(null);
         try {
-            const response = await axios.post<Workflow>('/api/v1/workflows/', workflow);
+            const response = await axios.post<Workflow>(profileUrl('/api/v1/workflows/'), workflow);
             await fetchWorkflows(); // Refresh the list
             return response.data;
         } catch (err) {
@@ -82,7 +83,7 @@ const useWorkflows = () => {
         setLoading(true);
         setError(null);
         try {
-            const response = await axios.put<Workflow>(`/api/v1/workflows/${workflowId}`, workflow);
+            const response = await axios.put<Workflow>(profileUrl(`/api/v1/workflows/${workflowId}`), workflow);
             await fetchWorkflows(); // Refresh the list
             return response.data;
         } catch (err) {
@@ -98,7 +99,7 @@ const useWorkflows = () => {
         setLoading(true);
         setError(null);
         try {
-            await axios.delete(`/api/v1/workflows/${workflowId}`);
+            await axios.delete(profileUrl(`/api/v1/workflows/${workflowId}`));
             await fetchWorkflows(); // Refresh the list
             return true;
         } catch (err) {
@@ -114,7 +115,7 @@ const useWorkflows = () => {
         setLoading(true);
         setError(null);
         try {
-            const response = await axios.get<Workflow>(`/api/v1/workflows/${workflowId}`);
+            const response = await axios.get<Workflow>(profileUrl(`/api/v1/workflows/${workflowId}`));
             return response.data;
         } catch (err) {
             setError('Failed to fetch workflow');
@@ -130,7 +131,7 @@ const useWorkflows = () => {
         setError(null);
         setRunResult(null);
         try {
-            const response = await axios.post<WorkflowRunResult>(`/api/v1/workflows/${workflowId}/run`, inputData);
+            const response = await axios.post<WorkflowRunResult>(profileUrl(`/api/v1/workflows/${workflowId}/run`), inputData);
             setRunResult(response.data);
             return response.data;
         } catch (err) {

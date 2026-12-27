@@ -1,3 +1,4 @@
+import { profileUrl } from '../agentProfiles';
 import { createVoicePcmEncoder } from '../Hooks/voicePcm';
 import { ToolCallResult } from '../chatTypes';
 
@@ -185,7 +186,7 @@ export class PipelineVoiceSession {
         if (value !== undefined) params.set(key, String(value));
       }
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(`${protocol}//${window.location.host}/api/v1/voice/stream?${params}`);
+      const socket = new WebSocket(`${protocol}//${window.location.host}${profileUrl(`/api/v1/voice/stream?${params}`)}`);
       socket.binaryType = 'arraybuffer';
       this.socket = socket;
       let messages = Promise.resolve();

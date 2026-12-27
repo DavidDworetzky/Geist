@@ -1,0 +1,23 @@
+.browser-panel > header, .browser-session header, .browser-actions, .browser-open {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.browser-panel > header { justify-content: space-between; }
+.browser-panel h2, .browser-session h3 { margin: 0; }
+.browser-session h3 { font-size: 1rem; margin-right: auto; }
+.browser-session h3 small { color: var(--geist-color-text-muted); font-weight: 400; }
+.browser-open { align-items: flex-end; margin-block: 16px; }
+.browser-open label { display: grid; gap: 6px; flex: 1 1 240px; min-width: 0; }
+.browser-open .form-control { width: 100%; min-width: 0; box-sizing: border-box; }
+.browser-session { padding-block: 20px 4px; border-top: 1px solid var(--geist-color-border); }
+.browser-session + .browser-session { margin-top: 20px; }
+.browser-session header strong, .browser-preview strong { font-size: .85rem; }
+.browser-preview {
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-lg);
+}
+.browser-preview p { white-space: pre-wrap; max-height: 36vh; overflow: auto; }

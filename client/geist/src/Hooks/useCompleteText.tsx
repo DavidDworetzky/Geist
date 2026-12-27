@@ -629,6 +629,13 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
     const params = getDefaultParams(userSettings);
     dispatch({ type: 'START', prompt, chatId: currentChatId });
     let terminalEventSeen = false;
+    let observedAction = false;
+    const interrupted = 'An action may already have completed. Check the outcome in Session tools before continuing.';
+    const consume = (block: string) => {
+      const handledEvent = handleSseEvent(block, prompt, execution?.onFinal);
+      if (handledEvent === 'tool_call' || handledEvent === 'artifact') observedAction = true;
+      if (handledEvent && ['final', 'error', 'cancelled'].includes(handledEvent)) terminalEventSeen = true;
+    };
     const ownsStream = () => (
       abortControllerRef.current === abortController && !abortController.signal.aborted
     );
@@ -708,10 +715,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
 
         for (const eventBlock of events) {
           if (!ownsStream()) return;
-          const handledEvent = handleSseEvent(eventBlock, prompt, execution?.onFinal);
-          if (handledEvent && ['final', 'error', 'cancelled'].includes(handledEvent)) {
-            terminalEventSeen = true;
-          }
+          consume(eventBlock);
         }
       }
 
@@ -719,20 +723,17 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
       buffer += decoder.decode();
       if (buffer.trim()) {
         if (!ownsStream()) return;
-        const handledEvent = handleSseEvent(buffer, prompt, execution?.onFinal);
-        if (handledEvent && ['final', 'error', 'cancelled'].includes(handledEvent)) {
-          terminalEventSeen = true;
-        }
+        consume(buffer);
       }
       flushPendingText();
       if (!terminalEventSeen && ownsStream()) {
         dispatch({
           type: 'ERROR',
-          message: 'Chat stream ended before a final response.',
+          message: observedAction ? interrupted : 'Chat stream ended before a final response.',
         });
       }
     } catch (err) {
-      if (abortControllerRef.current !== abortController) {
+      if (abortControllerRef.current !== abortController || terminalEventSeen) {
         return;
       }
       flushPendingText();
@@ -741,7 +742,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
       } else {
         dispatch({
           type: 'ERROR',
-          message: err instanceof Error ? err.message : 'An unknown error occurred',
+          message: observedAction ? interrupted : err instanceof Error ? err.message : 'An unknown error occurred',
         });
       }
     } finally {

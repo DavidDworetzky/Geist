@@ -9,14 +9,21 @@ from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
 from app.schemas.user_skill import (
+    CurationOverview,
+    ProposalPreview,
     SkillBundle,
+    SkillCorrection,
     SkillCreate,
+    SkillCurationPreference,
+    SkillDecision,
     SkillDetail,
     SkillDraft,
     SkillEdit,
     SkillExport,
     SkillId,
     SkillImport,
+    SkillRetention,
+    SkillReviewState,
     SkillRollback,
     SkillSelection,
     SkillSourcePreview,
@@ -25,8 +32,9 @@ from app.schemas.user_skill import (
 )
 from app.security.crypto import DecryptionError
 from app.security.operator import OperatorCapability, OperatorPrincipal, require_operator_capability
-from app.services import user_skills
+from app.services import skill_curation, user_skills
 from app.services.plugin_loader import get_plugin_registry
+from app.services.skill_review import review_batch
 from app.services.user_skill_sources import SourceUnavailableError
 
 
@@ -59,6 +67,59 @@ class _SkillRoute(APIRoute):
 _read = require_operator_capability(OperatorCapability.WORKSPACE_READ)
 _write = require_operator_capability(OperatorCapability.WORKSPACE_WRITE)
 router = APIRouter(route_class=_SkillRoute, dependencies=[Depends(_read)])
+
+
+def _local(operator: OperatorPrincipal = Depends(_read)) -> int:
+    if not operator.is_local_operator:
+        raise HTTPException(403, "Manage skill review on the local device.")
+    return operator.workspace_id
+
+
+_changes = [Depends(_write)]
+
+
+@router.get("/curation")
+def review_overview(owner: int = Depends(_local)) -> CurationOverview:
+    return skill_curation.overview(owner)
+
+
+@router.put("/curation", dependencies=_changes)
+def set_review_preference(
+    request: SkillCurationPreference, owner: int = Depends(_local)
+) -> CurationOverview:
+    return skill_curation.configure(owner, request.enabled)
+
+
+@router.post("/curation/review", dependencies=_changes)
+def run_review(owner: int = Depends(_local)) -> CurationOverview:
+    review_batch(owner)
+    return skill_curation.overview(owner)
+
+
+@router.get("/{skill_id}/curation")
+def review_state(skill_id: SkillId, owner: int = Depends(_local)) -> SkillReviewState:
+    return skill_curation.review_state(owner, skill_id)
+
+
+@router.post("/{skill_id}/curation/correction", dependencies=_changes, status_code=201)
+def propose_correction(
+    skill_id: SkillId, request: SkillCorrection, owner: int = Depends(_local)
+) -> ProposalPreview:
+    return skill_curation.correct(owner, skill_id, request)
+
+
+@router.post("/{skill_id}/curation/decision", dependencies=_changes)
+def decide_proposal(
+    skill_id: SkillId, request: SkillDecision, owner: int = Depends(_local)
+) -> SkillDetail:
+    return skill_curation.decide(owner, skill_id, request)
+
+
+@router.post("/{skill_id}/curation/retention", dependencies=_changes)
+def change_retention(
+    skill_id: SkillId, request: SkillRetention, owner: int = Depends(_local)
+) -> SkillDetail:
+    return skill_curation.retain(owner, skill_id, request)
 
 
 @router.get("/")

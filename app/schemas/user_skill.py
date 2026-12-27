@@ -14,7 +14,7 @@ ChatId = Annotated[int, Field(gt=0, le=2**63 - 1)]
 SkillId = Annotated[str, Field(pattern="^[a-f0-9]{32}$")]
 SourceId = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
 TurnId = Annotated[str, Field(pattern="^[A-Za-z0-9_-]{1,128}$")]
-Origin = Literal["manual", "chat", "import", "edit", "rollback"]
+Origin = Literal["manual", "chat", "import", "edit", "rollback", "curation"]
 
 
 class _Request(BaseModel):
@@ -122,6 +122,8 @@ class SkillSummary(_Timestamped):
     name: str
     current_revision: int
     enabled: bool
+    pinned: bool = False
+    archived: bool = False
     origin: Origin
 
 
@@ -135,3 +137,46 @@ class SkillRevision(_Timestamped):
 
 class SkillDetail(SkillSummary):
     revisions: list[SkillRevision]
+
+
+class SkillCurationPreference(_Request):
+    enabled: bool
+
+
+class CurationOverview(BaseModel):
+    enabled: bool
+    last_review_at: datetime | None = None
+    pending: list[str] = Field(default_factory=list)
+
+
+class SkillCorrection(_Request):
+    expected_revision: Revision
+    correction: str = Field(min_length=1, max_length=2000)
+    replacing: str | None = Field(default=None, min_length=1, max_length=2000)
+
+
+class SkillDecision(_Request):
+    expected_revision: Revision
+    proposal_id: SkillId
+    decision: Literal["accept", "reject"]
+
+
+class SkillRetention(_Request):
+    expected_revision: Revision
+    action: Literal["pin", "unpin", "archive", "restore"]
+
+
+class ProposalPreview(BaseModel):
+    proposal_id: str
+    base_revision: int
+    action: Literal["revise", "archive"]
+    reason: str
+    diff: str
+    created_at: datetime
+
+
+class SkillReviewState(BaseModel):
+    use_count: int = 0
+    last_used_at: datetime | None = None
+    scheduled_revisions: list[int]
+    proposal: ProposalPreview | None = None

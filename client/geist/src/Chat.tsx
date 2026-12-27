@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useLayoutEffect, useCallback, useMemo } from 'react';
+import { profileStorageKey } from './agentProfiles';
 import useCompleteText from './Hooks/useCompleteText';
 import useChatImages from './Hooks/useChatImages';
 import { ScreenshotDraft, ScreenshotPicker } from './Components/ChatImages';
@@ -19,6 +20,7 @@ import ChatMemoryControls from './Components/ChatMemoryControls';
 import ChatPrivacyControls from './Components/ChatPrivacyControls';
 import MemoryExplorer from './Components/MemoryExplorer';
 import SkillLibrary from './Components/SkillLibrary';
+import SessionTools from './Components/SessionTools';
 import { pin, SelectedSkill } from './Components/skillApi';
 import TurnOptions from './Components/TurnOptions';
 import StagePanelIcon from './Components/StagePanelIcon';
@@ -62,7 +64,7 @@ function getInitialDrawerState(): ChatDrawerState {
     return 'minimized';
   }
 
-  return window.localStorage.getItem(CHAT_DRAWER_STORAGE_KEY) === 'expanded' ? 'expanded' : 'minimized';
+  return window.localStorage.getItem(profileStorageKey(CHAT_DRAWER_STORAGE_KEY)) === 'expanded' ? 'expanded' : 'minimized';
 }
 function getInitialChatTitles(): ChatTitles {
   if (typeof window === 'undefined') {
@@ -70,7 +72,7 @@ function getInitialChatTitles(): ChatTitles {
   }
 
   try {
-    const savedTitles = JSON.parse(window.localStorage.getItem(CHAT_TITLES_STORAGE_KEY) || '{}');
+    const savedTitles = JSON.parse(window.localStorage.getItem(profileStorageKey(CHAT_TITLES_STORAGE_KEY)) || '{}');
     return savedTitles && typeof savedTitles === 'object' ? savedTitles : {};
   } catch {
     return {};
@@ -107,6 +109,7 @@ const Chat = () => {
   const chatMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const { chatSessions, loading: isChatSessionLoading, error: chatSessionError, loadMore: loadMoreSessions, hasMore: hasMoreSessions, refreshChatSessions } = useGetChatSessions();
   const [userInput, setUserInput] = useState('');
+  const draftBranch = useRef<{ id: number; text: string } | null>(null);
   const [fileContextInfo, setFileContextInfo] = useState<string>('');
   const [localInstallRetryError, setLocalInstallRetryError] = useState<string | null>(null);
   const {
@@ -240,6 +243,7 @@ const Chat = () => {
   const routeChatId = chatId ? parseInt(chatId, 10) : null;
   const selectedChatId = routeChatId ?? state_chat_id;
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [sessionBlock, setSessionBlock] = useState<'running' | 'review' | null>(null);
   const [pending, setPending] = useState<{ target: number | null; skills: SelectedSkill[] } | null>(null);
   const [runOptions, setRunOptions] = useState<Options>();
   const selectedSkills = pending?.target === selectedChatId ? pending.skills : [];
@@ -332,6 +336,13 @@ const Chat = () => {
 
   useLayoutEffect(() => {
     historyGeneration.current += 1;
+    firstLoadedTurn.current = 0;
+    if (draftBranch.current !== null) {
+      const draft = draftBranch.current;
+      const selected = String(draft.id) === chatId;
+      setUserInput(selected ? draft.text : '');
+      if (!selected) draftBranch.current = null;
+    }
     loadedHistoryChat.current = undefined;
     setHistoryPrivacy(undefined);
     setMissingSearchMessage(false);
@@ -603,7 +614,7 @@ const Chat = () => {
   const deletingCurrentChat = deletingChatId !== null && deletingChatId === selectedChatId;
   const submitDisabled = screenshots.busy || deletingCurrentChat || (command
     ? localRuntimeBlocking
-    : isSteering || (isLoading && (!activeTurn?.run_id || activeTurn.status === 'cancelling'))
+    : (!isLoading && !!sessionBlock) || isSteering || (isLoading && (!activeTurn?.run_id || activeTurn.status === 'cancelling'))
       || isProcessingFiles || isMemoryLoading || localRuntimeBlocking);
   const imagesBlocked = screenshots.attachments.length > 0
     && Boolean(command || isLoading || userSettingsLoading || isPrivacyUpdating);
@@ -644,7 +655,7 @@ const Chat = () => {
 
   const setDrawerState = useCallback((nextState: ChatDrawerState) => {
     setChatDrawerState(nextState);
-    window.localStorage.setItem(CHAT_DRAWER_STORAGE_KEY, nextState);
+    window.localStorage.setItem(profileStorageKey(CHAT_DRAWER_STORAGE_KEY), nextState);
     if (nextState === 'minimized') {
       setEditingChatId(null);
       setChatTitleDraft('');
@@ -687,6 +698,23 @@ const Chat = () => {
   const handleNewChat = () => beginChat(folderFilter === 'all'
     ? { kind: 'public' }
     : { kind: 'folder', folderId: folderFilter });
+  const openBranch = (id: number, draft: string) => {
+    if (selectedChat.current !== selectedChatId) return;
+    screenshots.clear();
+    side.close();
+    setPending(null);
+    setRunOptions(undefined);
+    setFileContextInfo('');
+    resetChatSession();
+    draftBranch.current = { id, text: draft };
+    navigate('/chat/' + id);
+    void refreshChatSessions();
+  };
+  const backgroundHistoryChanged = () => {
+    if (selectedChat.current !== selectedChatId || !selectedChatId || isLoading) return;
+    void fetchHistory(1, String(selectedChatId));
+    void refreshChatSessions();
+  };
   const chooseSkills = (skills: SelectedSkill[], fresh: boolean) => {
     if (fresh) {
       if ((userInput.trim() || screenshots.attachments.length || runOptions)
@@ -712,7 +740,7 @@ const Chat = () => {
       delete titles[String(session.id)];
       setChatTitles(titles);
       try {
-        window.localStorage.setItem(CHAT_TITLES_STORAGE_KEY, JSON.stringify(titles));
+        window.localStorage.setItem(profileStorageKey(CHAT_TITLES_STORAGE_KEY), JSON.stringify(titles));
       } catch {
         setDeleteError('Chat deleted. Could not remove the cached chat name.');
       }
@@ -749,7 +777,7 @@ const Chat = () => {
 
     const nextTitles = { ...chatTitles, [String(editingChatId)]: normalizedTitle };
     try {
-      window.localStorage.setItem(CHAT_TITLES_STORAGE_KEY, JSON.stringify(nextTitles));
+      window.localStorage.setItem(profileStorageKey(CHAT_TITLES_STORAGE_KEY), JSON.stringify(nextTitles));
       setChatTitles(nextTitles);
       cancelEditingChatTitle();
     } catch {
@@ -1494,7 +1522,26 @@ const Chat = () => {
                   onClick={() => setLibraryOpen(true)}>Skills</button>
                 <TurnOptions value={runOptions} onChange={setRunOptions}
                   disabled={isLoading || screenshots.busy || isProcessingFiles || deletingCurrentChat} />
+                {!!selectedChatId && !waitingForHistory && !deletingCurrentChat && <SessionTools
+                  key={selectedChatId}
+                  chatId={selectedChatId}
+                  turns={chatHistory?.chatHistory ?? []}
+                  first={firstLoadedTurn.current}
+                  onEarlier={chatId && hasMore ? () => void fetchHistory(page + 1, chatId) : undefined}
+                  loadingEarlier={isLoadingHistory}
+                  running={isLoading || screenshots.busy || isProcessingFiles}
+                  model={userSettings?.default_agent_type === 'online'
+                    ? userSettings.default_online_provider + ' · ' + userSettings.default_online_model
+                    : userSettings?.default_local_model || 'the selected model'}
+                  composerText={userInput}
+                  unsent={!!(userInput.trim() || screenshots.attachments.length || runOptions || selectedSkills.length)}
+                  onHistoryChange={backgroundHistoryChanged}
+                  onBlock={setSessionBlock}
+                  onBranch={openBranch}
+                />}
               </>}
+              {selectedChatId && !isLoading && creationMode === 'text' && !side.isOpen &&
+                <NavLink to={'/agents?chat=' + selectedChatId + '#review'}>Review</NavLink>}
               <NavLink to="/media">Gallery</NavLink>
               {creationMode === 'text' && <ScreenshotPicker draft={screenshots} disabled={isLoading || deletingCurrentChat} />}
             </div>
@@ -1663,6 +1710,11 @@ const Chat = () => {
               )}
               {steeringError && <p role="alert">{steeringError}</p>}
               {steeringStatus && <p role="status">{steeringStatus}</p>}
+              {!isLoading && !command && sessionBlock && <p role="status">
+                {sessionBlock === 'review'
+                  ? 'Review interrupted work in Session before continuing.'
+                  : 'A background turn is running. Open Session to queue a prompt or stop the task.'}
+              </p>}
             </div>
 
             {(error || fileError) && (

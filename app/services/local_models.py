@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import copy_context
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -40,11 +41,10 @@ from app.services import history_encoder
 logger = logging.getLogger(__name__)
 
 
-def _resolve_hugging_face_token() -> str | None:
-    """Resolve a Hugging Face token from the credential store, falling back to env vars."""
+def _resolve_hugging_face_token() -> str | bool | None:
     from app.services.provider_credentials import ProviderCredentialService
 
-    return ProviderCredentialService.resolve_hugging_face_token()
+    return ProviderCredentialService.hugging_face_download_token()
 
 
 GGUF_MAGIC = b"GGUF"
@@ -1590,7 +1590,7 @@ class LocalModelManager:
                 )
                 self._save_index_locked()
                 self._futures[artifact_id] = self._executor.submit(
-                    self.download_artifact, artifact_id
+                    copy_context().run, self.download_artifact, artifact_id
                 )
             return {**asdict(artifact), **dict(state)}
 
@@ -2450,7 +2450,7 @@ class LocalModelManager:
         target.mkdir(parents=True, exist_ok=True)
         snapshot_download(
             repo_id=model_id,
-            token=token,
+            token=token if token is not None else _resolve_hugging_face_token(),
             local_dir=str(target),
             allow_patterns=allow_patterns,
         )

@@ -1,3 +1,4 @@
+import { profileUrl } from '../agentProfiles';
 export class LocalVoiceSession {
   private socket: WebSocket | null = null;
   private stream: MediaStream | null = null;
@@ -77,7 +78,7 @@ export class LocalVoiceSession {
       this.context.createMediaStreamSource(stream).connect(this.processor);
       this.processor.connect(this.context.destination);
       const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(`${scheme}//${window.location.host}${config.endpoint}`);
+      const socket = new WebSocket(`${scheme}//${window.location.host}${profileUrl(config.endpoint)}`);
       this.socket = socket;
       socket.binaryType = 'arraybuffer';
       this.timer = setTimeout(() => this.fail('Local voice model loading timed out.'), 120000);

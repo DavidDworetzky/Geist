@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import '../Media.css';
 import { getMediaErrorMessage, mediaJobFileBaseUrl, mediaRequest } from './api';
+import { profileUrl } from '../agentProfiles';
 import { isMediaJobPending, MediaJob, toRecipePayload } from './types';
 import { useMediaQuery } from './useMediaQuery';
 
@@ -32,7 +33,7 @@ export function MediaCard({
 
   const error = actionError || (usesProvidedJob ? '' : pollError);
   if (!job) return <p role="status">{error || 'Loading generation…'}</p>;
-  const fileBaseUrl = mediaJobFileBaseUrl(id);
+  const fileUrl = (extension: string) => profileUrl(mediaJobFileBaseUrl(id) + extension);
   const video = job.kind === 'video';
   if (!job.recipe) return <p role="alert">{job.error || 'Recipe unavailable'}</p>;
   const recipe = job.recipe;
@@ -86,9 +87,9 @@ export function MediaCard({
       {job.status === 'succeeded' && (
         <>
           {video ? (
-            <video controls preload="none" poster={fileBaseUrl + 'jpg'}>
-              <source src={fileBaseUrl + 'mp4'} type="video/mp4" />
-              <source src={fileBaseUrl + 'webm'} type="video/webm" />
+            <video controls preload="none" poster={fileUrl('jpg')}>
+              <source src={fileUrl('mp4')} type="video/mp4" />
+              <source src={fileUrl('webm')} type="video/webm" />
             </video>
           ) : (
             <>
@@ -102,19 +103,19 @@ export function MediaCard({
               >
                 <img
                   loading="lazy"
-                  src={fileBaseUrl + (gallery ? 'jpg' : 'png')}
+                  src={fileUrl(gallery ? 'jpg' : 'png')}
                   alt={recipe.prompt}
                 />
               </button>
               <dialog ref={viewer} aria-label="Full image" onClose={() => setEnlarged(false)}>
                 <button onClick={() => viewer.current?.close()}>Close</button>
-                {enlarged && <img src={fileBaseUrl + 'png'} alt={recipe.prompt} />}
+                {enlarged && <img src={fileUrl('png')} alt={recipe.prompt} />}
               </dialog>
             </>
           )}
           <div className="media-actions">
             {(video ? ['mp4', 'webm'] : ['png']).map((ext) => (
-              <a key={ext} download href={fileBaseUrl + ext + '?download=true'}>
+              <a key={ext} download href={fileUrl(ext + '?download=true')}>
                 Download {ext.toUpperCase()}
               </a>
             ))}

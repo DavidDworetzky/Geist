@@ -8,6 +8,7 @@ import os
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextvars import copy_context
 from dataclasses import replace
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
 
@@ -34,6 +35,7 @@ from agents.models.tool_calling import (
     ToolSemanticTag,
     tool_requires_approval,
 )
+from app.environment import provider_setting
 from app.runtime_config import default_markdown_root
 from app.security.operator import OperatorCapability
 from app.services import media, video_loras
@@ -48,6 +50,7 @@ from app.services.execution.base import (
     MAX_COMMAND_TIMEOUT_SECONDS,
 )
 from app.services.execution.docker import DockerExecutionEnvironment
+from app.services.execution.process_launch import ProcessError
 from app.services.execution.session import DockerSessionManager
 from app.services.goal_runtime import GoalRuntimeRegistry
 from app.services.history_search_tool import history_search_definition
@@ -357,11 +360,13 @@ class ToolRegistry:
             self._pending_futures.discard(future)
 
     def close_chat(self, workspace_id: int, chat_id: int) -> None:
+        from app.services.execution.processes import process_manager
         from app.services.tool_approvals import session_grants
         from app.services.workspace_root_service import workspace_root_registry
 
         scope = f"workspace:{workspace_id}:chat:{chat_id}"
         session_grants.clear(scope)
+        process_manager.close_chat(workspace_id, chat_id)
         workspace_root_registry.set_workspace_root(workspace_id, None, chat_id=chat_id)
         if self.session_manager is not None:
             self.session_manager.close_scope(scope)
@@ -690,7 +695,7 @@ class ToolRegistry:
                     content="Tool execution is stopped",
                     error="tool_execution_stopped",
                 )
-            future = self._executor.submit(invoke)
+            future = self._executor.submit(copy_context().run, invoke)
             self._pending_futures.add(future)
             future.add_done_callback(self._forget_future)
         try:
@@ -719,7 +724,7 @@ class ToolRegistry:
                 content="The selected LoRAs are no longer available. Request a fresh preview.",
                 error="approval_stale",
             )
-        except WorkspaceOperationError as error:
+        except (ProcessError, WorkspaceOperationError) as error:
             return ToolResult(
                 call=call, status="failed", content=str(error), error="workspace_unavailable"
             )
@@ -755,7 +760,6 @@ def build_default_tool_registry(
     }
     registry = ToolRegistry(explicitly_enabled=explicitly_enabled)
     search_adapter = SearchAdapter(base_url=os.getenv("WEB_SEARCH_BASE_URL"))
-    image_adapter = ImageGenerationAdapter()
     markdown_adapter = MarkdownFileAdapter(file_root=str(default_markdown_root()))
     try:
         execution_environment = create_execution_environment()
@@ -934,7 +938,7 @@ def build_default_tool_registry(
     def image_generate(
         context: ToolContext, arguments: ImageGenerationArguments
     ) -> ToolExecutionOutput:
-        result = image_adapter.generate_image(**arguments.model_dump(exclude_none=True))
+        result = ImageGenerationAdapter().generate_image(**arguments.model_dump(exclude_none=True))
         artifact = result.get("artifact")
         artifacts = [artifact] if artifact is not None else []
         return ToolExecutionOutput(
@@ -1064,7 +1068,7 @@ def build_default_tool_registry(
     def email_send(context: ToolContext, arguments: EmailSendArguments) -> ToolExecutionOutput:
         from adapters.sendgrid_adapter import SendGridAdapter
 
-        api_key = os.getenv("SENDGRID_API_KEY")
+        api_key = provider_setting("SENDGRID_API_KEY")
         from_email = os.getenv("SENDGRID_FROM_EMAIL")
         if not api_key or not from_email:
             raise RuntimeError("SendGrid is not configured")
@@ -1084,7 +1088,7 @@ def build_default_tool_registry(
     def sms_send(context: ToolContext, arguments: SmsSendArguments) -> ToolExecutionOutput:
         from adapters.sms_adapter import SMSAdapter
 
-        token = os.getenv("TWILIO_TOKEN")
+        token = provider_setting("TWILIO_TOKEN")
         sid = os.getenv("TWILIO_SID")
         source = os.getenv("TWILIO_SOURCE")
         if not token or not sid or not source:
@@ -1177,8 +1181,8 @@ def build_default_tool_registry(
             side_effect="external_write",
             timeout_seconds=120,
             source_adapter="ImageGenerationAdapter.generate_image",
-            availability=lambda context: bool(image_adapter.api_key)
-            and media.available(context.workspace_id, "online"),
+            availability=lambda context: media.available(context.workspace_id, "online")
+            and bool(provider_setting("OPENAI_API_KEY")),
             semantic_tags=frozenset({"image_generation"}),
         )
     )
@@ -1432,6 +1436,11 @@ def build_default_tool_registry(
                 ]
 
         registry.add_source(_NativeWorkspaceTerminalSource())
+
+    if workspace is not None and execution_environment is not None:
+        from app.services.execution.process_tools import ManagedTerminalSource
+
+        registry.add_source(ManagedTerminalSource(workspace))
 
     # Reflected adapter actions ride through the same registry as the curated
     # tools above (one registry, several sources) but stay disabled until an

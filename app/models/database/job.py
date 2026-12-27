@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
 
 from app.models.database.database import Base, SessionLocal
+from app.models.database.geist_user import bound_profile
 
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,17 @@ class Job(Base):
         }
 
 
+def _job_owner(user_id: int | None) -> int | None:
+    # Legacy async adapters have no owner argument. The active request must
+    # follow the job into its worker, including for nested adapter calls.
+    owner = bound_profile()
+    if owner is None:
+        return user_id
+    if user_id is not None and user_id != owner.workspace_id:
+        raise ValueError("Job owner mismatch")
+    return owner.workspace_id
+
+
 def enqueue_job(
     kind: str,
     payload: dict[str, Any] | None = None,
@@ -91,7 +103,7 @@ def enqueue_job(
     run_after = datetime.datetime.utcnow() + datetime.timedelta(seconds=delay_seconds)
     with SessionLocal() as session:
         job = Job(
-            user_id=user_id,
+            user_id=_job_owner(user_id),
             kind=kind,
             dedupe_key=dedupe_key,
             payload=json.dumps(payload or {}),
@@ -116,6 +128,7 @@ def enqueue_or_reschedule_job(
     delay_seconds: int = 0,
 ) -> Job:
     """Coalesce a pending logical job while leaving running work untouched."""
+    _job_owner(user_id)
     run_after = datetime.datetime.utcnow() + datetime.timedelta(seconds=delay_seconds)
     with SessionLocal() as session:
         job = (
@@ -229,6 +242,8 @@ def get_job(job_id: int, user_id: int | None = None) -> Job | None:
     """Fetch a single job by id."""
     with SessionLocal() as session:
         query = session.query(Job).filter_by(job_id=job_id)
+        if owner := bound_profile():
+            query = query.filter(Job.user_id == owner.workspace_id)
         if user_id is not None:
             query = query.filter(Job.user_id == user_id)
         job = query.first()
@@ -245,6 +260,8 @@ def get_jobs(
     """List jobs, newest first, optionally filtered by status."""
     with SessionLocal() as session:
         query = session.query(Job)
+        if owner := bound_profile():
+            query = query.filter(Job.user_id == owner.workspace_id)
         if status:
             query = query.filter(Job.status == status)
         if user_id is not None:

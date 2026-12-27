@@ -7,6 +7,7 @@ export interface McpCatalogueEntry {
   description: string;
   category: 'Developer tools' | 'Browser automation' | 'Email';
   sourceUrl: string;
+  managedPath?: '/agents#browser';
   transport: McpTransport;
   command?: string;
   args?: string[];
@@ -49,13 +50,12 @@ export const mcpCatalogue: McpCatalogueEntry[] = [
     id: 'playwright',
     name: 'Playwright',
     publisher: 'Microsoft',
-    description: 'Inspect and automate web pages through structured accessibility snapshots.',
+    description: 'Open a public page in an isolated, read-only window. Choose which saved chat can request a snapshot.',
     category: 'Browser automation',
-    sourceUrl: 'https://github.com/microsoft/playwright-mcp',
+    sourceUrl: 'https://github.com/microsoft/playwright-mcp/releases/tag/v0.0.88',
+    managedPath: '/agents#browser',
     transport: 'stdio',
-    command: 'npx',
-    args: ['-y', '@playwright/mcp@latest'],
-    requirements: ['Connecting may cause npx to download and run the publisher package.'],
+    requirements: ['Requires local playwright-core 1.61.1 or @playwright/mcp 0.0.88 configured by the desktop host.'],
   },
   {
     id: 'gmail',

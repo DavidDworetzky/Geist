@@ -126,7 +126,7 @@ def test_validate_workspace_root_rejects_file_and_symlink_escape(tmp_path: Path)
         validate_workspace_root(str(file_path))
 
     escape_link = tmp_path / "escape_root"
-    escape_link.symlink_to("/")
+    escape_link.symlink_to(tmp_path.anchor, target_is_directory=True)
     with pytest.raises(ValueError, match="Filesystem root"):
         validate_workspace_root(str(escape_link))
 
@@ -176,15 +176,13 @@ def test_macos_seatbelt_profile_confines_writes_and_blocks_secrets(tmp_path: Pat
     assert "(allow mach-lookup)" not in profile
     assert '(global-name "com.apple.system.logger")' in profile
     assert "LaunchServices" not in profile
-    assert '(subpath "/Users/tester/.ssh")' in profile
-    assert '(subpath "/Users/tester/.aws")' in profile
-    assert '(subpath "/Users/tester/.gnupg")' in profile
-    assert '(subpath "/Users/tester/.docker")' in profile
-    assert '(subpath "/Users/tester/.kube")' in profile
-    assert '(subpath "/Users/tester/Library/Keychains")' in profile
+    for name in (".ssh", ".aws", ".gnupg", ".docker", ".kube", "Library/Keychains"):
+        path = os.path.join(os.path.abspath("/Users/tester"), name).replace("\\", "\\\\")
+        assert f'(subpath "{path}")' in profile
     assert r'(regex #"/\.env$")' in profile
     assert r'(regex #"/\.env\.[^/]+$")' in profile
-    assert f'(subpath "{workspace.resolve()}")' in profile
+    escaped_workspace = str(workspace.resolve()).replace("\\", "\\\\")
+    assert f'(subpath "{escaped_workspace}")' in profile
     assert "(allow network*)" not in profile
     assert '(global-name "com.apple.mDNSResponder")' not in profile
 

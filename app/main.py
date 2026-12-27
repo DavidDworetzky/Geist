@@ -37,6 +37,11 @@ from agents.models.tool_calling import ChatMessage, ModelRequestConfig, ToolCont
 from agents.online_agent import OnlineAgent
 from agents.prompt.prompt import AGENT_PROMPTS, TOOL_USE_PROMPT
 from app.api.v1.endpoints.activity import router as activity_router
+from app.api.v1.endpoints.agent_archives import router as agent_archives_router
+from app.api.v1.endpoints.browser_sessions import router as browser_sessions_router
+from app.api.v1.endpoints.connections import problem_handler
+from app.api.v1.endpoints.connections import router as connections_router
+from app.api.v1.endpoints.desktop_work import router as desktop_work_router
 from app.api.v1.endpoints.files import router as files_router
 from app.api.v1.endpoints.jobs import router as jobs_router
 from app.api.v1.endpoints.mcp import router as mcp_router
@@ -45,11 +50,14 @@ from app.api.v1.endpoints.memory import router as memory_router
 from app.api.v1.endpoints.memory_sync import router as memory_sync_router
 from app.api.v1.endpoints.models import router as models_router
 from app.api.v1.endpoints.plugins import router as plugins_router
+from app.api.v1.endpoints.profiles import router as profiles_router
 from app.api.v1.endpoints.provider_credentials import router as provider_credentials_router
 from app.api.v1.endpoints.public_pages import router as public_pages_router
 from app.api.v1.endpoints.recall import router as recall_router
+from app.api.v1.endpoints.reviews import router as reviews_router
 from app.api.v1.endpoints.routines import router as routines_router
 from app.api.v1.endpoints.security import router as security_router
+from app.api.v1.endpoints.sessions import router as sessions_router
 from app.api.v1.endpoints.user_settings import router as user_settings_router
 from app.api.v1.endpoints.user_skills import router as user_skills_router
 from app.api.v1.endpoints.voice import router as voice_router
@@ -77,7 +85,7 @@ from app.models.database.chat_session import (
     get_paginated_chat_sessions,
 )
 from app.models.database.database import SessionLocal
-from app.models.database.geist_user import get_default_workspace
+from app.models.database.geist_user import bound_profile, get_default_workspace, profile_scope
 from app.models.database.mcp_security_policy import get_or_create_mcp_security_policy
 from app.models.database.memory import MemoryFolder
 from app.models.user_settings import AgentConfigRequest, AgentFactoryConfig
@@ -99,13 +107,17 @@ from app.security.operator import (
     require_operator_capability,
 )
 from app.services import chat_vision, media
+from app.services.browser_sessions import BrowserSessions, BrowserToolSource
 from app.services.chat_orchestrator import (
     ChatOrchestrator,
     ChatStreamEvent,
     RunCapacityError,
     RunControlRegistry,
 )
+from app.services.connection_runtime import ConnectionRuntime
+from app.services.connections.base import ConnectionRequestError
 from app.services.conversation_search import resolve_citation, search_chat_messages
+from app.services.execution.processes import process_manager
 from app.services.goal_runtime import DatabaseGoalStore, GoalRuntimeRegistry
 from app.services.job_queue import start_worker, stop_worker
 from app.services.mcp_tool_source import get_mcp_tool_source
@@ -122,6 +134,9 @@ from app.services.routine_access import check_routine_access
 from app.services.routine_scheduler import RoutineExecutionError, RoutineScheduler
 from app.services.run_inbox import deliver_local
 from app.services.run_usage import save_usage
+from app.services.session_context import allow_memory_lookup
+from app.services.session_queue import Claim, SessionWorker
+from app.services.skill_review import SkillReviewWorker
 from app.services.tool_approvals import approval_registry as tool_approval_registry
 from app.services.tool_intent_router import ToolIntentRouter
 from app.services.tool_registry import build_default_tool_registry
@@ -142,7 +157,6 @@ load_dotenv()
 DEFAULT_API_URL = "https://api.openai.com/v1"
 DEFAULT_LOCAL_MODEL = default_local_model_id()
 UI_HIDDEN_TOOL_NAMES = frozenset({"adapter.JobStatusAdapter.check_async_tool"})
-openai_key = os.getenv("OPENAI_API_KEY")
 enhanced_logging = (os.getenv("ENHANCED_LOGGING") or "").strip().lower() in ("true", "1", "yes")
 
 # in memory agent cache
@@ -185,10 +199,13 @@ default_agent_type = AgentType.LLAMA
 run_controls = RunControlRegistry()
 goal_runtime_registry = GoalRuntimeRegistry()
 _tool_registry = build_default_tool_registry(goal_runtime_registry)
+browser_sessions = BrowserSessions()
+_tool_registry.add_source(BrowserToolSource(lambda: browser_sessions))
 _tool_registry.add_source(get_mcp_tool_source())
 install_plugin_support(_tool_registry)
 chat_orchestrator = ChatOrchestrator(
     _tool_registry,
+    session_controls=True,
     usage_writer=save_usage,
     run_controls=run_controls,
     security_policy_loader=get_or_create_mcp_security_policy,
@@ -212,13 +229,20 @@ def get_envs() -> dict[str, str]:
     return load_environment_dictionary()
 
 
+def _online_signature() -> str:
+    from app.online_configuration import revision
+
+    owner = bound_profile()
+    return f"{owner.workspace_key}:{revision}" if owner is not None else revision
+
+
 def get_or_create_agent(agent_type: AgentType):
     if agent_type in _LOCAL_AGENT_TYPES:
         return _get_or_create_local_agent(agent_type)
 
     with _agent_cache_lock:
-        if agent_type == AgentType.HTTPAGENT:
-            from app.online_configuration import revision as signature
+        if agent_type in (AgentType.HTTPAGENT, AgentType.GPT4AGENT):
+            signature = _online_signature()
 
             previous = _agent_cache_signatures[agent_type]
             if previous is not None and signature != previous:
@@ -627,7 +651,7 @@ def _chat_restricted(workspace_id: int, chat_id: int | None) -> bool:
                 .first()
             )
             if chat is not None:
-                if chat.user_id not in (None, workspace_id):
+                if chat.user_id != workspace_id:
                     raise HTTPException(404, "Chat unavailable")
                 if chat.local_only_taint:
                     return True
@@ -671,7 +695,7 @@ def _run_chat_completion(
         workspace_id,
         params.prompt,
         chat_session_id=chat_id,
-        memory_enabled=memory_enabled,
+        memory_enabled=memory_enabled and allow_memory_lookup(workspace_id, chat_id),
         memory_mode=memory_mode,
         folder_id=folder_id,
     )
@@ -696,6 +720,7 @@ def _run_chat_completion(
         )
         return completion_to_response(completion)
     return chat_orchestrator.complete(
+        direct_chat=True,
         backend=active_agent,
         local_only_taint=restricted,
         check_access=lambda: _check_chat_route(
@@ -703,6 +728,7 @@ def _run_chat_completion(
         ),
         vision=vision,
         run_options=params.run_options,
+        skill_pins=params.skills,
         task_context=(lambda: resolve_user_skills(workspace_id, params.skills)) if params.skills else None,
         local_operator=params._local_operator,
         prompt=params.prompt,
@@ -777,7 +803,7 @@ def _stream_chat_events(
                 workspace_id,
                 params.prompt,
                 chat_session_id=chat_id,
-                memory_enabled=memory_enabled,
+                memory_enabled=memory_enabled and allow_memory_lookup(workspace_id, chat_id),
                 memory_mode=memory_mode,
                 folder_id=folder_id,
             )
@@ -789,6 +815,7 @@ def _stream_chat_events(
                 ),
                 vision=vision,
                 run_options=params.run_options,
+                skill_pins=params.skills,
                 task_context=(lambda: resolve_user_skills(workspace_id, params.skills)) if params.skills else None,
                 local_operator=params._local_operator,
                 prompt=params.prompt,
@@ -1244,6 +1271,7 @@ def _run_routine(
         routine_id=routine.routine_id,
         local_only_taint=getattr(settings, "privacy_mode", None) == "local_only",
         occurrence_id=routine.active_run_id,
+        skill_pins=pins,
         task_context=task_context if pins or sources.context else None,
         check_access=lambda: check_routine_access(routine),
         run_options=RunOptions(
@@ -1275,7 +1303,79 @@ def _run_routine(
     return chat_id
 
 
-routine_scheduler = RoutineScheduler(run_routine, on_finalized=deliver_local)
+def _review_backend(route):
+    if route.mode == "local":
+        local = get_active_agent(AgentType.LOCALAGENT)
+        if getattr(local, "model_id", None) != route.model:
+            raise ValueError("Selected review model has changed")
+        return local
+    settings = UserSettingsService.get_default_workspace_settings()
+    config = AgentFactoryConfig.from_user_settings(settings, AgentConfigRequest(agent_type="online"))
+    if settings.default_online_provider != route.provider or config.model != route.model:
+        raise ValueError("Selected review model has changed")
+    # The operator confirmed exactly one provider. Never redirect selected excerpts to a backup.
+    agent = AgentFactory.create_agent(
+        agent_type="online", agent_context=get_default_agent_context(),
+        endpoint=config.endpoint, model=config.model, backup_providers=[],
+        generation_config=config.generation_config,
+    )
+    if hasattr(agent, "max_retries"):
+        agent.max_retries = 1
+    return agent
+
+
+def _run_owned_routine(routine, cancellation: threading.Event | None = None) -> int | None:
+    with profile_scope(int(routine.user_id)):
+        return run_routine(routine, cancellation)
+
+
+routine_scheduler = RoutineScheduler(_run_owned_routine, on_finalized=deliver_local)
+
+
+def _run_session_prompt(claim: Claim, cancellation: threading.Event):
+    settings = claim.authorize()
+    local = settings.default_agent_type == "local"
+    agent_type = AgentType.LOCALAGENT if local else AgentType.HTTPAGENT
+    with media.text_turn(local):
+        if local:
+            agent = get_active_agent(agent_type)
+        else:
+            agent = UserSettingsService.create_agent_from_workspace_settings(
+                claim.owner, get_default_agent_context(), AgentConfigRequest(agent_type="online")
+            )
+            # This agent is owned by this turn. Never reroute saved prompts.
+            if hasattr(agent, "backup_providers"):
+                agent.backup_providers = []
+            # Only the queue owns retries. Each new claim rechecks the destination and expiry.
+            if hasattr(agent, "max_retries"):
+                agent.max_retries = 1
+
+        def authorize() -> None:
+            claim.authorize()
+            _check_chat_route(_chat_restricted(claim.owner, claim.chat_id), agent_type, agent)
+
+        try:
+            authorize()
+            yield from chat_orchestrator.stream(
+                backend=agent,
+                workspace_id=claim.owner,
+                chat_id=claim.chat_id,
+                prompt=claim.prompt,
+                config=ModelRequestConfig(max_tokens=settings.default_max_tokens),
+                system_prompt=chat_system_prompt(False),
+                interactive=False,
+                enable_tools=False,
+                run_options=RunOptions(profile="no_tools", max_turns=1, max_tool_calls=0, timeout_seconds=300),
+                local_only_taint=_chat_restricted(claim.owner, claim.chat_id),
+                cancellation=cancellation,
+                check_access=authorize,
+                queued_text=True,
+            )
+        finally:
+            if not local:
+                close = getattr(getattr(agent, "client", None), "close", None)
+                if callable(close):
+                    close()
 
 
 # App factory function
@@ -1290,16 +1390,28 @@ def create_app(
         from app.services.recall_runtime import RecallRuntime
 
         app.state.recall = RecallRuntime(database.Engine)
+        app.state.skill_review = SkillReviewWorker(run_controls.active)
         try:
             await run_in_threadpool(app.state.recall.start)
             chat_orchestrator.registry.startup()
+            process_manager.startup()
+            app.state.browser_sessions.startup()
             app.state.job_worker = start_worker()
             media.start()
+            if app.state.job_worker is not None:
+                await run_in_threadpool(app.state.session_worker.start)
             routine_scheduler.start()
+            app.state.connections.start()
+            app.state.skill_review.start()
             app.state.ready = True
             yield
         finally:
             app.state.ready = False
+            await run_in_threadpool(app.state.connections.shutdown)
+            await run_in_threadpool(app.state.session_worker.stop)
+            await run_in_threadpool(app.state.skill_review.stop)
+            if await run_in_threadpool(app.state.browser_sessions.shutdown):
+                logger.warning("Could not confirm shutdown of all managed browser sessions")
             try:
                 await run_in_threadpool(app.state.recall.shutdown)
             except Exception:
@@ -1316,7 +1428,14 @@ def create_app(
         app.include_router(inference_client_router, prefix="/api/v1/inference-hosts")
     app.state.ready = False
     app.state.job_worker = None
+    app.state.coding_workspace = chat_orchestrator.registry.coding_workspace
     app.state.routine_scheduler = routine_scheduler
+    app.state.reviewer = chat_orchestrator
+    app.state.review_backend = _review_backend
+    app.state.connections = ConnectionRuntime(routine_scheduler.wake)
+    app.add_exception_handler(ConnectionRequestError, problem_handler)
+    app.state.session_worker = SessionWorker(_run_session_prompt, run_controls.active_chat)
+    app.state.browser_sessions = browser_sessions
 
     # agent routes, for agentic flows.
     agent_router = APIRouter()
@@ -1564,7 +1683,9 @@ def create_app(
         ),
     ):
         run_controls.cancel_chat(operator.workspace_id, chat_id)
+        process_manager.close_chat(operator.workspace_id, chat_id)
         chat_vision.delete_chat(operator.workspace_id, chat_id)
+        app.state.browser_sessions.stop_all(operator.workspace_id, chat_id)
         workspace_root_registry.set_workspace_root(operator.workspace_id, None, chat_id=chat_id)
         return Response(status_code=204)
 
@@ -1618,6 +1739,7 @@ def create_app(
             chat_id=chat_id,
             run_id="catalog",
             operator_capabilities=_operator_capabilities(operator),
+            local_operator=operator.is_local_operator,
             workspace_root=active_workspace_root,
         )
         catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
@@ -1685,6 +1807,8 @@ def create_app(
             workspace_id=operator.workspace_id,
             chat_id=chat_id,
             run_id="catalog",
+            local_operator=operator.is_local_operator,
+            operator_capabilities=_operator_capabilities(operator),
             workspace_root=active_workspace_root,
         )
         catalog = await run_in_threadpool(chat_orchestrator.registry.catalog, context)
@@ -1769,7 +1893,16 @@ def create_app(
     app.include_router(memory_sync_router, prefix="/api/v1/internal/memory-sync", tags=["memory"])
     app.include_router(recall_router, prefix="/api/v1/recall", tags=["recall"])
     app.include_router(routines_router, prefix="/api/v1/routines", tags=["routines"])
+    app.include_router(profiles_router, prefix="/api/v1/profiles", tags=["profiles"])
+    app.include_router(reviews_router, prefix="/api/v1/reviews", tags=["reviews"])
+    app.include_router(agent_archives_router, prefix="/api/v1/agent-archives", tags=["profiles"])
     app.include_router(activity_router, prefix="/api/v1/activity", tags=["activity"])
+    app.include_router(
+        desktop_work_router, prefix="/api/v1/activity/notifications/device", tags=["desktop"]
+    )
+    app.include_router(connections_router, prefix="/api/v1/connections", tags=["connections"])
+    app.include_router(sessions_router, prefix="/api/v1/sessions", tags=["sessions"])
+    app.include_router(browser_sessions_router, prefix="/api/v1/browser-sessions", tags=["browser"])
     app.include_router(user_skills_router, prefix="/api/v1/skills", tags=["skills"])
     app.include_router(public_pages_router, prefix="/api/v1/public-pages", tags=["public pages"])
     app.include_router(mcp_router, prefix="/api/v1/mcp", tags=["mcp"])
@@ -1793,6 +1926,14 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
+        if request.url.path.startswith(("/api/v1/reviews", "/api/v1/profiles")):
+            return JSONResponse(status_code=422, content={"detail": "Invalid local agent request."})
+        if request.url.path.startswith("/api/v1/connections"):
+            return JSONResponse(status_code=422, content={"detail": "Invalid connection request."})
+        if request.url.path.startswith("/api/v1/sessions/"):
+            return JSONResponse(status_code=422, content={"detail": "Invalid session request."})
+        if request.url.path.startswith("/api/v1/browser-sessions"):
+            return JSONResponse(status_code=422, content={"detail": "Invalid browser session request."})
         # Pydantic normally echoes invalid inputs, including malformed data URLs.
         if request.url.path.startswith(("/agent/complete_text", "/agent/vision/")) and (
             not isinstance(exc.body, dict)
@@ -1946,7 +2087,13 @@ def _parse_agent_type(agent_type: str) -> AgentType:
 
 def _get_cached_agent_or_404(agent_type: str):
     parsed_type = _parse_agent_type(agent_type)
-    agent = agent_cache.get(parsed_type)
+    with _agent_cache_lock:
+        agent = agent_cache.get(parsed_type)
+        if (
+            parsed_type in (AgentType.HTTPAGENT, AgentType.GPT4AGENT)
+            and _agent_cache_signatures[parsed_type] != _online_signature()
+        ):
+            agent = None
     if not agent:
         raise HTTPException(status_code=404, detail=f"No active agent of type {parsed_type.value}")
     return agent
@@ -1958,7 +2105,7 @@ def get_gpt4_client():
     """
     agent_context = get_default_agent_context()
     return OnlineAgent(
-        agent_context=agent_context, base_url=DEFAULT_API_URL, model="gpt-4", api_key=openai_key
+        agent_context=agent_context, base_url=DEFAULT_API_URL, model="gpt-4"
     )
 
 
@@ -2086,6 +2233,9 @@ def _database_is_ready() -> bool:
 
 
 def _stop_runtime_services() -> None:
+    if process_manager.shutdown()["orphaned"]:
+        logger.warning("Could not confirm shutdown of all managed terminal processes")
+
     try:
         routine_scheduler.stop()
     except Exception:

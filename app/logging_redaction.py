@@ -66,6 +66,23 @@ class SensitiveDataRedactionFilter(logging.Filter):
     """Logging filter that redacts secrets from message templates and formatted args."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        # Uvicorn's AccessFormatter unpacks all five fields. Flattening the
+        # message breaks formatting and puts the original URL in a traceback.
+        args = record.args
+        if record.name == "uvicorn.access" and isinstance(args, tuple) and len(args) == 5:
+            client, method, target, version, status = args
+            path = str(target).partition("?")[0]
+            # Omit profile selectors, searches, and opaque activity/browser IDs.
+            path = re.sub(r"(?i)(?<=/)[0-9a-f]{32}(?=/|$)", REDACTED, path)
+            record.msg = '%s - "%s %s HTTP/%s" %d'
+            record.args = (
+                redact_sensitive_text(str(client)),
+                redact_sensitive_text(str(method)),
+                redact_sensitive_text(path),
+                redact_sensitive_text(str(version)),
+                status,
+            )
+            return True
         try:
             rendered = record.getMessage()
         except Exception:

@@ -1,0 +1,84 @@
+.archive-panel {
+  color: var(--geist-color-text);
+  padding: clamp(14px, 3vw, 24px);
+  border-radius: var(--geist-radius-lg);
+  border: 1px solid var(--geist-color-border);
+  background: var(--geist-color-surface);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.archive-panel h2, .archive-panel h3 { margin: 0; }
+.archive-panel h2 { font-size: 1.15rem; }
+.archive-panel h3 { font-size: 1rem; }
+.archive-panel p {
+  color: var(--geist-color-text-muted);
+  font-size: .9rem;
+  margin: 10px 0 15px;
+  line-height: 1.55;
+}
+.archive-panel [role="alert"] { color: var(--geist-color-danger); }
+.archive-panel p[role="status"] { color: var(--geist-color-success); }
+.archive-actions {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 16px 0;
+}
+.archive-actions [aria-pressed=true] {
+  border-color: var(--geist-color-accent);
+  color: var(--geist-color-accent-strong);
+  background: var(--geist-color-surface-strong);
+}
+.archive-panel fieldset { min-width: 0; margin: 0; }
+.archive-fields { padding: 0; border: none; }
+.archive-grid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  margin: 18px 0;
+}
+.archive-choices {
+  font-size: .875rem;
+  border: 1px solid var(--geist-color-border-strong);
+  border-radius: var(--geist-radius-md);
+  padding: 10px;
+  max-height: 17rem;
+  overflow: auto;
+}
+.archive-choices legend { font-weight: 600; padding: 0 6px; }
+.archive-choices label, .archive-option {
+  display: flex;
+  align-items: baseline;
+  padding: 8px 0;
+  line-height: 1.5;
+  gap: 8px;
+}
+.archive-option { font-size: .9rem; }
+.archive-panel input[type=checkbox] { accent-color: var(--geist-color-accent-strong); }
+.archive-actions label { display: grid; flex: 1 1 230px; min-width: 0; gap: 6px; font-size: .88rem; }
+.archive-actions input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  background: var(--geist-color-surface-muted);
+  border: 1px solid var(--geist-color-border-strong);
+  border-radius: var(--geist-radius-md);
+  padding: 10px;
+  color: inherit;
+}
+.archive-summary {
+  margin-top: 16px;
+  border: 1px solid var(--geist-color-border);
+  padding: 16px;
+  border-radius: var(--geist-radius-md);
+  background: var(--geist-color-surface-muted);
+}
+.archive-summary details {
+  border-top: 1px solid var(--geist-color-border);
+  padding: 12px 0;
+  font-size: .9rem;
+}
+.archive-summary summary { cursor: pointer; }
+.archive-progress { display: grid; gap: 8px; font-size: .88rem; margin: 14px 0; }
+.archive-progress progress { width: 100%; accent-color: var(--geist-color-accent); }

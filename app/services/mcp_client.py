@@ -305,7 +305,7 @@ class _StdioTransport:
             message["params"] = params
         self._write(message)
 
-    def close(self) -> None:
+    def close(self) -> bool:
         try:
             if self._process.poll() is None:
                 self._process.terminate()
@@ -313,8 +313,17 @@ class _StdioTransport:
                     self._process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     self._process.kill()
-        except OSError:
-            logger.warning("Could not terminate MCP server process", exc_info=True)
+                    self._process.wait(timeout=1)
+            return True
+        except (OSError, subprocess.TimeoutExpired):
+            # The process may have exited between poll and terminate.
+            try:
+                if self._process.poll() is not None:
+                    return True
+            except OSError:
+                pass
+            logger.warning("Could not confirm termination of MCP server process")
+            return False
 
 
 class _HttpTransport:
@@ -480,8 +489,9 @@ class _HttpTransport:
             chunks.append(chunk)
         return b"".join(chunks).decode(response.encoding or "utf-8")
 
-    def close(self) -> None:
+    def close(self) -> bool:
         self._session.close()
+        return True
 
 
 def _unwrap_response(message: Any, method: str) -> Any:
@@ -607,8 +617,8 @@ class McpConnection:
             raise McpError(content or f"MCP tool '{name}' reported an error")
         return content
 
-    def close(self) -> None:
-        self._transport.close()
+    def close(self) -> bool:
+        return self._transport.close()
 
 
 class McpClientManager:

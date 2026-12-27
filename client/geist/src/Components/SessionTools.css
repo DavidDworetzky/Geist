@@ -1,0 +1,49 @@
+.session-nav {
+  margin-bottom: 16px;
+}
+
+.session-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  gap: 12px;
+}
+
+.session-items,
+.session-turns {
+  display: grid;
+  gap: 10px;
+  max-height: 38vh;
+  margin: 0;
+  padding: 2px;
+  overflow: auto;
+  list-style: none;
+}
+
+.session-card {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-md);
+  background: var(--geist-color-surface-muted);
+}
+
+.session-prompt {
+  max-height: 7em;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.session-sources {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-sources > div {
+  display: flex;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--geist-color-border);
+}

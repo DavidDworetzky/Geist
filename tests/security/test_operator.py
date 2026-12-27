@@ -49,7 +49,7 @@ def default_workspace(monkeypatch):
     monkeypatch.delenv("GEIST_OPERATOR_TOKEN_FILE", raising=False)
     monkeypatch.setattr(
         operator,
-        "get_default_workspace",
+        "get_root_workspace",
         lambda: SimpleNamespace(workspace_id=41),
     )
 
@@ -130,7 +130,7 @@ def test_invalid_configured_token_fails_closed(monkeypatch):
 def test_managed_runtime_accepts_token_from_private_file(monkeypatch, tmp_path):
     token = "f" * 43
     token_file = tmp_path / "operator-token"
-    token_file.write_text(f"{token}\n", encoding="utf-8")
+    token_file.write_bytes(f"{token}\n".encode())
     monkeypatch.setenv("GEIST_OPERATOR_TOKEN_FILE", str(token_file))
 
     principal = get_operator_principal(
@@ -144,7 +144,7 @@ def test_managed_runtime_accepts_token_from_private_file(monkeypatch, tmp_path):
 
 def test_mismatched_environment_and_file_tokens_fail_closed(monkeypatch, tmp_path):
     token_file = tmp_path / "operator-token"
-    token_file.write_text(f"{'f' * 43}\n", encoding="utf-8")
+    token_file.write_bytes(f"{'f' * 43}\n".encode())
     monkeypatch.setenv("GEIST_OPERATOR_TOKEN", "e" * 43)
     monkeypatch.setenv("GEIST_OPERATOR_TOKEN_FILE", str(token_file))
 

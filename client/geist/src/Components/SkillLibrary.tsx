@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ChatPair } from '../chatTypes';
 import type { MessageMatch } from './ChatMessageSearch';
 import { Review, SkillReview, TurnSelection } from './SkillReview';
+import SkillCuration from './SkillCuration';
 import TurnDialog from './TurnDialog';
 import {
   downloadBundle, originLabel, pin, readBundle, SelectedSkill, SkillBundle,
@@ -36,6 +37,8 @@ export default function SkillLibrary({
 }: Props) {
   const [items, setItems] = useState<SkillSummary[]>([]);
   const [query, setQuery] = useState('');
+  const [archived, setArchived] = useState(false);
+  const [curating, setCurating] = useState(false);
   const [detail, setDetail] = useState<SkillDetail | null>(null);
   const [revision, setRevision] = useState(0);
   const [sources, setSources] = useState<Source[]>([]);
@@ -92,6 +95,7 @@ export default function SkillLibrary({
     preview(await skillRequest<SkillDetail>(id));
   });
   const update = (item: SkillDetail) => {
+    setArchived(Boolean(item.archived));
     setItems(all => [item, ...all.filter(row => row.skill_id !== item.skill_id)]);
     setBundle(all => all.map(row => row.skill_id === item.skill_id ? { ...row, name: item.name } : row));
     setQuery('');
@@ -127,6 +131,7 @@ export default function SkillLibrary({
         approved: true, bundle: { format: 'geist-skills-v1', skills: entries },
       });
       setItems(all => [...imported, ...all]);
+      setArchived(false);
       setQuery('');
       preview(null);
       setBundle(imported.map(current));
@@ -194,8 +199,20 @@ export default function SkillLibrary({
     }
   });
 
-  const visible = items.filter(item =>
-    (item.name + ' ' + originLabel[item.origin]).toLowerCase().includes(query.trim().toLowerCase()));
+  const retention = (item: SkillDetail, action: 'pin' | 'unpin' | 'archive' | 'restore') => {
+    if (action === 'archive' && !window.confirm('Archive “' + item.name + '”? All approved revisions will be kept. Pending proposals will be cleared.')) return;
+    void perform(async () => {
+      const saved = await skillRequest<SkillDetail>(item.skill_id + '/curation/retention', 'POST', {
+        action, expected_revision: item.current_revision,
+      });
+      update(saved);
+      if (saved.archived) revoke(saved.skill_id);
+    });
+  };
+  const archivedCount = items.filter(item => item.archived).length;
+  const visible = items.filter(item => Boolean(item.archived) === archived &&
+    (item.name + ' ' + originLabel[item.origin]).toLowerCase().includes(query.trim().toLowerCase()))
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
   const selected = detail?.revisions.find(item => item.revision === revision);
   const choice = detail && selected ? { ...current(detail), revision } : null;
   const inBundle = bundle.find(item => item.skill_id === choice?.skill_id);
@@ -208,7 +225,10 @@ export default function SkillLibrary({
     {busy && <p role="status">Working…</p>}
     {!busy && notice && !review && !selecting && <p role="status">{notice}</p>}
     <fieldset className="turn-fields" disabled={loading || busy}>
-      {selecting ? <TurnSelection turns={turns} onDraft={draft} onDiscard={back}
+      {curating ? <SkillCuration items={items} initial={detail} perform={perform}
+        onChange={saved => { update(saved); if (saved.archived) revoke(saved.skill_id); }}
+        onBack={() => { setCurating(false); back(); }} />
+        : selecting ? <TurnSelection turns={turns} onDraft={draft} onDiscard={back}
         onEarlier={onEarlier} loadingEarlier={loadingEarlier} />
         : review ? <SkillReview review={review} onSave={save} onDiscard={back} />
         : <>
@@ -216,6 +236,7 @@ export default function SkillLibrary({
             <button type="button" className="button" onClick={() => { back(); setReview({ kind: 'manual' }); }}>New skill</button>
             <button type="button" disabled={!canDraft} onClick={() => { back(); setSelecting(true); }}>Draft from chat</button>
             <button type="button" onClick={() => fileInput.current?.click()}>Import JSON</button>
+            <button type="button" onClick={() => { back(); setCurating(true); }}>Review skills</button>
             <input hidden ref={fileInput} type="file" aria-label="Import a skill file" accept=".json,application/json"
               onChange={event => {
                 const file = event.target.files?.[0];
@@ -228,18 +249,24 @@ export default function SkillLibrary({
             <div className="turn-fields">
               <input type="search" placeholder="Search skills" aria-label="Search skills"
                 value={query} onChange={event => { setQuery(event.target.value); preview(null); }} />
+              {(archived || archivedCount > 0) && <button type="button"
+                onClick={() => { setArchived(!archived); setQuery(''); preview(null); }}>
+                {archived ? 'Back to active skills' : 'Archived (' + archivedCount + ')'}
+              </button>}
               <div className="skill-list">
                 {visible.map(item => <button key={item.skill_id} type="button"
                   aria-pressed={detail?.skill_id === item.skill_id} onClick={() => void show(item.skill_id)}>
                   <strong>{item.name}</strong>
-                  <small>{originLabel[item.origin]} · v{item.current_revision}{!item.enabled && ' · Disabled'}</small>
+                  <small>{originLabel[item.origin]} · v{item.current_revision}
+                    {item.pinned && ' · Pinned'}{item.archived ? ' · Archived' : !item.enabled && ' · Disabled'}</small>
                 </button>)}
                 {!loading && !busy && !visible.length && <p>{items.length ? 'No matching skills.' : 'No saved skills yet.'}</p>}
               </div>
             </div>
             {detail && selected && choice ? <section className="turn-fields">
               <h3>{detail.name}</h3>
-              <small>{originLabel[detail.origin]} · {detail.enabled ? 'Enabled' : 'Disabled'} · Current v{detail.current_revision}</small>
+              <small>{originLabel[detail.origin]} · {detail.archived ? 'Archived' : detail.enabled ? 'Enabled' : 'Disabled'} · Current v{detail.current_revision}</small>
+              {detail.pinned && <small>Pinned skills stay at the top. Unpin before archiving or deleting.</small>}
               <label>Preview revision
                 <select value={revision} onChange={event => { setRevision(Number(event.target.value)); setSources([]); }}>
                   {detail.revisions.map(item => <option key={item.revision} value={item.revision}>
@@ -263,12 +290,20 @@ export default function SkillLibrary({
                 </button>
               </div>}
               <div className="turn-actions">
+                {detail.archived ? <button type="button" onClick={() => retention(detail, 'restore')}>Restore to library</button> : <>
                 {revision === detail.current_revision
                   ? <button type="button" onClick={() => { back(); setReview({ kind: 'edit', skill: detail }); }}>Edit or rename</button>
                   : <button type="button" onClick={() => restore(detail)}>Restore v{revision}</button>}
                 <button type="button" onClick={() => void toggle(detail)}>{detail.enabled ? 'Disable' : 'Enable'}</button>
+                <button type="button" onClick={() => retention(detail, detail.pinned ? 'unpin' : 'pin')}>
+                  {detail.pinned ? 'Unpin skill' : 'Pin skill'}
+                </button>
+                {detail.enabled && revision === detail.current_revision && <button type="button"
+                  onClick={() => { back(); setCurating(true); }}>Review or correct</button>}
+                <button type="button" disabled={detail.pinned} onClick={() => retention(detail, 'archive')}>Archive skill</button>
+                </>}
                 <button type="button" onClick={() => void exportFile([choice])}>Export JSON</button>
-                <button type="button" className="turn-danger" onClick={() => remove(detail)}>Delete</button>
+                <button type="button" disabled={detail.pinned} className="turn-danger" onClick={() => remove(detail)}>Delete</button>
               </div>
             </section> : <div className="skill-welcome">
               <h3>{items.length ? 'Choose a skill to preview' : 'Save a procedure you use often'}</h3>

@@ -1,0 +1,86 @@
+.connections,
+.connections .settings-field,
+.connections-card,
+.connections-stack,
+.connections-review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+
+.connections :is(h3, h4, h5, p, pre) {
+  margin: 0;
+}
+
+.connections :is(h4, h5) {
+  font-size: 0.95rem;
+}
+
+.connections-card {
+  padding: 16px;
+  border: 1px solid var(--geist-color-border);
+  border-radius: var(--geist-radius-lg);
+}
+
+.connections-card > .connections-stack {
+  padding-top: 12px;
+  border-top: 1px solid var(--geist-color-border);
+}
+
+.connections-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.connections > .connections-line {
+  justify-content: space-between;
+}
+
+.connections-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+}
+
+.connections-review,
+.connections-code {
+  background: var(--geist-color-surface-muted);
+  padding: 12px;
+  border-radius: var(--geist-radius-lg);
+  font-size: 0.875rem;
+}
+
+.connections-code {
+  display: block;
+  user-select: all;
+}
+
+.connections pre {
+  white-space: pre-wrap;
+  max-height: 12rem;
+  overflow: auto;
+}
+
+.connections a {
+  color: var(--geist-color-accent-strong);
+}
+
+.connections summary {
+  cursor: pointer;
+}
+
+.connections details[open] summary {
+  margin-bottom: 10px;
+}
+
+.connections .form-control {
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 10px;
+  min-height: 38px;
+  font-size: 0.875rem;
+}

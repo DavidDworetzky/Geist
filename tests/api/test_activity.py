@@ -8,6 +8,135 @@ from app.services.run_inbox import deliver_local
 
 
 ROOT = "/api/v1/activity"
+DEVICE = ROOT + "/notifications/device"
+
+
+def test_desktop_routes_alerts_across_local_profiles_without_account_data(workspace_client):
+    from app.models.database.agent_profile import available_profiles
+
+    client = workspace_client
+    key = client.post("/api/v1/profiles/", json={"name": "Research"}).json()["key"]
+    work = available_profiles()[1]
+    other = occurrence(owner=2)
+    deliver_local(other)
+    own = occurrence(owner=work.workspace_id)
+    deliver_local(own)
+    with SessionLocal() as db:
+        foreign_ref = db.query(RoutineDelivery).filter_by(run_id=other).one().reference
+        ref = db.query(RoutineDelivery).filter_by(run_id=own).one().reference
+    body = {"after": 0, "kind": "result", "limit": 1}
+    claim = client.post(DEVICE + "/claim", json=body)
+    assert claim.json() == {"items": [{"reference": ref, "attempt": 1}]}
+    assert client.post(DEVICE + "/claim", json=body).json()["items"] == []
+    assert client.get(DEVICE + f"/{foreign_ref}/access").status_code == 404
+    assert client.get(DEVICE + f"/{ref}/access").json() == {"available": True, "profile": key}
+    assert client.get(ROOT + f"/inbox/{ref}").status_code == 404
+    assert client.get(ROOT + f"/inbox/{ref}", headers={"X-Geist-Profile": key}).status_code == 200
+    ack = {"attempt": 1, "outcome": "sent"}
+    assert client.post(DEVICE + f"/{ref}/ack", json=ack).json() == {"notification": "sent"}
+    assert client.post(DEVICE + f"/{ref}/ack", json=ack).status_code == 409
+
+
+def test_native_status_is_redacted_and_queue_controls_are_scoped(workspace_client):
+    from app.models.database.agent_profile import available_profiles
+    from app.models.database.chat_session import update_chat_history
+
+    client = workspace_client
+    key = client.post("/api/v1/profiles/", json={"name": "Research"}).json()["key"]
+    owner = available_profiles()[1].workspace_id
+    chat = update_chat_history("Source", "Answer", user_id=owner, memory_enabled=False)
+    headers = {"X-Geist-Profile": key}
+    queue = f"/api/v1/sessions/{chat.chat_session_id}/queue"
+    payload = {"prompt": "Private question", "expires_in": 180}
+    assert client.post(queue, json=payload, headers=headers).status_code == 201
+    status = client.get(DEVICE + "/scheduler/health")
+    assert status.status_code == 200, status.text
+    assert status.headers["cache-control"] == "no-store"
+    assert "Research" not in status.text and "Private" not in status.text and key not in status.text
+    work = status.json()["work"]
+    assert work["profiles"] == 2 and work["queue"]["queued"] == 1
+    for command in ("pause", "resume", "drain"):
+        path = "/api/v1/routines/scheduler/" + command
+        assert client.post(path, headers=headers).status_code == 403
+    assert client.get("/api/v1/routines/scheduler/health", headers=headers).status_code == 200
+    for selector in (headers, {"Origin": "http://127.0.0.1"}, {"Sec-Fetch-Site": "same-origin"}):
+        assert client.get(DEVICE + "/scheduler/health", headers=selector).status_code == 403
+    control = DEVICE + "/control"
+    assert client.post(control, json={"action": "run"}).status_code == 422
+    assert client.post(control, json={"action": "wake", "input": "ignored"}).status_code == 422
+    for action, paused in (("pause_queue", True), ("wake", True), ("resume_queue", False)):
+        result = client.post(control, json={"action": action}).json()
+        assert result["work"]["queue"]["paused"] is paused
+    assert (
+        client.post(control, json={"action": "cancel_queue"}).json()["work"]["queue"]["queued"] == 0
+    )
+
+
+def test_desktop_drain_holds_prompt_claims_before_waiting_for_routines(
+    workspace_client, monkeypatch
+):
+    from app.models.database.chat_session import update_chat_history
+
+    client = workspace_client
+    chat = update_chat_history("Source", "Answer", user_id=1, memory_enabled=False)
+    queue = f"/api/v1/sessions/{chat.chat_session_id}/queue"
+    assert client.post(queue, json={"prompt": "Hold this", "expires_in": 180}).status_code == 201
+    worker = client.app.state.session_worker
+    observed = []
+
+    def drain(timeout):
+        observed.append((timeout, worker.run_due_once(), worker.summary(1)["queued"]))
+
+    monkeypatch.setattr(client.app.state.routine_scheduler, "drain", drain)
+    health = client.post(DEVICE + "/scheduler/drain?timeout_seconds=3").json()
+    assert health["work"]["queue"]["paused"]
+    assert observed == [(3, False, 1)]
+
+
+def test_device_api_requires_managed_operator(workspace_client, monkeypatch):
+    monkeypatch.delenv("GEIST_OPERATOR_TOKEN", raising=False)
+    monkeypatch.delenv("GEIST_OPERATOR_TOKEN_FILE", raising=False)
+    assert workspace_client.get(DEVICE + "/scheduler/health").status_code == 403
+    assert workspace_client.post(DEVICE + "/shutdown").status_code == 403
+
+
+def test_desktop_shutdown_attempts_every_stop_and_reports_unknown_outcome(
+    workspace_client, monkeypatch
+):
+    from app.services.execution.processes import process_manager
+
+    calls = []
+    state = workspace_client.app.state
+
+    def processes():
+        calls.append("processes")
+        return {"orphaned": 1}
+
+    monkeypatch.setattr(process_manager, "shutdown", processes)
+    monkeypatch.setattr(state.connections, "shutdown", lambda: calls.append("connections"))
+    monkeypatch.setattr(state.session_worker, "stop", lambda: calls.append("queue"))
+
+    def stop_browsers():
+        calls.append("browsers")
+        return 2
+
+    monkeypatch.setattr(state.browser_sessions, "shutdown", stop_browsers)
+    monkeypatch.setattr(state.browser_sessions, "stop_all", lambda: 2)
+    control = workspace_client.post(DEVICE + "/control", json={"action": "stop_browsers"})
+    assert control.status_code == 503
+    stopped = workspace_client.post(DEVICE + "/shutdown")
+    assert stopped.json() == {"version": 1, "orphaned": 3}
+    assert sorted(calls) == ["browsers", "connections", "processes", "queue"]
+
+    def unconfirmed():
+        raise RuntimeError("sensitive worker output")
+
+    calls.clear()
+    with monkeypatch.context() as failing:
+        failing.setattr(process_manager, "shutdown", unconfirmed)
+        failure = workspace_client.post(DEVICE + "/shutdown")
+    assert failure.status_code == 503 and "sensitive" not in failure.text
+    assert sorted(calls) == ["browsers", "connections", "queue"]
 
 
 def occurrence(status="succeeded", owner=1):

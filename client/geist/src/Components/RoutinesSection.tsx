@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { currentProfile, personalKey } from '../agentProfiles';
 
 import RoutineEditor from './RoutineEditor';
 import { PageHistory } from './RoutineSources';
@@ -60,14 +61,18 @@ function SchedulerControls({ refresh }: { refresh: number }) {
         {status.next_due_at && <span className="settings-description">
           Next due {formatTimestamp(status.next_due_at)}
         </span>}
+        <span className="settings-description">
+          {currentProfile() === personalKey ? 'Pause and resume affect all local agents.' :
+            'Manage the shared scheduler from Personal. You can pause individual routines here.'}
+        </span>
         {status.paused && <span className="settings-description">New runs wait until you resume.</span>}
       </div>
       {status.enabled && status.running && (
         <div className="settings-inline-actions">
-          <button className={secondary} type="button" disabled={busy || status.draining}
+          {currentProfile() === personalKey && <button className={secondary} type="button" disabled={busy || status.draining}
             onClick={() => load(status.paused ? 'resume' : 'pause')}>
             {status.paused ? 'Resume scheduler' : 'Pause scheduler'}
-          </button>
+          </button>}
           {status.active_run_id != null && (
             <button type="button" className="button button-danger button-small"
               disabled={busy || status.blocked}

@@ -1,3 +1,6 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from sqlalchemy import Column, Integer, String
@@ -31,7 +34,7 @@ class GeistUser(Base):
 
 @dataclass(frozen=True)
 class WorkspaceModel:
-    """Application identity for the singleton local data workspace."""
+    """An owner partition under the local operator workspace."""
 
     workspace_id: int
     workspace_key: str
@@ -110,8 +113,40 @@ def ensure_default_workspace() -> WorkspaceModel:
         return _to_workspace(user)
 
 
+_active: ContextVar[WorkspaceModel | None] = ContextVar("geist_profile", default=None)
+
+
+def bound_profile() -> WorkspaceModel | None:
+    return _active.get()
+
+
+@contextmanager
+def bind_profile(owner: WorkspaceModel) -> Iterator[WorkspaceModel]:
+    token = _active.set(owner)
+    try:
+        yield owner
+    finally:
+        _active.reset(token)
+
+
+@contextmanager
+def profile_scope(workspace_id: int) -> Iterator[WorkspaceModel]:
+    """Bind an already authorized work item's owner for its full worker lifetime."""
+    from app.models.database.agent_profile import owner_workspace
+
+    current = bound_profile()
+    owner = current if current and current.workspace_id == workspace_id else owner_workspace(workspace_id)
+    with bind_profile(owner):
+        yield owner
+
+
 def get_default_workspace() -> WorkspaceModel:
-    """Return the singleton local workspace used to partition owned data."""
+    """Return the current request or worker owner, defaulting to Personal."""
+    return bound_profile() or get_root_workspace()
+
+
+def get_root_workspace() -> WorkspaceModel:
+    """Resolve the operator workspace independently of any selected profile."""
     with SessionLocal() as session:
         user = session.query(GeistUser).filter_by(workspace_key=DEFAULT_WORKSPACE_KEY).first()
         if user is not None:

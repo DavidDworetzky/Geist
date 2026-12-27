@@ -182,22 +182,30 @@ class DeliveryRequest(BaseModel):
 @router.post("/notifications/claim", dependencies=_writes)
 def claim(command: DeliveryRequest, workspace: Workspace):
     """Only an opaque, single-attempt receipt crosses into the notification host."""
-    reconcile_inbox(workspace)
+    return claim_alerts(command, (workspace,))
+
+
+def claim_alerts(command: DeliveryRequest, owners: tuple[int, ...]):
+    for owner in owners:
+        reconcile_inbox(owner)
     with SessionLocal() as db:
         pending = (RoutineDelivery.notification == "queued") | (
             (RoutineDelivery.notification == "off")
             & (RoutineDelivery.created_at > _EPOCH + timedelta(microseconds=command.after))
         )
         rows = db.execute(
-            select(RoutineDelivery.delivery_id, RoutineDelivery.reference, RoutineDelivery.attempt)
+            select(
+                RoutineDelivery.delivery_id, RoutineDelivery.reference,
+                RoutineDelivery.attempt, RoutineDelivery.user_id,
+            )
             .where(
-                RoutineDelivery.user_id == workspace, RoutineDelivery.kind == command.kind, pending
+                RoutineDelivery.user_id.in_(owners), RoutineDelivery.kind == command.kind, pending
             )
             .order_by(RoutineDelivery.delivery_id)
             .limit(command.limit)
         ).all()
         items = []
-        for key, reference, attempt in rows:
+        for key, reference, attempt, workspace in rows:
             changed = (
                 db.query(RoutineDelivery)
                 .filter_by(user_id=workspace, delivery_id=key, reference=reference, attempt=attempt)

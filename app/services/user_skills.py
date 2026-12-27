@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, load_only
 
 from app.models.database.agent_routine import AgentRoutine, pause_for_review
 from app.models.database.database import SessionLocal
+from app.models.database.skill_curation import SkillProposal
 from app.models.database.user_skill import UserSkill, UserSkillRevision, UserSkillSource
 from app.schemas.user_skill import (
     MAX_BUNDLE_CHARS,
@@ -110,7 +111,9 @@ def _summary(skill: UserSkill, origin: str) -> SkillSummary:
             "skill_id": skill.skill_id,
             "name": skill.name,
             "current_revision": skill.current_revision,
-            "enabled": skill.enabled,
+            "enabled": skill.enabled and skill.archived_at is None,
+            "pinned": skill.pinned,
+            "archived": skill.archived_at is not None,
             "origin": origin,
             "created_at": skill.created_at,
         }
@@ -123,7 +126,7 @@ def list_skills(workspace_id: int) -> list[SkillSummary]:
             session.query(UserSkill, UserSkillRevision.origin)
             .join(UserSkillRevision, UserSkill.skill_id == UserSkillRevision.skill_id)
             .filter(UserSkill.workspace_id == workspace_id, UserSkillRevision.revision == 1)
-            .order_by(UserSkill.created_at, UserSkill.skill_id)
+            .order_by(UserSkill.pinned.desc(), UserSkill.created_at, UserSkill.skill_id)
         )
         return [_summary(skill, origin) for skill, origin in rows]
 
@@ -238,6 +241,35 @@ def import_skills(workspace_id: int, request: SkillImport) -> list[SkillSummary]
         ]
 
 
+def append_revision(
+    session: Session,
+    skill: UserSkill,
+    instructions: str,
+    origin: str,
+    *,
+    restored_from: int | None = None,
+) -> SkillDetail:
+    """Keep existing pins immutable and retire proposals against the old revision."""
+    if skill.archived_at is not None:
+        raise SkillConflictError("Restore the archived skill before editing it.")
+    session.query(SkillProposal).filter_by(
+        workspace_id=skill.workspace_id, skill_id=skill.skill_id
+    ).delete(synchronize_session=False)
+    skill.current_revision += 1
+    session.add(
+        UserSkillRevision(
+            skill_id=skill.skill_id,
+            revision=skill.current_revision,
+            instructions=instructions,
+            origin=origin,
+            restored_from=restored_from,
+            created_at=datetime.now(UTC),
+        )
+    )
+    session.flush()
+    return _detail(session, skill)
+
+
 def revise_skill(
     workspace_id: int, skill_id: str, request: SkillEdit | SkillRollback
 ) -> SkillDetail:
@@ -258,19 +290,15 @@ def revise_skill(
             skill.name_key = _validate_content(session, workspace_id, request, exclude_id=skill_id)
             skill.name = request.name
             instructions = request.instructions
-        skill.current_revision += 1
-        session.add(
-            UserSkillRevision(
-                skill_id=skill_id,
-                revision=skill.current_revision,
-                instructions=instructions,
-                origin="rollback" if restored_from else "edit",
-                restored_from=restored_from,
-                created_at=datetime.now(UTC),
-            )
+        if not isinstance(instructions, str):
+            raise SkillUnavailableError()
+        return append_revision(
+            session,
+            skill,
+            instructions,
+            "rollback" if restored_from else "edit",
+            restored_from=restored_from,
         )
-        session.flush()
-        return _detail(session, skill)
 
 
 def _pause_pinned_routines(session: Session, skill: UserSkill) -> None:
@@ -296,6 +324,8 @@ def _pause_pinned_routines(session: Session, skill: UserSkill) -> None:
 def set_enabled(workspace_id: int, skill_id: str, enabled: bool) -> SkillDetail:
     with _write() as session:
         skill = _owned(session, workspace_id, skill_id, lock=True)
+        if skill.archived_at is not None:
+            raise SkillConflictError("Restore the archived skill before changing its status.")
         if not enabled:
             _pause_pinned_routines(session, skill)
         skill.enabled = enabled
@@ -305,6 +335,8 @@ def set_enabled(workspace_id: int, skill_id: str, enabled: bool) -> SkillDetail:
 def delete_skill(workspace_id: int, skill_id: str) -> None:
     with _write() as session:
         skill = _owned(session, workspace_id, skill_id, lock=True)
+        if skill.pinned:
+            raise SkillConflictError("Unpin the skill before deleting it.")
         _pause_pinned_routines(session, skill)
         session.delete(skill)
 
@@ -325,7 +357,7 @@ def _pinned(
             )
         )
         if require_enabled:
-            rows = rows.filter(UserSkill.enabled.is_(True))
+            rows = rows.filter(UserSkill.enabled.is_(True), UserSkill.archived_at.is_(None))
         found = {key: SkillContent(name=name, instructions=body) for key, name, body in rows}
     if len(found) != len(pins):
         raise SkillUnavailableError()

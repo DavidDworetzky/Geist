@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 
+from uvicorn.logging import AccessFormatter
+
 from app.logging_redaction import (
     REDACTED,
     SensitiveDataRedactionFilter,
@@ -60,3 +62,27 @@ def test_install_log_redaction_is_idempotent() -> None:
     app_logger = logging.getLogger("app")
     matching = [f for f in app_logger.filters if isinstance(f, SensitiveDataRedactionFilter)]
     assert len(matching) == 1
+
+
+def test_access_log_keeps_uvicorn_fields_without_profile_or_receipt() -> None:
+    receipt = "ac" * 16
+    profile = "fe" * 16
+    path = f"/api/v1/activity/inbox/{receipt}?__geist_profile={profile}&query=private"
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:1000", "GET", path, "1.1", 200),
+        None,
+    )
+    assert SensitiveDataRedactionFilter().filter(record)
+    formatter = AccessFormatter(
+        '%(client_addr)s "%(request_line)s" %(status_code)s', use_colors=False
+    )
+    for rendered in [formatter.format(record), record.getMessage()]:
+        assert "GET /api/v1/activity/inbox/" in rendered
+        assert "200" in rendered
+        assert profile not in rendered and receipt not in rendered
+        assert "private" not in rendered and "?" not in rendered

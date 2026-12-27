@@ -12,7 +12,7 @@ def instructions_client(monkeypatch):
     token = "instruction-test-token-" + "x" * 43
     monkeypatch.setenv("GEIST_OPERATOR_TOKEN", token)
     monkeypatch.delenv("GEIST_OPERATOR_TOKEN_FILE", raising=False)
-    monkeypatch.setattr("app.security.operator.get_default_workspace", lambda: SimpleNamespace(workspace_id=1))
+    monkeypatch.setattr("app.security.operator.get_root_workspace", lambda: SimpleNamespace(workspace_id=1))
     controls = RunControlRegistry()
     saved = []
     controls.start("owned", workspace_id=1, chat_id=7, on_instruction=saved.append)

@@ -155,7 +155,8 @@ def test_procedure_migration_encrypts_legacy_revisions_and_source_urls(encrypted
         assert is_encrypted_text(conn.execute("SELECT access_policy FROM agent_routine").fetchone()[0])
         conn.execute("UPDATE agent_routine SET page_url = ?", (page,))
         conn.execute(
-            "INSERT INTO user_skill VALUES ('skill', ?, 'Report', 'key', 1, 1, CURRENT_TIMESTAMP)",
+            "INSERT INTO user_skill (skill_id,workspace_id,name,name_key,current_revision,enabled,created_at) "
+            "VALUES ('skill', ?, 'Report', 'key', 1, 1, CURRENT_TIMESTAMP)",
             (workspace,),
         )
         for revision in (1, 2):
@@ -228,7 +229,8 @@ def test_legacy_plaintext_rows_read_transparently_and_migrate_in_place(
     second_pass = encrypt_existing_records()
     assert set(second_pass) == {
         "chat_session", "memory_record", "file_uploads", "media_job", "agent_routine",
-        "user_skill", "user_skill_revision", "user_skill_source", "page_version",
+        "user_skill", "user_skill_revision", "user_skill_source", "skill_proposal", "page_version",
+        "agent_profile", "project_preferences", "project_checkpoint", "queued_turn", "channel_pair",
     }
     assert not any(second_pass.values())
 
