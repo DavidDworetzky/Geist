@@ -91,6 +91,10 @@ class Telegram:
                 "POST", f"/bot{token}/{method}", body, {"Content-Type": content_type}
             )
             response = connection.getresponse()
+            if method == "getUpdates" and response.status == 429:
+                raise ConnectionRequestError("Telegram limited update checks.", 429)
+            if method == "getUpdates" and 500 <= response.status < 600:
+                raise ConnectionRequestError("Telegram updates are temporarily unavailable.", 503)
             if response.status != 200:
                 raise ValueError
             raw = response.read(_MAX_REPLY + 1)
@@ -107,7 +111,11 @@ class Telegram:
             KeyError,
             ValueError,
             RecursionError,
-        ):
+        ) as exc:
+            if method == "getUpdates" and isinstance(exc, OSError | http.client.HTTPException):
+                raise ConnectionRequestError(
+                    "Could not reach Telegram to check updates.", 503
+                ) from None
             raise ConnectionRequestError(
                 "Telegram did not confirm the request. Check the dedicated bot and connection.", 502
             ) from None

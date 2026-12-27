@@ -49,7 +49,7 @@ class ConnectionRuntime:
             raise ConnectionRequestError("Connections are shutting down.", 503)
 
     def start_inbound(self, owner: int, pair_id: str) -> None:
-        with self._control, SessionLocal() as db:
+        with self.messaging.operations(owner).state, self._control, SessionLocal() as db:
             self._ready()
             _pair(db, owner, pair_id)
             previous = self._inbound.get(owner)
@@ -66,10 +66,13 @@ class ConnectionRuntime:
                 incoming.stop.set()
 
     def disconnect(self, owner: int) -> None:
-        with self._control:
-            self.stop_inbound(owner)
+        # Exclude start_inbound for this profile without blocking the device
+        # controller on a credential store or an in-flight provider request.
+        with self.messaging.operations(owner).state:
+            with self._control:
+                self.stop_inbound(owner)
+                self._inbound.pop(owner, None)
             self.messaging.disconnect(owner)
-            self._inbound.pop(owner, None)
 
     def start_listener(self, owner: int) -> None:
         with self._control, SessionLocal() as db:

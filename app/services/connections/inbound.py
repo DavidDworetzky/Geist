@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from sqlalchemy.orm import Session
@@ -28,6 +30,26 @@ from app.services.connections.messaging import (
 )
 from app.services.run_usage import RunMeter, save_usage
 from app.services.session_context import _size, control_for
+
+
+_RETRY_CAP_SECONDS = 60
+_RATE_WINDOW_SECONDS = 60
+
+
+class _RetryPollError(ConnectionRequestError):
+    """Only repeat a poll. A committed receipt still forbids repeating inference or delivery."""
+
+
+@contextmanager
+def _retryable_read() -> Iterator[None]:
+    # Unavailable credentials, transport failures and rate limits can defer a batch.
+    # Never apply this rule to a send, which may already have succeeded.
+    try:
+        yield
+    except ConnectionRequestError as error:
+        if error.status not in (429, 503):
+            raise
+        raise _RetryPollError(str(error), error.status) from None
 
 
 def _context(db: Session, pair: ChannelPair, *, appended: str | None = None) -> list[ChatMessage]:
@@ -133,25 +155,37 @@ class Inbound:
         self.error: str | None = None
 
     def _run(self) -> None:
-        try:
-            while not self.stop.is_set():
+        backoff = 1
+        while not self.stop.is_set():
+            try:
                 self.poll_once()
-                self.stop.wait(0.3)
-        except ConnectionRequestError as exc:
-            self.error = str(exc)
-        except Exception:
-            self.error = "Messaging stopped. Check the local model and the connection."
+            except _RetryPollError as exc:
+                delay = _RATE_WINDOW_SECONDS if exc.status == 429 else backoff
+                self.error = f"{exc} Next check in {delay}s."
+                backoff = min(_RETRY_CAP_SECONDS, delay * 2)
+                self.stop.wait(delay)
+                continue
+            except ConnectionRequestError as exc:
+                self.error = str(exc)
+                return
+            except Exception:
+                self.error = "Messaging stopped. Check the local model and the connection."
+                return
+            self.error = None
+            backoff = 1
+            self.stop.wait(0.3)
 
     def poll_once(self) -> None:
         with SessionLocal() as db:
             pair = _pair(db, self.owner, self.pair_id)
-        batch = _read_batch(self.messaging.channel, pair, wait=5, stop=self.stop)
+        with _retryable_read():
+            batch = _read_batch(self.messaging.channel, pair, wait=5, stop=self.stop)
         for message in batch.messages:
             if self.stop.is_set():
                 return
             self.receive(message)
         if not self.stop.is_set():
-            with self.messaging.lock, SessionLocal() as db:
+            with self.messaging.operations(self.owner).state, SessionLocal() as db:
                 pair = _pair(db, self.owner, self.pair_id)
                 # Only a new update resets the provider's inactivity window.
                 if batch.cursor != pair.cursor:
@@ -169,7 +203,7 @@ class Inbound:
             or not max(self.started, now - 300) <= message.sent_at <= now + 15
         ):
             return
-        with self.messaging.lock, SessionLocal() as db:
+        with self.messaging.operations(self.owner).state, SessionLocal() as db:
             pair = _pair(db, self.owner, self.pair_id)
             target = destination(pair)
             if (
@@ -184,11 +218,12 @@ class Inbound:
             recent = db.query(ChannelReceipt).filter_by(pair_id=self.pair_id, direction="in")
             if (
                 recent.filter(
-                    ChannelReceipt.created_at >= datetime.utcnow() - timedelta(minutes=1)
+                    ChannelReceipt.created_at
+                    >= datetime.utcnow() - timedelta(seconds=_RATE_WINDOW_SECONDS)
                 ).count()
                 >= 8
             ):
-                raise ConnectionRequestError("Message limit reached. Resume after one minute.")
+                raise _RetryPollError("Message limit reached.", 429)
             history = _context(db, pair)
             chat_id = pair.chat_id
             reserve(db, pair, receipt, "in")
@@ -206,48 +241,51 @@ class Inbound:
         if self.stop.is_set():
             return
         if not answer:
-            raise ConnectionRequestError("The local model did not return a text reply.")
+            raise _RetryPollError("Skipped a message because the local model returned no text.")
         # Unlocking a credential may block. Reopen the pair, policy and
         # eligible context after that wait and again before dispatch.
         with SessionLocal() as db:
             credential = _pair(db, self.owner, self.pair_id).credential
-        token = read_secret(credential)
-        with self.messaging.lock:
-            if self.stop.is_set():
-                return
-            with SessionLocal() as db:
-                pair = _pair(db, self.owner, self.pair_id)
-                if (
-                    pair.credential != credential
-                    or pair.chat_id != chat_id
-                    or target != destination(pair)
-                    or _context(db, pair) != history
-                ):
-                    raise ConnectionRequestError("The destination or thread changed.")
-            if self.stop.is_set():
-                return
-            chat = update_chat_history(
-                prompt,
-                answer,
-                session_id=chat_id,
-                user_id=self.owner,
-                run_id=receipt,
-                memory_enabled=False,
-                status="completed",
-                require_existing=chat_id is not None,
-            )
-            with SessionLocal() as db:
-                pair = _pair(db, self.owner, self.pair_id)
-                if (
-                    pair.chat_id != chat_id
-                    or pair.credential != credential
-                    or target != destination(pair)
-                ):
-                    raise ConnectionRequestError("The destination or thread changed.")
-                pair.chat_id = chat.chat_session_id
-                if _context(db, pair, appended=receipt) != history:
-                    raise ConnectionRequestError("The paired context changed before delivery.")
-                db.commit()
+        with _retryable_read():
+            token = read_secret(credential)
+        ops = self.messaging.operations(self.owner)
+        with ops.delivery:
+            with ops.state:
+                if self.stop.is_set():
+                    return
+                with SessionLocal() as db:
+                    pair = _pair(db, self.owner, self.pair_id)
+                    if (
+                        pair.credential != credential
+                        or pair.chat_id != chat_id
+                        or target != destination(pair)
+                        or _context(db, pair) != history
+                    ):
+                        raise ConnectionRequestError("The destination or thread changed.")
+                if self.stop.is_set():
+                    return
+                chat = update_chat_history(
+                    prompt,
+                    answer,
+                    session_id=chat_id,
+                    user_id=self.owner,
+                    run_id=receipt,
+                    memory_enabled=False,
+                    status="completed",
+                    require_existing=chat_id is not None,
+                )
+                with SessionLocal() as db:
+                    pair = _pair(db, self.owner, self.pair_id)
+                    if (
+                        pair.chat_id != chat_id
+                        or pair.credential != credential
+                        or target != destination(pair)
+                    ):
+                        raise ConnectionRequestError("The destination or thread changed.")
+                    pair.chat_id = chat.chat_session_id
+                    if _context(db, pair, appended=receipt) != history:
+                        raise ConnectionRequestError("The paired context changed before delivery.")
+                    db.commit()
             if self.stop.is_set():
                 return
             self.messaging.channel.send(

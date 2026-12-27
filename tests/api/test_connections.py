@@ -5,7 +5,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -521,3 +521,135 @@ def test_revocation_during_inference_blocks_persistence_and_send(offline, monkey
     assert not adapter.sent
     with SessionLocal() as db:
         assert db.query(ChatSession).count() == 0
+
+
+def _run_polls(worker, monkeypatch, limit, during_wait=None):
+    """Exercise the real worker loop without sleeping or starting a thread."""
+    waits = []
+
+    def wait(seconds):
+        waits.append((seconds, worker.error))
+        if during_wait:
+            during_wait(len(waits))
+        if len(waits) >= limit:
+            worker.stop.set()
+        return worker.stop.is_set()
+
+    monkeypatch.setattr(worker.stop, "wait", wait)
+    worker._run()
+    return waits
+
+
+def test_rate_limited_update_remains_unreserved_until_the_next_poll(offline, monkeypatch):
+    client, adapter, _ = offline
+    pair_id = _pair(client, adapter)
+    worker = Inbound(client.app.state.connections.messaging, 1, pair_id)
+    with SessionLocal.begin() as db:
+        for index in range(8):
+            db.add(
+                ChannelReceipt(
+                    receipt_id=str(index), pair_id=pair_id, user_id=1, direction="in", status="sent"
+                )
+            )
+    update = Message("91", DIRECT, worker.started, "Next question")
+    monkeypatch.setattr(adapter, "poll", lambda *args, **kwargs: Batch(3, (update,)))
+    monkeypatch.setattr("app.services.connections.inbound._reply", lambda *_: "Response")
+
+    def expire_window(count):
+        if count == 1:
+            with SessionLocal.begin() as db:
+                assert db.get(ChannelPair, pair_id).cursor == 2
+                assert db.query(ChannelReceipt).count() == 8
+                db.query(ChannelReceipt).update(
+                    {"created_at": datetime.utcnow() - timedelta(minutes=2)}
+                )
+
+    waits = _run_polls(worker, monkeypatch, 2, expire_window)
+    assert [delay for delay, _ in waits] == [60, 0.3]
+    assert waits[0][1] and worker.error is None
+    assert adapter.sent == [(DIRECT, "Response", False)]
+    with SessionLocal() as db:
+        assert db.get(ChannelPair, pair_id).cursor == 3
+        assert db.query(ChannelReceipt).count() == 9
+
+
+def test_temporary_store_failure_backs_off_until_recovered_then_resets(offline, monkeypatch):
+    client, adapter, vault = offline
+    worker = Inbound(client.app.state.connections.messaging, 1, _pair(client, adapter))
+    adapter.updates = []
+    reference, value = vault.popitem()
+
+    def toggle_store(count):
+        if count in (8, 10):
+            vault[reference] = value
+        elif count == 9:
+            vault.clear()
+
+    waits = _run_polls(worker, monkeypatch, 11, toggle_store)
+    assert [delay for delay, _ in waits] == [1, 2, 4, 8, 16, 32, 60, 60, 0.3, 1, 0.3]
+    assert all(error and FAKE not in error for _, error in waits[:8])
+    assert waits[8][1] is None and waits[9][1] and worker.error is None
+
+
+@pytest.mark.parametrize("cause", ["empty", "locked"])
+def test_poll_resumes_without_rerunning_reserved_inference(offline, monkeypatch, cause):
+    client, adapter, vault = offline
+    worker = Inbound(client.app.state.connections.messaging, 1, _pair(client, adapter))
+    adapter.updates = [Message(str(i), DIRECT, worker.started, str(i)) for i in (51, 52)]
+    model_calls = []
+    saved = dict(vault)
+
+    def reply(owner, receipt, messages, stop):
+        model_calls.append(messages[-1].content)
+        if len(model_calls) == 1:
+            if cause == "locked":
+                vault.clear()
+                return "Unsent reply"
+            return ""
+        return "Next reply"
+
+    monkeypatch.setattr("app.services.connections.inbound._reply", reply)
+    waits = _run_polls(worker, monkeypatch, 2, lambda _: vault.update(saved))
+    assert [delay for delay, _ in waits] == [1, 0.3]
+    assert worker.error is None and model_calls == ["51", "52"]
+    assert adapter.sent == [(DIRECT, "Next reply", False)]
+    with SessionLocal() as db:
+        assert sorted(row.status for row in db.query(ChannelReceipt)) == ["sent", "unknown"]
+        assert len(json.loads(db.query(ChatSession).one().chat_history)) == 1
+
+
+@pytest.mark.parametrize("action", ["stop", "revoke"])
+def test_retry_wait_obeys_stop_and_rechecks_pairing(offline, monkeypatch, action):
+    client, adapter, vault = offline
+    worker = Inbound(client.app.state.connections.messaging, 1, _pair(client, adapter))
+    adapter.polled.clear()
+    reference, value = vault.popitem()
+
+    def interrupt(count):
+        vault[reference] = value
+        if action == "stop":
+            worker.stop.set()
+        else:
+            worker.messaging.disconnect(1)
+
+    waits = _run_polls(worker, monkeypatch, 3, interrupt)
+    assert len(waits) == 1 and not adapter.polled.is_set()
+    if action == "revoke":
+        assert "destination" in worker.error
+
+
+def test_uncertain_send_is_terminal_even_with_status_503(offline, monkeypatch):
+    client, adapter, _ = offline
+    worker = Inbound(client.app.state.connections.messaging, 1, _pair(client, adapter))
+    adapter.updates = [Message("77", DIRECT, worker.started, "Message")]
+    monkeypatch.setattr("app.services.connections.inbound._reply", lambda *_: "Response")
+
+    def uncertain(*args, **kwargs):
+        adapter.sent.append(True)
+        raise ConnectionRequestError("Uncertain delivery.", 503)
+
+    monkeypatch.setattr(adapter, "send", uncertain)
+    assert _run_polls(worker, monkeypatch, 2) == []
+    assert adapter.sent == [True] and worker.error == "Uncertain delivery."
+    with SessionLocal() as db:
+        assert db.query(ChannelReceipt).one().status == "unknown"

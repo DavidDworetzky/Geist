@@ -3,6 +3,8 @@
 import hmac
 import http.client
 import json
+import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -21,6 +23,7 @@ from app.models.database.database import SessionLocal
 from app.services import provider_credentials
 from app.services.connections.base import ConnectionRequestError
 from app.services.connections.events import MAX_BYTES, accept_event
+from app.services.connections.listener import EventListener
 from app.services.routine_access import RoutineExecutionError, check_routine_access
 from app.services.routine_scheduler import RoutineScheduler
 
@@ -144,6 +147,63 @@ def test_signed_loopback_event_pins_routine_and_runs_once(fixture):
     assert not vault and not client.get(ROOT + "/status").json()["listening"]
     with pytest.raises(ConnectionRequestError):
         accept_event(1, source["id"], *signed(source))
+
+
+def test_stop_between_accept_and_dispatch_closes_both_sockets(monkeypatch):
+    listener = EventListener(1, lambda: None)
+    accepted, release = threading.Event(), threading.Event()
+    requests, handled = [], []
+    dispatch = listener.process_request
+
+    def pause(request, address):
+        requests.append(request)
+        accepted.set()
+        release.wait(8)
+        dispatch(request, address)
+
+    monkeypatch.setattr(listener, "process_request", pause)
+    monkeypatch.setattr(listener, "finish_request", lambda *args: handled.append(True))
+    listener.start()
+    try:
+        with socket.create_connection(listener.server_address, timeout=2):
+            assert accepted.wait(3)
+            listener.stop()
+            assert listener.fileno() == -1
+            assert requests[0].fileno() == -1
+    finally:
+        release.set()
+        listener.stop()
+        listener.worker.join(timeout=3)
+    assert not listener.worker.is_alive()
+    assert not handled
+
+
+def test_stop_releases_port_while_credential_lookup_is_blocked(fixture, monkeypatch):
+    client, source, _, vault = fixture
+    assert client.post(ROOT + "/events/start").status_code == 204
+    listener = client.app.state.connections._listeners[1]
+    entered, release = threading.Event(), threading.Event()
+
+    def unlock(reference):
+        entered.set()
+        release.wait(8)
+        return vault[reference]
+
+    monkeypatch.setattr("app.services.connections.events.read_secret", unlock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        response = pool.submit(send, listener.server_port, source)
+        try:
+            assert entered.wait(3)
+            assert client.post(ROOT + "/events/stop").status_code == 204
+            assert listener.worker.is_alive()
+            assert listener.fileno() == -1
+            assert isinstance(response.exception(timeout=2), ConnectionError)
+        finally:
+            release.set()
+            listener.worker.join(timeout=3)
+    assert not listener.worker.is_alive()
+    with SessionLocal() as db:
+        assert db.query(RoutineEvent).count() == 0
 
 
 def test_stop_while_unlocking_a_source_prevents_late_enqueue(fixture, monkeypatch):

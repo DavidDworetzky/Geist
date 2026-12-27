@@ -7,7 +7,7 @@ import hmac
 import json
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from secrets import token_bytes, token_hex, token_urlsafe
 
 from sqlalchemy.exc import IntegrityError
@@ -149,21 +149,50 @@ def _read_batch(
     return channel.poll(token, cursor, wait=wait)
 
 
+@dataclass
+class _PairOperations:
+    # Mutations and dispatch are distinct. Disconnect can revoke queued sends
+    # even while the provider is handling an already dispatched request.
+    state: threading.RLock = field(default_factory=threading.RLock)
+    delivery: threading.Lock = field(default_factory=threading.Lock)
+    pending: str | None = None
+
+
 class Messaging:
     def __init__(self, channel: Channel) -> None:
         self.channel = channel
-        self.lock = threading.RLock()
+        self._owners: dict[int, _PairOperations] = {}
+        self._guard = threading.Lock()
         self._preview_key = token_bytes(32)
 
+    def operations(self, owner: int) -> _PairOperations:
+        # Only trusted profile IDs enter this registry, bounded by the profile cap.
+        with self._guard:
+            if owner not in self._owners:
+                self._owners[owner] = _PairOperations()
+            return self._owners[owner]
+
     def begin(self, owner: int, token: str) -> dict:
-        with self.lock, SessionLocal() as db:
+        ops = self.operations(owner)
+        pair_id = token_hex(16)
+        with ops.state, SessionLocal() as db:
             require_messaging(db, owner)
-            if db.query(ChannelPair).filter_by(user_id=owner).first():
+            if ops.pending or db.query(ChannelPair).filter_by(user_id=owner).first():
                 raise ConnectionRequestError("Disconnect the current bot first.")
+            ops.pending = pair_id
+        try:
             bot = self.channel.identify(token)
-            pair_id, challenge = token_hex(16), f"/pair {token_urlsafe(18)}"
-            expires_at = int(time.time()) + PAIR_SECONDS
-            with new_secret(token) as reference:
+            with ops.state:
+                if ops.pending != pair_id:
+                    raise ConnectionRequestError("Pairing cancelled.", 403)
+            with new_secret(token) as reference, ops.state, SessionLocal() as db:
+                # Both provider lookup and secret storage can block. Disconnect
+                # invalidates this attempt, even if another one has since begun.
+                if ops.pending != pair_id:
+                    raise ConnectionRequestError("Pairing cancelled.", 403)
+                require_messaging(db, owner)
+                challenge = f"/pair {token_urlsafe(18)}"
+                expires_at = int(time.time()) + PAIR_SECONDS
                 db.add(
                     ChannelPair(
                         pair_id=pair_id,
@@ -181,6 +210,10 @@ class Messaging:
                 except IntegrityError:
                     raise ConnectionRequestError("This dedicated bot is already in use.") from None
             return {"id": pair_id, "command": challenge, "expires_at": expires_at}
+        finally:
+            with ops.state:
+                if ops.pending == pair_id:
+                    ops.pending = None
 
     def check(self, owner: int, pair_id: str) -> None:
         with SessionLocal() as db:
@@ -188,7 +221,7 @@ class Messaging:
             if pair.destination:
                 return
         batch = _read_batch(self.channel, pair, wait=0)
-        with self.lock, SessionLocal() as db:
+        with self.operations(owner).state, SessionLocal() as db:
             pair = _pair(db, owner, pair_id, paired=False)
             if pair.destination:
                 return
@@ -207,7 +240,7 @@ class Messaging:
             db.commit()
 
     def confirm(self, owner: int, pair_id: str, recipient: str, thread: int | None) -> None:
-        with self.lock, SessionLocal() as db:
+        with self.operations(owner).state, SessionLocal() as db:
             pair = _pair(db, owner, pair_id, paired=False)
             if not pair.destination or destination(pair) != Destination(recipient, thread):
                 raise ConnectionRequestError(
@@ -217,7 +250,9 @@ class Messaging:
             db.commit()
 
     def disconnect(self, owner: int) -> None:
-        with self.lock, SessionLocal() as db:
+        ops = self.operations(owner)
+        with ops.state, SessionLocal() as db:
+            ops.pending = None
             pair = db.query(ChannelPair).filter_by(user_id=owner).first()
             if not pair:
                 return
@@ -267,8 +302,9 @@ class Messaging:
         # Don't block disconnect while waiting for the credential store. The
         # approved text, destination, expiry and privacy must still match.
         token = read_secret(credential)
-        with self.lock:
-            with SessionLocal() as db:
+        ops = self.operations(owner)
+        with ops.delivery:
+            with ops.state, SessionLocal() as db:
                 pair, run_id, text = reviewed(db)
                 if pair.credential != credential:
                     raise ConnectionRequestError("The messaging connection changed.", 403)

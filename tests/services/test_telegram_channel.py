@@ -110,3 +110,33 @@ def test_no_redirect_no_retry_and_no_reflected_token(adapter):
     with pytest.raises(ConnectionRequestError):
         channel.identify(TOKEN + "/evil")
     assert len(fixture.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"), [(429, 429), (500, 503), (503, 503), (401, 502), (409, 502)]
+)
+def test_only_transient_update_reads_allow_retry(adapter, status, expected):
+    channel, fixture = adapter
+    fixture.status = status
+    with pytest.raises(ConnectionRequestError) as failure:
+        channel.poll(TOKEN, None, wait=5)
+    assert failure.value.status == expected
+    assert fixture.closed and len(fixture.requests) == 1
+    with pytest.raises(ConnectionRequestError) as send:
+        channel.send(TOKEN, Destination("42"), "hello", attachment=False)
+    assert send.value.status == 502 and len(fixture.requests) == 2
+
+
+def test_update_read_timeout_is_recoverable_but_send_is_uncertain(adapter, monkeypatch):
+    channel, fixture = adapter
+
+    def timeout():
+        raise TimeoutError("synthetic detail")
+
+    monkeypatch.setattr(fixture, "getresponse", timeout)
+    with pytest.raises(ConnectionRequestError) as failure:
+        channel.poll(TOKEN, None, wait=5)
+    assert failure.value.status == 503 and "synthetic" not in str(failure.value)
+    with pytest.raises(ConnectionRequestError) as send:
+        channel.send(TOKEN, Destination("42"), "hello", attachment=False)
+    assert send.value.status == 502 and len(fixture.requests) == 2

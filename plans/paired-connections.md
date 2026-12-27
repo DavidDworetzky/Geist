@@ -45,14 +45,21 @@ that pair and their matching questions. Session exclusions apply to the full
 transcript before filtering for paired replies. Respect the smaller of the
 session budget and the channel limit. Omit local follow-ups and summaries, and
 stop for any unresolved interruption. Recheck the thread after inference and
-before sending. Eight requests per minute are allowed.
+before sending. Eight requests per minute are allowed. Rate limits pause
+polling for one minute. A temporary credential or network failure backs
+off from one second to one minute. An empty reply skips that reserved
+message. The worker then continues polling. A change to the approved
+destination, privacy or context stops the worker for operator review.
 
 A unique reservation commits before inference or delivery. Retries and
 replays cannot duplicate a chat turn or a network send. If Telegram accepted
 a request but its response was lost, the receipt remains uncertain. Check the
 private conversation manually. Geist will never automatically repeat that
 attempt. Recheck privacy and pairing after credential unlock for every poll
-or send. Revocation blocks later work but cannot recall a message already sent.
+or send. Each profile serializes its own deliveries. A slow provider cannot
+hold up another profile or prevent disconnect. Disconnect cancels pending
+pairing and blocks queued deliveries. It cannot recall a request already
+handed to the provider.
 
 ## Signed local fixture
 
@@ -95,7 +102,8 @@ links the receipt to one run transactionally, preserving all scheduled slots.
 It rechecks the routine's prompt, tool grants, recipients, skill version,
 accounts and source binding before dispatch. Changing those settings requires
 a new authorization. Pending events expire after 15 minutes. Stopping the
-listener closes ingress. An in-flight request must pass a freshness, stop and
+listener closes the port and interrupts the current socket immediately.
+An in-flight request must pass a freshness, stop and
 source check after credential unlock before it can enter the queue. Revoking
 a source also prevents further dispatch of its queued work.
 
@@ -103,7 +111,8 @@ a source also prevents further dispatch of its queued work.
 
 Exercise the API, real ephemeral loopback socket, duplicate races, restart
 behavior, profile isolation and provider contract with
-`tests/api/test_connections.py`, `tests/api/test_event_listener.py` and
+`tests/api/test_connections.py`, `tests/api/test_messaging_isolation.py`,
+`tests/api/test_event_listener.py` and
 `tests/services/test_telegram_channel.py`. Run the client
 `ConnectionsPanel` suite for explicit pairing, approval, revocation and
 one-time signing key handling. The tests use synthetic secrets and adapters.

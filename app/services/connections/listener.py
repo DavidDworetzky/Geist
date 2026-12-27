@@ -75,24 +75,37 @@ class EventListener(HTTPServer):
     def __init__(self, owner: int, wake: Callable[[], None]) -> None:
         self.owner, self.wake = owner, wake
         self.stopped = threading.Event()
+        self._sockets = threading.Lock()
         self._active: socket.socket | None = None
         self.worker = threading.Thread(target=self._serve, daemon=True, name="geist-events")
         super().__init__(("127.0.0.1", 0), _Handler)
+        # Bound both handle_request's poll and accept under the socket lock.
+        self.socket.settimeout(0.2)
 
     def _serve(self) -> None:
         with self:
             while not self.stopped.is_set():
-                self.handle_request()
+                try:
+                    self.handle_request()
+                except (OSError, ValueError):
+                    # A concurrent stop can close the socket during selection.
+                    if not self.stopped.is_set():
+                        raise
 
     def start(self) -> None:
-        self.timeout = 0.2
         self.worker.start()
 
     def stop(self) -> None:
         self.stopped.set()
-        if request := self._active:
-            self._expire(request)
-        self.worker.join(timeout=2.5)
+        # A handler may still be waiting on the database or a credential unlock.
+        # Release the port and interrupt its peer without waiting for that work.
+        with self._sockets:
+            self.server_close()
+            if request := self._active:
+                self._expire(request)
+                request.close()
+        if self.worker.is_alive() and self.worker is not threading.current_thread():
+            self.worker.join(timeout=0.3)
 
     @staticmethod
     def _expire(request: socket.socket) -> None:
@@ -100,20 +113,31 @@ class EventListener(HTTPServer):
             request.shutdown(socket.SHUT_RDWR)
 
     def process_request(self, request, client_address) -> None:
+        if self.stopped.is_set():
+            self.shutdown_request(request)
+            return
         # Bound total time even for senders which trickle one byte per timeout.
-        self._active = request
         deadline = threading.Timer(3.0, self._expire, (request,))
         deadline.start()
         try:
             super().process_request(request, client_address)
         finally:
             deadline.cancel()
-            self._active = None
 
     def get_request(self):
-        conn, addr = super().get_request()
-        conn.settimeout(2.0)
-        return conn, addr
+        with self._sockets:
+            if self.stopped.is_set():
+                raise OSError("The event listener has stopped.")
+            conn, addr = super().get_request()
+            conn.settimeout(2.0)
+            self._active = conn
+            return conn, addr
+
+    def close_request(self, request: socket.socket | tuple[bytes, socket.socket]) -> None:
+        with self._sockets:
+            super().close_request(request)
+            if self._active is request:
+                self._active = None
 
     def handle_error(self, request, client_address):
         # A malformed or disconnected sender cannot break the listener.
