@@ -249,6 +249,7 @@ class LlamaServerManager:
         self,
         *,
         environment: Mapping[str, str] | None = None,
+        private_output: bool = False,
         process_factory: ProcessFactory = subprocess.Popen,
         health_probe: HealthProbe | None = None,
         port_factory: Callable[[], int] = _free_loopback_port,
@@ -256,6 +257,7 @@ class LlamaServerManager:
     ) -> None:
         uses_process_environment = environment is None
         self.environment = environment if environment is not None else os.environ
+        self.private_output = private_output
         self._process_factory = process_factory
         self._health_probe = health_probe or self._default_health_probe
         self._port_factory = port_factory
@@ -597,7 +599,7 @@ class LlamaServerManager:
                 args.extend(["--device", ",".join(candidate.runtime_device_ids)])
         popen_options: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.PIPE,
+            "stdout": subprocess.DEVNULL if self.private_output else subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "text": True,
             "encoding": "utf-8",

@@ -80,6 +80,8 @@ class AgentFactory:
                     f"{model} is server-backed. Create an online agent with the "
                     f"'{spec.provider}' provider or an OpenAI-compatible endpoint."
                 )
+            if spec.backend == "llama_server":
+                return "llama_server"
             if sys.platform in {"win32", "linux"}:
                 return "llama_server"
             if sys.platform == "darwin" and platform.machine().lower() in {
@@ -225,6 +227,16 @@ class AgentFactory:
         """Create an OnlineAgent instance."""
         try:
             from agents.online_agent import OnlineAgent
+
+            if endpoint and endpoint.startswith("geist-paired://"):
+                from app.inference_client import create_paired_agent
+
+                return create_paired_agent(
+                    endpoint.removeprefix("geist-paired://"),
+                    agent_context,
+                    model,
+                    kwargs.get("generation_config"),
+                )
 
             if not model:
                 model = "gpt-4"

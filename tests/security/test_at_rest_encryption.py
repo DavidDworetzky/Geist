@@ -175,6 +175,11 @@ def test_legacy_plaintext_rows_read_transparently_and_migrate_in_place(
             (legacy_history, workspace_id),
         )
         legacy_id = cursor.lastrowid
+        conn.execute(
+            "INSERT INTO media_job (id,user_id,model,status,request_key,request_hash,created,recipe) "
+            "VALUES ('legacy',?,'wan-1.3b','failed','key','hash',CURRENT_TIMESTAMP,?)",
+            (workspace_id, '{"prompt":"legacy prompt"}'),
+        )
         conn.commit()
 
     # Legacy plaintext row reads without error even while encryption is active.
@@ -184,8 +189,12 @@ def test_legacy_plaintext_rows_read_transparently_and_migrate_in_place(
     # Running migration encrypts legacy rows idempotently.
     first_pass = encrypt_existing_records()
     assert first_pass["chat_session"] >= 1
+    assert first_pass["media_job"] == 1
+    with sqlite3.connect(db_path) as conn:
+        stored = conn.execute("SELECT recipe FROM media_job WHERE id = 'legacy'").fetchone()[0]
+        assert is_encrypted_text(stored) and "legacy prompt" not in stored
     second_pass = encrypt_existing_records()
-    assert second_pass == {"chat_session": 0, "memory_record": 0, "file_uploads": 0}
+    assert second_pass == {"chat_session": 0, "memory_record": 0, "file_uploads": 0, "media_job": 0}
 
     with sqlite3.connect(db_path) as conn:
         raw_after = conn.execute(
@@ -195,3 +204,29 @@ def test_legacy_plaintext_rows_read_transparently_and_migrate_in_place(
     assert is_encrypted_text(raw_after)
     assert "legacy prompt" not in raw_after
     assert get_chat_history(int(legacy_id))[0]["user"] == "legacy prompt"
+
+
+def test_recall_decrypts_only_eligible_chats_and_rechecks_the_key(encrypted_sqlite_db):
+    from app.schemas.conversation_search import RecallParams
+    from app.services.conversation_search import resolve_recall_source, search_for_recall
+
+    workspace_id, db_path, _ = encrypted_sqlite_db
+    source = update_chat_history("secret evidence", None, user_id=workspace_id)
+    hidden = update_chat_history("hidden", None, user_id=workspace_id, memory_enabled=False)
+    chat_id = int(source.chat_session_id)
+    with sqlite3.connect(db_path) as conn:
+        raw = conn.execute(
+            "SELECT chat_history FROM chat_session WHERE chat_session_id = ?",
+            (hidden.chat_session_id,),
+        ).fetchone()[0]
+        assert is_encrypted_text(raw)
+        conn.execute(
+            "UPDATE chat_session SET chat_history = ? WHERE chat_session_id = ?",
+            (raw[:-4] + ("AAAA" if not raw.endswith("AAAA") else "BBBB"), hidden.chat_session_id),
+        )
+    [hit] = search_for_recall(workspace_id, chat_id, RecallParams(query="evidence")).matches
+    assert hit.snippet == "secret evidence"
+    assert resolve_recall_source(workspace_id, chat_id, chat_id, hit.source_id)
+    reset_storage_key_cache()
+    with pytest.raises(DecryptionError):
+        resolve_recall_source(workspace_id, chat_id, chat_id, hit.source_id)

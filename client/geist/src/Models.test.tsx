@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import Models from './Models';
 
 
@@ -65,7 +65,46 @@ const mlxArtifact = {
   requires_auth: true,
 };
 
+const voiceArtifact = {
+  id: 'qwen3-tts-0.6b-customvoice-mlx-6bit',
+  model_id: 'Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice',
+  display_name: 'Qwen3 TTS 0.6B CustomVoice (MLX 6-bit)',
+  format: 'snapshot',
+  backend: 'mlx_audio',
+  runtime: 'mlx_audio',
+  modality: 'tts',
+  quantization: '6-bit',
+  status: 'not_installed',
+  bytes_downloaded: 0,
+  total_bytes: 1830000000,
+  progress_unit: 'files',
+  progress_completed: 0,
+  progress_total: null,
+  source: 'curated',
+  supported: true,
+  runtime_ready: false,
+  runtime_detail: 'The optional MLX Audio runtime is not installed.',
+  sample_rate: 24000,
+  default_voice: 'Aiden',
+  license: 'Apache-2.0',
+  license_url: 'https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice',
+};
+
 let availableArtifacts: any[] = [artifact];
+
+it('blocks voice downloads while a language model is downloading', async () => {
+  availableArtifacts = [{ ...artifact, status: 'downloading' }, voiceArtifact];
+  render(<Models />);
+  const voices = await screen.findByRole('region', { name: 'Voice models' });
+  expect(within(voices).getByRole('button', { name: 'Download' })).toBeDisabled();
+});
+
+it('does not offer another cancellation while a voice download is cancelling', async () => {
+  availableArtifacts = [{ ...voiceArtifact, status: 'cancelling' }];
+  render(<Models />);
+  const voices = await screen.findByRole('region', { name: 'Voice models' });
+  expect(await within(voices).findByRole('button', { name: 'Cancelling…' })).toBeDisabled();
+});
 
 beforeEach(() => {
   mockUpdateSettings.mockClear();
@@ -87,6 +126,30 @@ beforeEach(() => {
     }
     return Promise.resolve({ ok: true, json: async () => ({ artifacts: [artifact] }) });
   }) as jest.Mock;
+});
+
+it('edits video defaults under Local without switching the chat model', async () => {
+  const original = global.fetch;
+  global.fetch = jest.fn((url, options) => url === '/api/v1/media/models'
+    ? Promise.resolve({ ok: true, json: async () => [
+      { kind: 'video', title: 'Wan', id: 'wan-1.3b', components: [], installed: true, supported: true },
+      { kind: 'image', title: 'Klein', id: 'flux-klein-4b', components: [], installed: true, supported: true },
+    ] } as Response)
+    : original(url, options));
+  render(<Models />);
+  expect(await screen.findByRole('region', { name: 'Image models' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Video' }));
+  expect(screen.queryByRole('region', { name: 'Image models' })).toBeNull();
+  expect(screen.getByRole('region', { name: 'Video models' })).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Manage video LoRAs' })).toBeVisible();
+  expect(mockUpdateSettings).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText('Default video model'), { target: { value: 'wan-1.3b' } });
+  await screen.findByText('Video default saved.');
+  expect(mockUpdateSettings).toHaveBeenCalledWith({ video_model: 'wan-1.3b' });
+  fireEvent.click(screen.getByRole('tab', { name: 'Online' }));
+  expect(screen.queryByText('Manage video LoRAs')).toBeNull();
+  expect(screen.getByRole('checkbox', { name: /Use the online image API/ })).toBeVisible();
+  expect(mockUpdateSettings).toHaveBeenCalledTimes(1);
 });
 
 it('separates local models from online models', async () => {
@@ -325,6 +388,23 @@ it('installs from the Models page without changing the active model', async () =
   ));
   expect(mockUpdateSettings).not.toHaveBeenCalled();
   await waitFor(() => expect(download).not.toBeDisabled());
+});
+
+it('shows and downloads the curated voice model without changing the chat model', async () => {
+  availableArtifacts = [artifact, voiceArtifact];
+  render(<Models />);
+
+  const voicePanel = await screen.findByRole('region', { name: 'Voice models' });
+  expect(within(voicePanel).getByText(voiceArtifact.display_name)).toBeInTheDocument();
+  expect(within(voicePanel).getByText('Aiden · 24000 Hz')).toBeInTheDocument();
+
+  fireEvent.click(within(voicePanel).getByRole('button', { name: 'Download' }));
+
+  await waitFor(() => expect(global.fetch).toHaveBeenCalledWith(
+    '/api/v1/models/local/artifacts/qwen3-tts-0.6b-customvoice-mlx-6bit/download',
+    { method: 'POST' },
+  ));
+  expect(mockUpdateSettings).not.toHaveBeenCalled();
 });
 
 it('imports a local GGUF through the managed API', async () => {

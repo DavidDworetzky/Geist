@@ -135,7 +135,10 @@ def test_sqlite_persists_core_database_models(sqlite_database):
 
     chat_session = update_chat_history("hello", "hi", session_id=77)
     assert chat_session.chat_session_id == 77
-    assert get_chat_history(77)[0] == {"user": "hello", "ai": "hi"}
+    turn = get_chat_history(77)[0]
+    assert turn["user"] == "hello" and turn["ai"] == "hi"
+    assert len(turn["turn_id"]) == 32
+    assert datetime.datetime.fromisoformat(turn["timestamp"]).tzinfo == datetime.UTC
 
     created_file = create_file_upload(
         FileUploadModel(

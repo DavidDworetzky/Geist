@@ -1,3 +1,4 @@
+import InferenceServers from './InferenceServers';
 import React, { useMemo } from 'react';
 import SettingsSelect from './SettingsSelect';
 import { useAvailableModels } from '../Hooks/useAvailableModels';
@@ -151,6 +152,7 @@ const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
           />
         </>
       )}
+      <InferenceServers />
     </section>
   );
 };

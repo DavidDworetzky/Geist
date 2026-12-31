@@ -15,6 +15,10 @@ from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
 from agents.models.tool_calling import ToolContext
+from app.models.database.mcp_security_policy import (
+    get_or_create_mcp_security_policy,
+    policy_enforces_full_inspection,
+)
 from app.models.database.mcp_server import (
     McpServerModel,
     create_mcp_server,
@@ -23,11 +27,15 @@ from app.models.database.mcp_server import (
     list_mcp_servers,
     update_mcp_server,
 )
+from app.models.proton_bridge import ProtonBridgeRequest
 from app.security.operator import (
     OperatorCapability,
     OperatorPrincipal,
     require_operator_capability,
 )
+from app.services import proton_bridge
+from app.services.email_credentials import EmailCredentialError
+from app.services.email_mcp import EmailError
 from app.services.mcp_client import McpError
 from app.services.mcp_tool_source import (
     config_from_model,
@@ -82,7 +90,7 @@ _EMAIL_CONNECTOR_PROFILES = (
         "authentication": "Bridge-issued local IMAP/SMTP credentials",
         "requirements": [
             "Proton Mail Bridge installed, running, and signed in",
-            "A separately installed, operator-vetted IMAP/SMTP MCP server",
+            "Geist running natively alongside Bridge; bundled email MCP included",
         ],
     },
 )
@@ -197,6 +205,7 @@ class McpServerResponse(BaseModel):
     create_date: Any
     update_date: Any
     oauth_configured: bool = False
+    managed_email: dict | None = None
 
 
 class McpToolInfo(BaseModel):
@@ -222,16 +231,29 @@ class EmailConnectorCreate(McpServerCreate):
     connector_kind: EmailConnectorKind
 
 
-def _validate_email_policy(values: dict[str, Any]) -> None:
-    if values.get("connector_kind") != "custom" and values.get("enabled"):
+def _validate_email_policy(values: dict[str, Any], user_id: int) -> None:
+    if (
+        values.get("connector_kind") != "custom"
+        and values.get("enabled")
+        and not policy_enforces_full_inspection(get_or_create_mcp_security_policy(user_id))
+    ):
         raise HTTPException(
             status_code=409,
-            detail="Email connectors cannot be enabled until MCP security inspection is configured",
+            detail=(
+                "Email connectors cannot be enabled until full MCP security inspection "
+                "(metadata, outbound arguments, and inbound results) is enabled"
+            ),
         )
 
 
 def _response(server: McpServerModel) -> McpServerResponse:
     values = dict(server.__dict__)
+    if values.get("managed_email"):
+        values["managed_email"] = {
+            key: value
+            for key, value in values["managed_email"].items()
+            if key not in {"credential_id", "ledger_id"}
+        }
     values["env"] = {key: _REDACTED for key in server.env}
     values["headers"] = {key: _REDACTED for key in server.headers}
     return McpServerResponse(**values)
@@ -301,7 +323,7 @@ async def create_server(
                 status_code=409, detail=f"An MCP server named '{request.name}' already exists"
             )
         values = request.model_dump()
-        _validate_email_policy(values)
+        _validate_email_policy(values, operator.workspace_id)
         values["security_required"] = request.connector_kind != "custom"
         server = create_mcp_server(operator.workspace_id, values)
         _invalidate()
@@ -333,6 +355,14 @@ async def update_server(
     try:
         existing = _owned_server_or_404(mcp_server_id, operator.workspace_id)
         updates = request.model_dump(exclude_unset=True)
+        if existing.managed_email and set(updates) - {
+            "name",
+            "enabled",
+            "account_label",
+            "recipient_allowlist",
+            "max_writes_per_hour",
+        }:
+            raise HTTPException(409, "Use Proton Bridge setup to change this managed connection")
         if existing.oauth_configured and (
             any(
                 key in updates and updates[key] != getattr(existing, key)
@@ -351,7 +381,8 @@ async def update_server(
             {
                 "connector_kind": existing.connector_kind,
                 "enabled": updates.get("enabled", existing.enabled),
-            }
+            },
+            operator.workspace_id,
         )
 
         merged_transport = updates.get("transport", existing.transport)
@@ -427,6 +458,19 @@ async def delete_server(
         if not delete_mcp_server(mcp_server_id, workspace_id=operator.workspace_id):
             raise HTTPException(status_code=404, detail="MCP server not found")
         _invalidate(mcp_server_id)
+        if server.managed_email:
+            from app.services.email_credentials import credentials
+
+            try:
+                await run_in_threadpool(
+                    credentials, server.managed_email["credential_id"], delete=True
+                )
+            except EmailCredentialError as error:
+                logger.warning(
+                    "Deleted MCP server %s, but could not remove its OS credential: %s",
+                    mcp_server_id,
+                    error,
+                )
     except HTTPException:
         raise
     except Exception as e:
@@ -442,11 +486,13 @@ async def test_server(
     """Connect to the server and list its tools without enabling it."""
     server = _owned_server_or_404(mcp_server_id, operator.workspace_id)
     try:
+        if server.managed_email:
+            await run_in_threadpool(proton_bridge.test_saved_connection, server)
         tools = await run_in_threadpool(
             get_mcp_manager().list_tools,
             config_from_model(server),
         )
-    except McpError as error:
+    except (McpError, EmailError, EmailCredentialError) as error:
         return McpServerTestResponse(ok=False, error=str(error))
     except Exception as e:
         logger.error(f"Unexpected error testing MCP server {mcp_server_id}: {e}")
@@ -485,3 +531,78 @@ async def list_mounted_tools(
     except Exception as e:
         logger.error(f"Error listing mounted MCP tools: {e}")
         raise HTTPException(status_code=500, detail="Internal server error") from e
+
+
+def _require_local_bridge(operator: OperatorPrincipal) -> None:
+    if not operator.is_local_operator:
+        raise HTTPException(403, "Proton Bridge setup requires a local operator")
+
+
+@router.post("/proton-bridge/test")
+async def test_proton_bridge(
+    request: ProtonBridgeRequest, operator: OperatorPrincipal = Depends(_require_tools_operator)
+):
+    _require_local_bridge(operator)
+    try:
+        settings = await run_in_threadpool(proton_bridge.connection_settings, request)
+        await run_in_threadpool(proton_bridge.test_connection, settings)
+    except (EmailError, EmailCredentialError) as error:
+        raise HTTPException(400, str(error)) from error
+    return {"ok": True}
+
+
+@router.post("/proton-bridge/{mcp_server_id}/test")
+async def test_saved_proton_bridge(
+    mcp_server_id: int,
+    request: ProtonBridgeRequest,
+    operator: OperatorPrincipal = Depends(_require_tools_operator),
+):
+    _require_local_bridge(operator)
+    existing = _owned_server_or_404(mcp_server_id, operator.workspace_id)
+    if existing.connector_kind != "proton":
+        raise HTTPException(409, "Only Proton connections can use Bridge setup")
+    try:
+        settings = await run_in_threadpool(proton_bridge.connection_settings, request, existing)
+        await run_in_threadpool(proton_bridge.test_connection, settings)
+    except (EmailError, EmailCredentialError) as error:
+        raise HTTPException(400, str(error)) from error
+    return {"ok": True}
+
+
+@router.post("/proton-bridge", response_model=McpServerResponse, status_code=201)
+async def create_proton_bridge(
+    request: ProtonBridgeRequest, operator: OperatorPrincipal = Depends(_require_tools_operator)
+):
+    _require_local_bridge(operator)
+    try:
+        server = await run_in_threadpool(
+            proton_bridge.save_connection, request, operator.workspace_id
+        )
+    except (EmailError, EmailCredentialError) as error:
+        raise HTTPException(400, str(error)) from error
+    except IntegrityError as error:
+        raise HTTPException(409, "An MCP server with this name already exists") from error
+    _invalidate()
+    return _response(server)
+
+
+@router.put("/proton-bridge/{mcp_server_id}", response_model=McpServerResponse)
+async def update_proton_bridge(
+    mcp_server_id: int,
+    request: ProtonBridgeRequest,
+    operator: OperatorPrincipal = Depends(_require_tools_operator),
+):
+    _require_local_bridge(operator)
+    existing = _owned_server_or_404(mcp_server_id, operator.workspace_id)
+    if existing.connector_kind != "proton":
+        raise HTTPException(409, "Only Proton connections can use Bridge setup")
+    try:
+        server = await run_in_threadpool(
+            proton_bridge.save_connection, request, operator.workspace_id, existing
+        )
+    except (EmailError, EmailCredentialError) as error:
+        raise HTTPException(400, str(error)) from error
+    except IntegrityError as error:
+        raise HTTPException(409, "An MCP server with this name already exists") from error
+    _invalidate(mcp_server_id)
+    return _response(server)

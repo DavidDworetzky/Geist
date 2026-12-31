@@ -1,3 +1,4 @@
+import { MediaSettings, OnlineImageSetting } from './Media';
 import React, { ChangeEvent, useEffect, useState } from 'react';
 import useAvailableModels, { ModelInfo } from './Hooks/useAvailableModels';
 import useLocalArtifacts, {
@@ -67,9 +68,29 @@ export default function Models(): JSX.Element {
   const [expandedProviders, setExpandedProviders] = useState<Set<string> | null>(null);
   const [activeTab, setActiveTab] = useState<ModelsTab>('local');
 
+  const [category, setCategory] = useState('All');
+  const [generationRevision, setGenerationRevision] = useState(0);
+  const [savingDefault, setSavingDefault] = useState(false);
+  const [defaultMessage, setDefaultMessage] = useState('');
+  const saveDefault = async (key: string, value: string | null) => {
+    setSavingDefault(true);
+    setDefaultMessage('');
+    try {
+      await updateSettings({ [key]: value });
+      setDefaultMessage(key === 'image_model' ? 'Image default saved.' : 'Video default saved.');
+    } catch (err) {
+      setDefaultMessage(err instanceof Error ? err.message : 'Could not save the model default.');
+    } finally {
+      setSavingDefault(false);
+    }
+  };
+
   const onlineProviders = providers.filter(provider => !NON_ONLINE_PROVIDER_IDS.has(provider));
-  const compatibleLocalArtifacts = localArtifacts.filter(artifact => artifact.supported !== false);
-  const installingLocalArtifact = compatibleLocalArtifacts.find(isArtifactInstalling);
+  const compatibleLocalArtifacts = localArtifacts.filter(artifact => artifact.supported !== false
+    && (!artifact.modality || artifact.modality === 'llm'));
+  const voiceArtifacts = localArtifacts.filter(artifact => artifact.supported !== false
+    && (artifact.modality === 'tts' || artifact.modality === 'stt'));
+  const installingLocalArtifact = localArtifacts.find(isArtifactInstalling);
 
   useEffect(() => {
     if (onlineProviders.length === 0 || settingsLoading) return;
@@ -215,6 +236,7 @@ export default function Models(): JSX.Element {
           onClick={() => {
             void refreshLocalArtifacts();
             void refetch();
+            setGenerationRevision(n => n + 1);
           }}
         >
           Refresh
@@ -246,6 +268,7 @@ export default function Models(): JSX.Element {
         </button>
       </div>
 
+      {defaultMessage && <p role="status" className="model-save-status">{defaultMessage}</p>}
       {activeTab === 'local' && (
         <div
           id="local-models-panel"
@@ -253,13 +276,20 @@ export default function Models(): JSX.Element {
           role="tabpanel"
           aria-labelledby="local-models-tab"
         >
+          <div className="model-categories" role="group" aria-label="Local model type">
+            {['All', 'Text', 'Image', 'Video', ...(voiceArtifacts.length ? ['Voice'] : [])].map(type => (
+              <button key={type} type="button" aria-pressed={category === type}
+                onClick={() => setCategory(type)}>{type}</button>
+            ))}
+          </div>
           <section
+            hidden={category !== 'All' && category !== 'Text'}
             className="provider-panel local-model-panel"
-            aria-labelledby="local-model-files-heading"
+            aria-label="Local models"
           >
         <div className="provider-panel-header">
           <div>
-            <h3 id="local-model-files-heading">Local models</h3>
+            <h3 id="local-model-files-heading">Text models</h3>
             <p>Only models compatible with this computer are shown.</p>
           </div>
           {ggufSupported && (
@@ -379,6 +409,120 @@ export default function Models(): JSX.Element {
           )}
         </div>
           </section>
+
+          <MediaSettings
+            defaults={settings ?? undefined}
+            change={saveDefault}
+            disabled={savingDefault || settingsLoading || !settings}
+            filter={category}
+            refreshKey={generationRevision}
+          />
+          {voiceArtifacts.length > 0 && (
+            <section hidden={category !== 'All' && category !== 'Voice'} className="provider-panel local-model-panel" aria-labelledby="voice-model-files-heading">
+              <div className="provider-panel-header">
+                <div>
+                  <h3 id="voice-model-files-heading">Voice models</h3>
+                  <p>Download curated low-latency voice models for this computer.</p>
+                </div>
+              </div>
+              <div className="model-table">
+                <div className="model-table-row model-table-heading">
+                  <span>Artifact</span>
+                  <span>Runtime</span>
+                  <span>Status</span>
+                  <span>Actions</span>
+                </div>
+                {voiceArtifacts.map(artifact => {
+                  const busy = isArtifactInstalling(artifact);
+                  const anotherArtifactInstalling = Boolean(
+                    installingLocalArtifact && installingLocalArtifact.id !== artifact.id
+                  );
+                  const total = artifact.total_bytes ?? 0;
+                  return (
+                    <div className="model-table-row" key={artifact.id}>
+                      <span>
+                        <strong>{artifact.display_name}</strong>
+                        <small>
+                          {artifact.modality === 'stt'
+                            ? `Speech-to-text · ${artifact.sample_rate || 16000} Hz`
+                            : `${artifact.default_voice} · ${artifact.sample_rate || 0} Hz`}
+                        </small>
+                        {artifact.license_url ? (
+                          <small>
+                            <a href={artifact.license_url} target="_blank" rel="noreferrer">
+                              {artifact.license || 'Model license'}
+                            </a>
+                          </small>
+                        ) : artifact.license ? <small>{artifact.license}</small> : null}
+                      </span>
+                      <span>
+                        {artifact.runtime === 'mlx_audio'
+                          ? 'MLX Audio'
+                          : artifact.runtime === 'transformers_whisper'
+                            ? 'Transformers (Local)'
+                            : 'NeMo-Speech.cpp'}
+                      </span>
+                      <span>
+                        {artifact.status}
+                        {busy && (
+                          <small>
+                            {artifact.progress_unit === 'files'
+                              ? `${artifact.progress_completed ?? 0} / ${artifact.progress_total ?? '?'} files`
+                              : `${formatBytes(artifact.bytes_downloaded)} / ${formatBytes(total)}`}
+                          </small>
+                        )}
+                        {artifact.status === 'installed' && artifact.runtime_ready === false && (
+                          <small>{artifact.runtime_detail}</small>
+                        )}
+                        {artifact.status === 'installed' && artifact.runtime_ready === true && (
+                          <small>Ready in Voice settings.</small>
+                        )}
+                        {artifact.error && <small>{artifact.error}</small>}
+                      </span>
+                      <span className="settings-inline-actions">
+                        {artifact.status === 'installed' ? (
+                          <button
+                            className="button button-secondary button-small"
+                            disabled={localAction === artifact.id}
+                            onClick={() => void runArtifactAction(artifact.id, 'remove')}
+                          >
+                            Remove
+                          </button>
+                        ) : busy ? (
+                          <button
+                            className="button button-secondary button-small"
+                            disabled={localAction === artifact.id || artifact.status === 'cancelling'}
+                            onClick={() => void runArtifactAction(artifact.id, 'cancel')}
+                          >
+                            {artifact.status === 'cancelling' ? 'Cancelling…' : 'Cancel'}
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              className="button button-secondary button-small"
+                              disabled={localAction === artifact.id || anotherArtifactInstalling}
+                              onClick={() => void installArtifact(artifact)}
+                            >
+                              Download
+                            </button>
+                            {artifact.bytes_downloaded > 0 && (
+                              <button
+                                className="button button-secondary button-small"
+                                disabled={localAction === artifact.id}
+                                onClick={() => void runArtifactAction(artifact.id, 'remove')}
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
         </div>
       )}
 
@@ -389,6 +533,9 @@ export default function Models(): JSX.Element {
           role="tabpanel"
           aria-labelledby="online-models-tab"
         >
+          <OnlineImageSetting current={settings?.image_model}
+            disabled={savingDefault || settingsLoading || !settings || settings.privacy_mode === 'local_only'}
+            change={value => void saveDefault('image_model', value)} />
           {error && (
             <div className="notice notice-warning">
               Live model discovery failed, so Geist is showing fallback model data. {error}

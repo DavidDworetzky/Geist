@@ -1,15 +1,10 @@
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import StagePanelIcon from './StagePanelIcon';
+import type { MessageMatch } from './ChatMessageSearch';
+import MemorySource, { MemoryItem } from './MemorySource';
 
 
-interface ProfileFact {
-  memory_id: number;
-  content: string;
-}
-
-interface SearchResult {
-  memory_id: number;
-  content: string;
+interface SearchResult extends MemoryItem {
   record_type: string;
   score: number;
 }
@@ -17,11 +12,18 @@ interface SearchResult {
 interface MemoryExplorerProps {
   scope: 'user' | 'folder';
   folderId: number | null;
+  onOpenSource?: (target: MessageMatch) => void;
 }
 
 
-export default function MemoryExplorer({ scope, folderId }: MemoryExplorerProps) {
-  const [facts, setFacts] = useState<ProfileFact[]>([]);
+export default function MemoryExplorer(props: MemoryExplorerProps) {
+  return <ScopedExplorer key={props.folderId ?? props.scope} {...props} />;
+}
+
+function ScopedExplorer({ scope, folderId, onOpenSource }: MemoryExplorerProps) {
+  const [facts, setFacts] = useState<MemoryItem[]>([]);
+  const [previewEpoch, setPreviewEpoch] = useState(0);
+  const searchRequest = useRef<AbortController>();
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -44,18 +46,27 @@ export default function MemoryExplorer({ scope, folderId }: MemoryExplorerProps)
     void loadProfile().catch(loadError => {
       setError(loadError instanceof Error ? loadError.message : 'Could not load memory');
     });
+    return () => searchRequest.current?.abort();
+  }, [loadProfile]);
+
+  const clearResults = () => {
+    searchRequest.current?.abort();
     setResults([]);
-    setQuery('');
-  }, [folderId, loadProfile, scope]);
+    setSearching(false);
+  };
 
   const runSearch = async (event: FormEvent) => {
     event.preventDefault();
     if (!query.trim()) return;
+    clearResults();
+    const controller = new AbortController();
+    searchRequest.current = controller;
     setSearching(true);
     setError(null);
     try {
       const response = await fetch('/api/v1/memory/search', {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: query.trim(),
@@ -66,11 +77,12 @@ export default function MemoryExplorer({ scope, folderId }: MemoryExplorerProps)
       });
       if (!response.ok) throw new Error('Memory search failed');
       const body = await response.json();
-      setResults(body.results ?? []);
+      if (!controller.signal.aborted) setResults(body.results ?? []);
     } catch (searchError) {
+      if (controller.signal.aborted) return;
       setError(searchError instanceof Error ? searchError.message : 'Memory search failed');
     } finally {
-      setSearching(false);
+      if (!controller.signal.aborted) setSearching(false);
     }
   };
 
@@ -86,6 +98,7 @@ export default function MemoryExplorer({ scope, folderId }: MemoryExplorerProps)
     }
     setEditingId(null);
     setDraft('');
+    clearResults();
     await loadProfile();
   };
 
@@ -97,11 +110,14 @@ export default function MemoryExplorer({ scope, folderId }: MemoryExplorerProps)
       setError('Could not forget this memory');
       return;
     }
+    clearResults();
     await loadProfile();
   };
 
   return (
-    <details className="memory-explorer">
+    <details className="memory-explorer" onToggle={event => {
+      if (!event.currentTarget.open) setPreviewEpoch(value => value + 1);
+    }}>
       <summary>
         <span>
           <strong>{scope === 'user' ? 'Profile memory' : 'Folder memory'}</strong>
@@ -161,6 +177,7 @@ export default function MemoryExplorer({ scope, folderId }: MemoryExplorerProps)
                     >
                       <StagePanelIcon name="close" />
                     </button>
+                    <MemorySource key={previewEpoch} item={fact} folderId={null} onOpen={onOpenSource} />
                   </>
                 )}
               </div>
@@ -174,6 +191,7 @@ export default function MemoryExplorer({ scope, folderId }: MemoryExplorerProps)
               <article key={result.memory_id}>
                 <span>{result.record_type.replace(/_/g, ' ')}</span>
                 <p>{result.content}</p>
+                <MemorySource key={previewEpoch} item={result} folderId={folderId} onOpen={onOpenSource} />
               </article>
             ))}
           </div>

@@ -15,7 +15,6 @@ from typing import Any
 import safetensors.torch
 import torch
 import transformers
-from huggingface_hub import login
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from agents.architectures.chat_template_tools import (
@@ -185,14 +184,16 @@ class VLLMRunner(BaseRunner):
         model_id = self.model_id
         if model_id is None:
             raise RuntimeError("Runner model ID is not configured")
-        token = os.environ.get("HUGGING_FACE_HUB_TOKEN")
-        if token:
-            login(token=token)
+        from app.services.provider_credentials import ProviderCredentialService
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        token = ProviderCredentialService.resolve_hugging_face_token()
+        auth_kwargs: dict[str, Any] = {"token": token} if token else {}
+
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id, **auth_kwargs)
         self.model = AutoModelForCausalLM.from_pretrained(
             model_id,
             torch_dtype=torch.float16,
+            **auth_kwargs,
         )
         self.model = self.model.to(self.device)
         logger.info(f"Model loaded from HuggingFace hub. Parameters: {self.model.num_parameters()}")

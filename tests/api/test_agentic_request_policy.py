@@ -44,7 +44,7 @@ def test_chat_resolves_setting_default_but_allows_explicit_override(
     assert "goal_action" not in call.kwargs
 
 
-def test_routines_do_not_inherit_interactive_goal_budget(monkeypatch):
+def test_routines_do_not_inherit_interactive_goal_budget(monkeypatch, workspace_client):
     monkeypatch.setattr(main, "get_active_agent", lambda _: SimpleNamespace(stream_model_turn=True))
     orchestrator = Mock()
     orchestrator.stream.return_value = []

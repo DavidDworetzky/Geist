@@ -371,6 +371,26 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note="Uses the underlying Qwen architecture and generic runner.",
     ),
     ModelSpec(
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "DeepSeek V4.1 Flash 1214 (Local, GGUF)",
+        "deepseek",
+        backend="llama_server",
+        context_window=1048576,
+        max_output_tokens=393216,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        parameter_count="748B",
+        activated_parameters="16B",
+        performance_note=(
+            "MIT-licensed DeepSeek V4.1 Flash 1214 MoE + Engram checkpoint "
+            "(~748B total, 8B prefill / 16B decode active). Runs text-only locally "
+            "on Linux/Windows x64 via llama.cpp (b11870+, bundled b13368) using "
+            "the curated 6-shard ggml-org Q2_K GGUF (~334.8 GB; workstation-class "
+            "RAM/NVMe required). Published 1214 MLX quantizations use the oMLX "
+            "layout with Engram offload and are not supported by stock mlx-lm 0.32.2."
+        ),
+    ),
+    ModelSpec(
         "x-ai/grok-4.6",
         "Grok 4.6",
         "grok",
@@ -540,6 +560,30 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "native tools, and best-effort schema-guided output. The current single "
             "Particle route is ZDR-listed; enforce OpenRouter ZDR and re-check endpoint "
             "policy before confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "minimax/minimax-m4",
+        "MiniMax M4",
+        "minimax",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1000000,
+        max_output_tokens=524288,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        parameter_count="2.74T",
+        activated_parameters="66B",
+        unsupported_parameters=("n", "frequency_penalty", "presence_penalty", "stop"),
+        aliases=("minimax/minimax-m4-20261203",),
+        local=False,
+        performance_note=(
+            "Open-weight MiniMax flagship MoE (2.74T total, 66B active) on OpenRouter "
+            "with optional reasoning and native tools. Currently served by a single "
+            "non-ZDR MiniMax endpoint; do not use for confidential workloads."
         ),
     ),
     # Heavyweight models are deliberately server-backed.
@@ -725,6 +769,26 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "inception/mercury-3",
+        "Inception Mercury 3",
+        "mercury",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1000000,
+        max_output_tokens=131072,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=False,
+        unsupported_parameters=("n", "top_p", "frequency_penalty", "presence_penalty"),
+        local=False,
+        performance_note=(
+            "Low-latency diffusion model for short, tool-using agent steps with optional "
+            "reasoning and structured output. The current Inception route is zero "
+            "retention; enforce OpenRouter ZDR and retain retry/fallback handling."
+        ),
+    ),
+    ModelSpec(
         "inclusionai/ling-3.1-flash",
         "Ling 3.1 Flash",
         "ling",
@@ -786,6 +850,18 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
+        "ibm-granite/granite-4.2-8b", "IBM Granite 4.2 8B", "granite",
+        provider="openrouter", backend="openai_compatible", context_window=131072,
+        max_output_tokens=117964, supports_function_calling=True,
+        supports_reasoning=True, supports_streaming=True, recommended=True,
+        parameter_count="8B", unsupported_parameters=("n",), local=False,
+        performance_note=(
+            "Low-cost IBM reasoning model with native tools and structured outputs. "
+            "The current OpenRouter service has one CoreWeave BF16 endpoint; enforce "
+            "ZDR routing and monitor route availability."
+        ),
+    ),
+    ModelSpec(
         "deepseek/deepseek-v4.1-flash-1017",
         "DeepSeek V4.1 Flash 1017",
         "deepseek",
@@ -807,6 +883,51 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
             "workloads."
         ),
         aliases=("deepseek/deepseek-v4.1-flash",),
+    ),
+    ModelSpec(
+        "deepseek/deepseek-v4-pro-0813",
+        "DeepSeek V4 Pro 0813",
+        "deepseek",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=393216,
+        supports_vision=False,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n",),
+        aliases=("deepseek/deepseek-v4-pro-20260813",),
+        local=False,
+        performance_note=(
+            "GA DeepSeek V4 Pro MoE route on OpenRouter with optional reasoning, "
+            "native tools, and structured outputs. Default routing can hit "
+            "DeepSeek's retaining endpoint; enforce OpenRouter ZDR before "
+            "confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "tencent/hy4",
+        "Tencent Hy4",
+        "hy",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=65536,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n", "top_p", "frequency_penalty", "presence_penalty"),
+        aliases=("tencent/hy4-20261104",),
+        local=False,
+        performance_note=(
+            "Stable single-provider Tencent route on OpenRouter with vision, optional "
+            "reasoning, native tools, and structured outputs. Enforce OpenRouter ZDR "
+            "routing before confidential workloads; EU in-region routing is unavailable."
+        ),
     ),
     ModelSpec(
         "tencent/hy4-preview",
@@ -850,6 +971,29 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note=(
             "Hosted through OpenRouter; Geist applies Z.AI's recommended max reasoning "
             "effort. Enable OpenRouter ZDR routing for confidential workloads."
+        ),
+    ),
+    ModelSpec(
+        "z-ai/glm-5.4",
+        "GLM 5.4",
+        "glm",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=1048576,
+        max_output_tokens=943718,
+        supports_vision=True,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        unsupported_parameters=("n",),
+        aliases=("z-ai/glm-5.4-20261202",),
+        local=False,
+        performance_note=(
+            "Z.ai flagship Loop Transformer model with native vision, optional "
+            "reasoning, native tools, and structured outputs on OpenRouter. "
+            "Multiple ZDR routes exist alongside non-ZDR routes; enforce "
+            "OpenRouter ZDR before confidential workloads."
         ),
     ),
     ModelSpec(
@@ -1094,6 +1238,7 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
         "mradermacher/huihui-qwen3.8-27b-abliterated-gguf": (
             "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
         ),
+        "ggml-org/deepseek-v4.1-flash-1214-gguf": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     }
     if value in curated_artifact_repos:
         return get_model_spec(curated_artifact_repos[value])

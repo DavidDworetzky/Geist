@@ -98,6 +98,8 @@ async def reset_workspace_settings(
             default_agent_type="local",
             default_local_model=default_local_model_id(),
             default_local_artifact_id=None,
+            image_model=None,
+            video_model=None,
             llama_backend=None,
             llama_gpu_device_ids=[],
             llama_allow_system_ram=False,

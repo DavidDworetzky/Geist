@@ -58,6 +58,19 @@ const flushAsyncWork = async () => {
 };
 
 describe('chatStreamReducer', () => {
+  it('retains the history search source mapping during streaming and final deduplication', () => {
+    const preview = { sources: [{ number: 1, chat_id: 12, source_id: 'a'.repeat(64) }] };
+    const call = { id: 'search', name: 'history.search', status: 'succeeded' as const, arguments: {}, preview };
+    let state = chatStreamReducer(initialChatStreamState, { type: 'START', prompt: 'Recall', chatId: 2 });
+    state = chatStreamReducer(state, { type: 'TOOL_UPSERT', toolCall: call });
+    state = chatStreamReducer(state, { type: 'TOOL_UPSERT', toolCall: { id: call.id, status: 'succeeded' } });
+    expect(state.activeTurn?.tool_calls[0].preview).toEqual(preview);
+    state = chatStreamReducer(state, {
+      type: 'FINAL', prompt: 'Recall',
+      data: { message: ['Blue [1]'], chat_id: 2, run_id: 'answer', tool_calls: [call] },
+    });
+    expect(state.completedTurn?.tool_calls[0].preview).toEqual(preview);
+  });
   it('reflects backend model loading state before the stream starts', () => {
     let state = chatStreamReducer(initialChatStreamState, {
       type: 'START',

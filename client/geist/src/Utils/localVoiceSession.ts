@@ -5,12 +5,16 @@ export class LocalVoiceSession {
   private processor: AudioWorkletNode | null = null;
   private disposed = false;
   private abort = new AbortController();
+  private taskAbort = new AbortController();
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private transcript: { role: 'user' | 'assistant'; text: string }[] = [];
+  private taskRunning = false;
 
   constructor(private options: {
     onReady: () => void;
     onTranscript: (role: 'user' | 'assistant', text: string) => void;
     onAudioLevel: (level: number) => void;
+    onDelegate?: (transcript: string, signal: AbortSignal) => Promise<string>;
     onError: (text: string) => void;
     onClosed: () => void;
   }) {}
@@ -19,6 +23,27 @@ export class LocalVoiceSession {
     if (this.disposed) return;
     this.options.onError(message);
     this.dispose();
+  }
+
+  private recordTranscript(role: 'user' | 'assistant', text: string) {
+    const last = this.transcript[this.transcript.length - 1];
+    if (last?.role === role) last.text = (last.text + text).slice(-4000);
+    else this.transcript.push({ role, text: text.slice(-4000) });
+    this.transcript = this.transcript.slice(-12);
+  }
+
+  /** Explicitly delegate the current local live call transcript to the active text model's tools. */
+  async delegateLatest(promptOverride?: string): Promise<string | null> {
+    if (this.disposed || this.taskRunning || !this.options.onDelegate) return null;
+    const summary = promptOverride?.trim()
+      || this.transcript.map(item => `${item.role}: ${item.text}`).join('\n').trim();
+    if (!summary) return null;
+    this.taskRunning = true;
+    try {
+      return await this.options.onDelegate(summary, this.taskAbort.signal);
+    } finally {
+      this.taskRunning = false;
+    }
   }
 
   async start() {
@@ -35,7 +60,9 @@ export class LocalVoiceSession {
         throw new Error('Unsupported local voice audio configuration.');
       }
       const frameBytes = config.frame_samples * 4;
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
       if (this.disposed) { stream.getTracks().forEach(track => track.stop()); return; }
       this.stream = stream;
       this.context = new AudioContext({ sampleRate: config.sample_rate });
@@ -75,8 +102,11 @@ export class LocalVoiceSession {
             clearTimeout(this.timer);
             this.processor?.port.postMessage({ type: 'ready' });
             this.options.onReady();
-          } else if (event.type === 'transcript' && typeof event.text === 'string' && ['user', 'assistant'].includes(event.role || 'assistant')) this.options.onTranscript(event.role || 'assistant', event.text);
-          else if (event.type === 'error') this.fail(event.message || 'Local voice could not start.');
+          } else if (event.type === 'transcript' && typeof event.text === 'string' && ['user', 'assistant'].includes(event.role || 'assistant')) {
+            const role = (event.role || 'assistant') as 'user' | 'assistant';
+            this.recordTranscript(role, event.text);
+            this.options.onTranscript(role, event.text);
+          } else if (event.type === 'error') this.fail(event.message || 'Local voice could not start.');
         } catch { this.fail('Invalid local voice response.'); }
       };
       socket.onerror = () => this.fail('Could not connect to the local voice backend.');
@@ -86,12 +116,16 @@ export class LocalVoiceSession {
     }
   }
 
-  close() { this.dispose(); }
+  close() {
+    this.taskAbort.abort();
+    this.dispose();
+  }
 
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
     clearTimeout(this.timer);
+    this.taskAbort.abort();
     this.abort.abort();
     this.stream?.getTracks().forEach(track => track.stop());
     if (this.processor) { this.processor.port.onmessage = null; this.processor.disconnect(); }

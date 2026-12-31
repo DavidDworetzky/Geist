@@ -123,7 +123,9 @@ class TransformersRunner(BaseRunner):
             torch.set_float32_matmul_precision("high")
 
         common_kwargs: dict[str, Any] = {"trust_remote_code": self.trust_remote_code}
-        token = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN")
+        from app.services.provider_credentials import ProviderCredentialService
+
+        token = ProviderCredentialService.resolve_hugging_face_token()
         if token:
             common_kwargs["token"] = token
         for option in ("revision", "cache_dir", "local_files_only", "subfolder"):

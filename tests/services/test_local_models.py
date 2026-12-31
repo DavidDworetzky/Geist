@@ -13,12 +13,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.services import local_models
 from app.services.local_models import (
     CURATED_LOCAL_ARTIFACTS,
     DOWNLOAD_DISK_RESERVE_BYTES,
     InsufficientStorageError,
     LocalModelArtifact,
+    LocalModelComponent,
     LocalModelManager,
+    LocalModelShard,
     default_model_home,
     local_artifact_supported,
 )
@@ -136,6 +139,305 @@ def test_model_lookup_prefers_the_platform_supported_artifact(tmp_path, managers
     managers.append(manager)
 
     assert manager.find_artifact("Qwen/Qwen3.8-27B") == gguf
+
+
+def test_voice_catalog_exposes_one_platform_specific_artifact_per_runtime():
+    kokoro = next(item for item in CURATED_LOCAL_ARTIFACTS if item.id == "kokoro-82m-bf16-mlx")
+    qwen = next(
+        item for item in CURATED_LOCAL_ARTIFACTS if item.id == "qwen3-tts-0.6b-customvoice-mlx-6bit"
+    )
+    magpie = next(item for item in CURATED_LOCAL_ARTIFACTS if item.runtime == "nemo_speech")
+
+    assert kokoro.revision == "a71e4d38b236d968966a2002c4c895dbd12b1c3c"
+    assert kokoro.modality == "tts"
+    assert kokoro.default_voice == "af_heart"
+    assert kokoro.allow_patterns == (
+        "config.json",
+        "kokoro-v1_0.safetensors",
+        "voices/af_heart.safetensors",
+    )
+    assert kokoro.sha256 is None
+    assert (
+        kokoro.primary_weight_sha256
+        == "4e9ecdf03b8b6cf906070390237feda473dc13327cb8d56a43deaa374c02acd8"
+    )
+    assert local_artifact_supported(kokoro, system="Darwin", machine="arm64") is True
+    assert local_artifact_supported(kokoro, system="Linux", machine="x86_64") is False
+
+    assert qwen.revision == "7dc92af14613355896fcab13b268c19ede233139"
+    assert qwen.modality == "tts"
+    assert qwen.default_voice == "Aiden"
+    assert qwen.primary_weight == "model.safetensors"
+    assert qwen.primary_weight_size_bytes == 1_146_758_090
+    assert qwen.sha256 is None
+    assert (
+        qwen.primary_weight_sha256
+        == "77f20155cf00cc7cbafeb6f51863e27bda9051603557d815f0f24e95a5a79513"
+    )
+    assert local_artifact_supported(qwen, system="Darwin", machine="arm64") is True
+    assert local_artifact_supported(qwen, system="Linux", machine="x86_64") is False
+
+    assert magpie.modality == "tts"
+    assert magpie.default_voice == "John"
+    assert len(magpie.components) == 3
+    assert local_artifact_supported(magpie, system="Linux", machine="x86_64") is True
+    assert local_artifact_supported(magpie, system="Darwin", machine="arm64") is False
+
+
+def test_qwen_tts_snapshot_requires_nested_audio_tokenizer(tmp_path):
+    artifact = _mlx_artifact(
+        id="test-qwen-tts",
+        validation_profile="qwen_tts_mlx",
+        primary_weight="model.safetensors",
+        primary_weight_size_bytes=4,
+        primary_weight_sha256=hashlib.sha256(b"test").hexdigest(),
+    )
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    for relative in (
+        "config.json",
+        "model.safetensors",
+        "vocab.json",
+        "merges.txt",
+        "speech_tokenizer/config.json",
+    ):
+        path = snapshot / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"test")
+    LocalModelManager._write_directory_manifest(artifact, snapshot)
+
+    with pytest.raises(ValueError, match="speech_tokenizer/model.safetensors"):
+        LocalModelManager._verify_snapshot(artifact, snapshot)
+
+    (snapshot / "speech_tokenizer" / "model.safetensors").write_bytes(b"test")
+    assert LocalModelManager._verify_snapshot(artifact, snapshot) == artifact.revision
+
+
+def test_kokoro_snapshot_requires_only_curated_vera_voice(tmp_path):
+    artifact = _mlx_artifact(
+        id="test-kokoro-tts",
+        validation_profile="kokoro_tts_mlx",
+        primary_weight="kokoro-v1_0.safetensors",
+        primary_weight_size_bytes=4,
+        primary_weight_sha256=hashlib.sha256(b"test").hexdigest(),
+    )
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    for relative in ("config.json", "kokoro-v1_0.safetensors"):
+        (snapshot / relative).write_bytes(b"test")
+    LocalModelManager._write_directory_manifest(artifact, snapshot)
+
+    with pytest.raises(ValueError, match="voices/af_heart.safetensors"):
+        LocalModelManager._verify_snapshot(artifact, snapshot)
+
+    voice = snapshot / "voices" / "af_heart.safetensors"
+    voice.parent.mkdir()
+    voice.write_bytes(b"test")
+    assert LocalModelManager._verify_snapshot(artifact, snapshot) == artifact.revision
+    (snapshot / "kokoro-v1_0.safetensors").write_bytes(b"oops")
+    with pytest.raises(ValueError, match="SHA-256"):
+        LocalModelManager._verify_snapshot(artifact, snapshot)
+
+
+def test_bundle_download_is_atomically_installed_and_verified(tmp_path, managers):
+    model_bytes = b"GGUFmagpie"
+    codec_bytes = b"GGUFcodec"
+    artifact = LocalModelArtifact(
+        id="test-voice-bundle",
+        model_id="test/voice",
+        display_name="Test voice bundle",
+        format="bundle",
+        backend="nemo_speech",
+        runtime="nemo_speech",
+        modality="tts",
+        filename="bundle",
+        components=(
+            LocalModelComponent(
+                id="model",
+                repo_id="test/model",
+                revision="model-revision",
+                destination="model",
+                filename="model.gguf",
+                size_bytes=len(model_bytes),
+                sha256=hashlib.sha256(model_bytes).hexdigest(),
+            ),
+            LocalModelComponent(
+                id="tokenizer",
+                repo_id="test/model",
+                revision="tokenizer-revision",
+                destination="model",
+                required_files=("tokenizer/vocab.txt",),
+            ),
+            LocalModelComponent(
+                id="codec",
+                repo_id="test/codec",
+                revision="codec-revision",
+                destination="codec",
+                filename="codec.gguf",
+                size_bytes=len(codec_bytes),
+                sha256=hashlib.sha256(codec_bytes).hexdigest(),
+            ),
+        ),
+    )
+
+    def downloader(_artifact, destination, progress):
+        (destination / "model" / "tokenizer").mkdir(parents=True)
+        (destination / "codec").mkdir(parents=True)
+        (destination / "model" / "model.gguf").write_bytes(model_bytes)
+        (destination / "model" / "tokenizer" / "vocab.txt").write_text("test")
+        (destination / "codec" / "codec.gguf").write_bytes(codec_bytes)
+        progress(3, 3)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        downloader=downloader,
+    )
+    managers.append(manager)
+
+    installed = manager.download_artifact(artifact.id)
+
+    assert installed.name == "bundle"
+    assert not (tmp_path / ".downloads" / "test-voice-bundle.partial.bundle").exists()
+    assert manager.status(artifact.id)["status"] == "installed"
+    assert manager.require_installed(artifact.id)[1] == installed
+
+
+def test_bundle_retry_skips_verified_completed_component(tmp_path, managers, monkeypatch):
+    component = LocalModelComponent(
+        id="model",
+        repo_id="test/model",
+        revision="a" * 40,
+        destination="model",
+        filename="model.gguf",
+        size_bytes=len(MODEL_BYTES),
+        sha256=hashlib.sha256(MODEL_BYTES).hexdigest().upper(),
+    )
+    tokenizer = LocalModelComponent(
+        id="tokenizer",
+        repo_id="test/model",
+        revision="a" * 40,
+        destination="tokenizer",
+        required_files=("vocab.txt",),
+    )
+    artifact = _artifact(format="bundle", filename="bundle", components=(component, tokenizer))
+    manager = LocalModelManager(tmp_path, artifacts=(artifact,), artifact_support=lambda _: True)
+    managers.append(manager)
+    downloads = []
+
+    def download(_artifact, destination, progress):
+        downloads.append(destination)
+        destination.write_bytes(MODEL_BYTES)
+
+    attempts = 0
+
+    def snapshot_download(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("network interruption")
+        (Path(kwargs["local_dir"]) / "vocab.txt").write_text("test")
+
+    monkeypatch.setattr(manager, "_download_hugging_face_artifact", download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    with pytest.raises(OSError, match="network interruption"):
+        manager.download_artifact(artifact.id)
+    path = manager.download_artifact(artifact.id)
+    assert len(downloads) == 1
+    assert manager.require_installed(artifact.id)[1] == path
+
+
+def test_bundle_retry_hashes_completed_component_once(tmp_path, managers, monkeypatch):
+    from app.services import local_models
+
+    component = LocalModelComponent(
+        id="model",
+        repo_id="test/model",
+        revision="a" * 40,
+        destination="model",
+        filename="model.gguf",
+        size_bytes=len(MODEL_BYTES),
+        sha256=hashlib.sha256(MODEL_BYTES).hexdigest(),
+    )
+    tokenizer = LocalModelComponent(
+        id="tokenizer",
+        repo_id="test/model",
+        revision="a" * 40,
+        destination="tokenizer",
+        required_files=("vocab.txt",),
+    )
+    artifact = _artifact(format="bundle", filename="bundle", components=(component, tokenizer))
+    manager = LocalModelManager(tmp_path, artifacts=(artifact,), artifact_support=lambda _: True)
+    managers.append(manager)
+    hashed: list[Path] = []
+    real_sha256 = local_models._sha256_file
+
+    def counting_sha256(path: Path) -> str:
+        hashed.append(path)
+        return real_sha256(path)
+
+    attempts = 0
+
+    def snapshot_download(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("network interruption")
+        (Path(kwargs["local_dir"]) / "vocab.txt").write_text("test")
+
+    monkeypatch.setattr(
+        manager,
+        "_download_hugging_face_artifact",
+        lambda _artifact, destination, _progress: destination.write_bytes(MODEL_BYTES),
+    )
+    monkeypatch.setattr(local_models, "_sha256_file", counting_sha256)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    with pytest.raises(OSError, match="network interruption"):
+        manager.download_artifact(artifact.id)
+    manager.download_artifact(artifact.id)
+    manager.require_installed(artifact.id)
+    assert len(hashed) == 1
+
+
+def test_nemo_runtime_caches_misses_and_refreshes(monkeypatch):
+    from app.services import local_models
+
+    local_models._resolve_nemo_speech_library.cache_clear()
+    now = [300.0]
+    monkeypatch.setattr(local_models.time, "monotonic", lambda: now[0])
+    with patch("ctypes.util.find_library", return_value=None) as lookup:
+        assert local_models.resolve_nemo_speech_library({}) is None
+        assert local_models.resolve_nemo_speech_library({}) is None
+        assert lookup.call_count == 1
+        local_models.resolve_nemo_speech_library({"GEIST_NEMO_SPEECH_HOME": "/not-installed"})
+        assert lookup.call_count == 2
+        now[0] += 30
+        local_models.resolve_nemo_speech_library({})
+        assert lookup.call_count == 3
+    local_models._resolve_nemo_speech_library.cache_clear()
+
+
+def test_runtime_lookup_does_not_hold_manager_lock(tmp_path, managers, monkeypatch):
+    manager = LocalModelManager(tmp_path, artifacts=(_artifact(),))
+    managers.append(manager)
+
+    def runtime_status(artifact):
+        acquired = []
+
+        def check_lock():
+            if manager._lock.acquire(timeout=0.2):
+                acquired.append(True)
+                manager._lock.release()
+
+        worker = threading.Thread(target=check_lock)
+        worker.start()
+        worker.join()
+        assert acquired == [True]
+        return True, None
+
+    monkeypatch.setattr("app.services.local_models.local_artifact_runtime_status", runtime_status)
+    manager.list_artifacts()
+    manager.status("test-q4")
 
 
 @pytest.fixture
@@ -816,3 +1118,449 @@ def test_snapshot_downloader_pins_revision_and_reports_file_progress(
     assert captured["token"] == "secret"
     assert captured["allow_patterns"] == list(artifact.allow_patterns or ())
     assert captured["max_workers"] == 1
+
+
+def test_snapshot_downloader_prefers_credential_store_token_over_env(
+    tmp_path, managers, monkeypatch
+):
+    from app.services.provider_credentials import ProviderCredentialService
+
+    artifact = _mlx_artifact()
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+    captured = {}
+
+    def snapshot_download(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "env-token")
+    monkeypatch.setenv("HF_TOKEN", "env-fallback")
+    monkeypatch.setattr(
+        ProviderCredentialService,
+        "resolve_hugging_face_token",
+        staticmethod(lambda **_kwargs: "vault-token"),
+    )
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+
+    manager._download_hugging_face_snapshot(
+        artifact, tmp_path / "snapshot", lambda _n, _total: None
+    )
+
+    assert captured["token"] == "vault-token"
+
+
+def _sharded_artifact(shard1: bytes, shard2: bytes, **overrides) -> LocalModelArtifact:
+    shards = (
+        LocalModelShard(
+            filename="test-model-00001-of-00002.gguf",
+            size_bytes=len(shard1),
+            sha256=hashlib.sha256(shard1).hexdigest(),
+        ),
+        LocalModelShard(
+            filename="test-model-00002-of-00002.gguf",
+            size_bytes=len(shard2),
+            sha256=hashlib.sha256(shard2).hexdigest(),
+        ),
+    )
+    values = {
+        "id": "test-sharded-gguf",
+        "model_id": "test/sharded-model",
+        "display_name": "Test Sharded GGUF",
+        "format": "gguf",
+        "backend": "llama_server",
+        "filename": shards[0].filename,
+        "repo_id": "test/sharded-model-gguf",
+        "revision": "b" * 40,
+        "sha256": shards[0].sha256,
+        "size_bytes": len(shard1) + len(shard2),
+        "quantization": "Q2_K",
+        "shards": shards,
+    }
+    values.update(overrides)
+    return LocalModelArtifact(**values)
+
+
+def test_deepseek_v41_flash_1214_uses_pinned_sharded_gguf_artifact(tmp_path: Path):
+    artifacts = [
+        item
+        for item in CURATED_LOCAL_ARTIFACTS
+        if item.model_id == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    ]
+
+    assert [item.backend for item in artifacts] == ["llama_server"]
+    gguf = artifacts[0]
+    assert gguf.id == "deepseek-v4.1-flash-1214-q2-k-gguf"
+    assert gguf.format == "gguf"
+    assert gguf.repo_id == "ggml-org/DeepSeek-V4.1-Flash-1214-GGUF"
+    assert gguf.revision == "82dd7161eb985b16fb3035f434a359398c3888fa"
+    assert gguf.filename == "DeepSeek-V4.1-Flash-1214-Q2_K-00001-of-00006.gguf"
+    assert gguf.quantization == "Q2_K"
+    assert gguf.license == "MIT"
+    assert gguf.supports_tool_calling is True
+    assert len(gguf.shards) == 6
+    assert gguf.shards[0].filename == gguf.filename
+    assert gguf.shards[0].sha256 == gguf.sha256
+    assert sum(shard.size_bytes for shard in gguf.shards) == gguf.size_bytes == 334_819_290_272
+
+    runtime = tmp_path / "runtime"
+    server = runtime / "cpu" / "llama-server"
+    server.parent.mkdir(parents=True)
+    server.write_bytes(b"binary")
+    server.chmod(0o755)
+    assert (
+        local_artifact_supported(
+            gguf,
+            system="Linux",
+            machine="x86_64",
+            environment={
+                "GEIST_LLAMA_RUNTIME_ROOT": str(runtime),
+                "GEIST_LLAMA_ACCELERATION": "cpu",
+            },
+        )
+        is True
+    )
+    assert local_artifact_supported(gguf, system="Darwin", machine="arm64") is False
+
+
+def test_sharded_gguf_download_verify_and_remove(tmp_path: Path, managers):
+    shard1 = b"GGUF" + b"shard-one-payload"
+    shard2 = b"GGUF" + b"shard-two-payload-extended"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    def downloader(_artifact: LocalModelArtifact, dest: Path, progress) -> None:
+        (dest / artifact.shards[0].filename).write_bytes(shard1)
+        progress(len(shard1), artifact.size_bytes)
+        (dest / artifact.shards[1].filename).write_bytes(shard2)
+        progress(len(shard1) + len(shard2), artifact.size_bytes)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        downloader=downloader,
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    installed_path = manager.download_artifact(artifact.id)
+    assert installed_path.name == artifact.shards[0].filename
+    assert installed_path.is_file()
+    assert (installed_path.parent / artifact.shards[1].filename).is_file()
+
+    status = manager.status(artifact.id)
+    assert status["status"] == "installed"
+    assert status["bytes_downloaded"] == len(shard1) + len(shard2)
+    assert status["total_bytes"] == len(shard1) + len(shard2)
+    assert status["path"] == str(installed_path)
+
+    resolved_artifact, resolved_path = manager.require_installed(artifact.model_id)
+    assert resolved_artifact.id == artifact.id
+    assert resolved_path == installed_path
+
+    # Reopening a fresh manager discovers all shards and reports combined size.
+    reloaded = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(reloaded)
+    reloaded_status = reloaded.status(artifact.id)
+    assert reloaded_status["status"] == "installed"
+    assert reloaded_status["bytes_downloaded"] == len(shard1) + len(shard2)
+
+    removed = reloaded.remove_artifact(artifact.id)
+    assert removed["status"] == "not_installed"
+    assert not installed_path.exists()
+    assert not (installed_path.parent / artifact.shards[1].filename).exists()
+
+
+def test_sharded_gguf_rejects_corrupt_or_missing_sibling_shard(tmp_path: Path, managers):
+    shard1 = b"GGUF" + b"shard-one"
+    shard2 = b"GGUF" + b"shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    def bad_downloader(_artifact: LocalModelArtifact, dest: Path, _progress) -> None:
+        (dest / artifact.shards[0].filename).write_bytes(shard1)
+        (dest / artifact.shards[1].filename).write_bytes(b"GGUF" + b"corrupted")
+
+    bad_manager = LocalModelManager(
+        tmp_path / "bad",
+        artifacts=(artifact,),
+        downloader=bad_downloader,
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(bad_manager)
+    with pytest.raises(ValueError, match="SHA-256"):
+        bad_manager.download_artifact(artifact.id)
+    assert bad_manager.status(artifact.id)["status"] == "failed"
+
+    def good_downloader(_artifact: LocalModelArtifact, dest: Path, _progress) -> None:
+        (dest / artifact.shards[0].filename).write_bytes(shard1)
+        (dest / artifact.shards[1].filename).write_bytes(shard2)
+
+    good_manager = LocalModelManager(
+        tmp_path / "good",
+        artifacts=(artifact,),
+        downloader=good_downloader,
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(good_manager)
+    installed_path = good_manager.download_artifact(artifact.id)
+    sibling = installed_path.parent / artifact.shards[1].filename
+    sibling.unlink()
+
+    assert good_manager.status(artifact.id)["status"] == "not_installed"
+    with pytest.raises(RuntimeError, match="not installed"):
+        good_manager.require_installed(artifact.id)
+
+
+def test_sharded_gguf_resumes_skipping_verified_shards(tmp_path: Path, managers, monkeypatch):
+    shard1 = b"GGUF" + b"already-present-shard-1"
+    shard2 = b"GGUF" + b"remaining-shard-2"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    staging = manager._partial_path(artifact)
+    staging.mkdir(parents=True, exist_ok=True)
+    (staging / artifact.shards[0].filename).write_bytes(shard1)
+
+    fetched: list[str] = []
+
+    def fake_hf_download(
+        shard_artifact: LocalModelArtifact,
+        destination: Path,
+        progress,
+    ) -> None:
+        fetched.append(shard_artifact.filename)
+        assert shard_artifact.filename == artifact.shards[1].filename
+        destination.write_bytes(shard2)
+        progress(len(shard2), len(shard2))
+
+    monkeypatch.setattr(manager, "_download_hugging_face_artifact", fake_hf_download)
+
+    installed_path = manager.download_artifact(artifact.id)
+    assert fetched == [artifact.shards[1].filename]
+    assert installed_path.read_bytes() == shard1
+    assert (installed_path.parent / artifact.shards[1].filename).read_bytes() == shard2
+    assert manager.status(artifact.id)["status"] == "installed"
+
+
+def test_sharded_gguf_partial_install_does_not_hash_on_status(tmp_path: Path, managers, monkeypatch):
+    shard1 = b"GGUF" + b"partial-shard-one"
+    shard2 = b"GGUF" + b"missing-shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    target = manager._artifact_path(artifact)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(shard1)
+
+    def fail_if_hashed(_path: Path) -> str:
+        raise AssertionError("SHA-256 should not run when a sibling shard is missing")
+
+    monkeypatch.setattr("app.services.local_models._sha256_file", fail_if_hashed)
+
+    assert manager.status(artifact.id)["status"] == "not_installed"
+    assert manager.list_artifacts()[0]["status"] == "not_installed"
+
+
+def test_sharded_gguf_failed_promotion_preserves_verified_shards_for_retry(
+    tmp_path: Path, managers, monkeypatch
+):
+    shard1 = b"GGUF" + b"verified-shard-one"
+    shard2 = b"GGUF" + b"verified-shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    fetched: list[str] = []
+
+    def fake_hf_download(
+        shard_artifact: LocalModelArtifact,
+        destination: Path,
+        progress,
+    ) -> None:
+        fetched.append(shard_artifact.filename)
+        payload = shard1 if shard_artifact.filename == artifact.shards[0].filename else shard2
+        destination.write_bytes(payload)
+        progress(len(payload), len(payload))
+
+    monkeypatch.setattr(manager, "_download_hugging_face_artifact", fake_hf_download)
+
+    real_replace = os.replace
+    fail_once = {"remaining": True}
+
+    def flaky_replace(src, dst):
+        if fail_once["remaining"] and Path(dst) == manager._artifact_path(artifact).parent:
+            fail_once["remaining"] = False
+            raise OSError("Simulated transient promotion failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("app.services.local_models.os.replace", flaky_replace)
+
+    with pytest.raises(OSError, match="Simulated transient promotion failure"):
+        manager.download_artifact(artifact.id)
+    assert manager.status(artifact.id)["status"] == "failed"
+    assert not manager._artifact_path(artifact).exists()
+
+    installed_path = manager.download_artifact(artifact.id)
+    assert fetched == [artifact.shards[0].filename, artifact.shards[1].filename]
+    assert installed_path.read_bytes() == shard1
+    assert (installed_path.parent / artifact.shards[1].filename).read_bytes() == shard2
+    assert manager.status(artifact.id)["status"] == "installed"
+
+
+def test_sharded_gguf_reconciliation_avoids_hashing_under_lock_while_require_verifies(
+    tmp_path: Path, managers, monkeypatch
+):
+    shard1 = b"GGUF" + b"good-shard-one!!"
+    shard2 = b"GGUF" + b"good-shard-two!!"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    target = manager._artifact_path(artifact)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(shard1)
+    # Same length and valid GGUF header, but corrupted payload bytes.
+    (target.parent / artifact.shards[1].filename).write_bytes(b"GGUF" + b"bad!-shard-two!!")
+
+    hash_calls: list[Path] = []
+    real_sha256 = local_models._sha256_file
+
+    def counting_sha256(path: Path) -> str:
+        hash_calls.append(path)
+        return real_sha256(path)
+
+    monkeypatch.setattr("app.services.local_models._sha256_file", counting_sha256)
+
+    assert manager.status(artifact.id)["status"] == "installed"
+    assert hash_calls == []
+
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        manager.require_installed(artifact.id)
+    assert len(hash_calls) == 2
+
+
+def test_sharded_gguf_resume_caches_shard_hashes_and_keeps_progress_monotonic(
+    tmp_path: Path, managers, monkeypatch
+):
+    shard1 = b"GGUF" + b"cached-shard-one"
+    shard2 = b"GGUF" + b"partial-shard-two"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    staging = manager._partial_path(artifact)
+    staging.mkdir(parents=True, exist_ok=True)
+    shard1_partial = staging / artifact.shards[0].filename
+    shard2_partial = staging / artifact.shards[1].filename
+    shard1_partial.write_bytes(shard1)
+    shard2_partial.write_bytes(shard2[:8])
+
+    hash_counts: dict[str, int] = {}
+    real_sha256 = local_models._sha256_file
+
+    def counting_sha256(path: Path) -> str:
+        hash_counts[path.name] = hash_counts.get(path.name, 0) + 1
+        return real_sha256(path)
+
+    monkeypatch.setattr("app.services.local_models._sha256_file", counting_sha256)
+
+    progress_history: list[int] = []
+    orig_save = manager._save_index_locked
+
+    def capture_save() -> None:
+        state = manager._states.get(artifact.id)
+        if state and state.get("status") == "downloading":
+            progress_history.append(int(state["bytes_downloaded"]))
+        orig_save()
+
+    monkeypatch.setattr(manager, "_save_index_locked", capture_save)
+
+    attempts = {"count": 0}
+
+    def fake_hf_download(
+        shard_artifact: LocalModelArtifact,
+        destination: Path,
+        progress,
+    ) -> None:
+        assert shard_artifact.filename == artifact.shards[1].filename
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            progress(8, len(shard2))
+            raise RuntimeError("transient network drop")
+        destination.write_bytes(shard2)
+        progress(len(shard2), len(shard2))
+
+    monkeypatch.setattr(manager, "_download_hugging_face_artifact", fake_hf_download)
+
+    with pytest.raises(RuntimeError, match="transient network drop"):
+        manager.download_artifact(artifact.id)
+    assert hash_counts == {artifact.shards[0].filename: 1}
+    assert progress_history == sorted(progress_history)
+    assert min(progress_history) >= len(shard1) + 8
+
+    progress_history.clear()
+    installed_path = manager.download_artifact(artifact.id)
+    assert installed_path.read_bytes() == shard1
+    assert hash_counts[artifact.shards[0].filename] == 1
+    assert hash_counts[artifact.shards[1].filename] == 1
+    assert progress_history == sorted(progress_history)
+
+
+def test_sharded_gguf_custom_downloader_retains_verified_shards_on_corrupt_sibling(
+    tmp_path: Path, managers
+):
+    shard1 = b"GGUF" + b"good-custom-shard1"
+    shard2 = b"GGUF" + b"good-custom-shard2"
+    artifact = _sharded_artifact(shard1, shard2)
+
+    def bad_second_shard(_artifact: LocalModelArtifact, dest: Path, _progress) -> None:
+        (dest / artifact.shards[0].filename).write_bytes(shard1)
+        (dest / artifact.shards[1].filename).write_bytes(b"GGUF" + b"bad!-custom-shard2")
+
+    manager = LocalModelManager(
+        tmp_path,
+        artifacts=(artifact,),
+        downloader=bad_second_shard,
+        artifact_support=lambda _artifact: True,
+    )
+    managers.append(manager)
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        manager.download_artifact(artifact.id)
+
+    staging = manager._partial_path(artifact)
+    assert (staging / artifact.shards[0].filename).read_bytes() == shard1
+    assert not (staging / artifact.shards[1].filename).exists()

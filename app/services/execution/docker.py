@@ -129,6 +129,43 @@ def build_docker_run_args(
     return args
 
 
+_DAEMON_PROBE_TTL_SECONDS = 15.0
+_daemon_probe_cache: dict[str, tuple[bool, float]] = {}
+
+
+def is_container_daemon_responsive(runtime_path: str) -> bool:
+    """Return True when the container runtime daemon responds to ``info``."""
+    now = time.monotonic()
+    cached = _daemon_probe_cache.get(runtime_path)
+    if cached is not None and now < cached[1]:
+        return cached[0]
+    try:
+        completed = subprocess.run(  # nosec B603 - argv-only readiness probe
+            [runtime_path, "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        ok = completed.returncode == 0
+        if not ok:
+            logger.info(
+                "Container runtime %s is installed but its daemon is not running; "
+                "auto-detected sandbox execution is currently unavailable",
+                runtime_path,
+            )
+    except (OSError, subprocess.SubprocessError) as error:
+        logger.info(
+            "Container runtime %s probe failed (%s); auto-detected sandbox execution "
+            "is currently unavailable",
+            runtime_path,
+            error,
+        )
+        ok = False
+    _daemon_probe_cache[runtime_path] = (ok, now + _DAEMON_PROBE_TTL_SECONDS)
+    return ok
+
+
 class DockerExecutionEnvironment(ExecutionEnvironment):
     name = "docker"
 
@@ -140,6 +177,7 @@ class DockerExecutionEnvironment(ExecutionEnvironment):
         workspace: str | None = None,
         runtime_path: str | None = None,
         runtime_preference: str | None = None,
+        require_running_daemon: bool = False,
     ):
         self.image = image
         self.network = network
@@ -150,6 +188,7 @@ class DockerExecutionEnvironment(ExecutionEnvironment):
                 raise ValueError("Docker workspace must be an existing directory")
         self._runtime_path = runtime_path
         self.runtime_preference = runtime_preference
+        self.require_running_daemon = require_running_daemon
         if os.path.basename(runtime_path or runtime_preference or "").startswith("podman"):
             self.name = "podman"
 
@@ -181,7 +220,12 @@ class DockerExecutionEnvironment(ExecutionEnvironment):
         return self._runtime_path
 
     def is_available(self) -> bool:
-        return self.runtime() is not None
+        runtime = self.runtime()
+        if runtime is None:
+            return False
+        if self.require_running_daemon:
+            return is_container_daemon_responsive(runtime)
+        return True
 
     def run(
         self,

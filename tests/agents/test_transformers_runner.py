@@ -397,3 +397,64 @@ def test_multimodal_architecture_is_not_misrouted(config_cls, _tokenizer, _find_
     runner = TransformersRunner()
     with pytest.raises(ValueError, match="multimodal"):
         runner.load("some-org/multimodal-model", {"device": "cpu"})
+
+
+def test_torch_cpu_compiler_works_with_installed_setuptools():
+    """Verify Torch's runtime CPU compiler and local-transformers stack work with setuptools>=84."""
+    import importlib
+    from importlib import metadata
+
+    setuptools_version = metadata.version("setuptools")
+    assert int(setuptools_version.split(".", 1)[0]) >= 84
+
+    for module_name in (
+        "setuptools",
+        "torch.utils.cpp_extension",
+        "torch._dynamo",
+        "torch._inductor",
+        "transformers",
+        "accelerate",
+        "sentencepiece",
+    ):
+        importlib.import_module(module_name)
+
+    module = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.ReLU()).eval()
+    sample = torch.ones(2, 4)
+    with torch.no_grad():
+        expected = module(sample)
+
+    torch._dynamo.reset()
+    try:
+        compiled = torch.compile(module, backend="inductor")
+        with torch.no_grad():
+            actual = compiled(sample)
+    finally:
+        torch._dynamo.reset()
+
+    assert torch.allclose(actual, expected, atol=1e-5)
+
+
+@patch("agents.architectures.transformers_runner.importlib.util.find_spec", return_value=None)
+@patch("agents.architectures.transformers_runner.AutoModelForCausalLM")
+@patch("agents.architectures.transformers_runner.AutoTokenizer")
+@patch("agents.architectures.transformers_runner.AutoConfig")
+def test_load_uses_hugging_face_token_from_credential_store(
+    config_cls, tokenizer_cls, model_cls, _find_spec, monkeypatch
+):
+    from app.services.provider_credentials import ProviderCredentialService
+
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr(
+        ProviderCredentialService,
+        "resolve_hugging_face_token",
+        staticmethod(lambda **_kwargs: "hf_stored_token"),
+    )
+    config_cls.from_pretrained.return_value = MagicMock(architectures=["Phi3ForCausalLM"])
+    tokenizer_cls.from_pretrained.return_value = _tokenizer()
+    model_cls.from_pretrained.return_value = _model()
+
+    TransformersRunner().load("microsoft/Phi-4-mini-instruct", {"device": "cpu"})
+
+    for loader in (config_cls, tokenizer_cls, model_cls):
+        assert loader.from_pretrained.call_args.kwargs["token"] == "hf_stored_token"

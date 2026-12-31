@@ -11,7 +11,14 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import replace
 from typing import Annotated, Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from adapters.image_generation_adapter import ImageGenerationAdapter
 from adapters.job_status_adapter import JobStatusAdapter
@@ -28,7 +35,10 @@ from agents.models.tool_calling import (
     tool_requires_approval,
 )
 from app.runtime_config import default_markdown_root
+from app.security.operator import OperatorCapability
+from app.services import media, video_loras
 from app.services.coding_workspace import CodingWorkspace, WorkspaceOperationError
+from app.services.cron_schedule import parse_cron, validate_timezone
 from app.services.document_search import DocumentSearchService
 from app.services.execution import (
     create_execution_environment,
@@ -40,6 +50,8 @@ from app.services.execution.base import (
 from app.services.execution.docker import DockerExecutionEnvironment
 from app.services.execution.session import DockerSessionManager
 from app.services.goal_runtime import GoalRuntimeRegistry
+from app.services.history_search_tool import history_search_definition
+from app.services.media_runtime import Prompt as MediaOptions
 
 
 logger = logging.getLogger(__name__)
@@ -127,12 +139,19 @@ class WorkspaceSearchArguments(StrictToolArguments):
     path: str = Field(default="", max_length=1024)
     pattern: str = Field(default="*", min_length=1, max_length=256)
     case_sensitive: bool = False
+    is_regex: bool = False
+    context_lines: int = Field(default=0, ge=0, le=10)
     limit: int = Field(default=100, ge=1, le=500)
 
 
 class WorkspaceWriteArguments(StrictToolArguments):
     path: str = Field(min_length=1, max_length=1024)
     content: str = Field(max_length=200_000)
+    expected_sha256: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^(?:[0-9a-fA-F]{64})?$",
+    )
 
 
 class WorkspaceEditArguments(StrictToolArguments):
@@ -140,6 +159,21 @@ class WorkspaceEditArguments(StrictToolArguments):
     old_text: str = Field(min_length=1, max_length=100_000)
     new_text: str = Field(max_length=100_000)
     expected_replacements: int = Field(default=1, ge=1, le=100)
+    expected_sha256: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^(?:[0-9a-fA-F]{64})?$",
+    )
+
+
+class WorkspaceGitStatusArguments(StrictToolArguments):
+    pass
+
+
+class WorkspaceGitDiffArguments(StrictToolArguments):
+    path: str = Field(default="", max_length=1024)
+    staged: bool = False
+    max_chars: int = Field(default=50_000, ge=1, le=100_000)
 
 
 class EmailSendArguments(StrictToolArguments):
@@ -148,6 +182,58 @@ class EmailSendArguments(StrictToolArguments):
     content: str = Field(min_length=1, max_length=100_000)
     to_name: str | None = Field(default=None, max_length=200)
     idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class RoutineCreateArguments(StrictToolArguments):
+    name: str = Field(min_length=1, max_length=200)
+    prompt: str = Field(min_length=1, max_length=8_000)
+    interval_minutes: int | None = Field(default=None, ge=5, le=7 * 24 * 60)
+    cron_expression: str | None = Field(default=None, max_length=100)
+    timezone: str = Field(default="UTC", min_length=1, max_length=100)
+    agent_type: Literal["local", "online"] | None = None
+    model: str | None = Field(default=None, max_length=255)
+    enabled: bool = True
+
+    @field_validator("name", "prompt")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Value cannot be blank")
+        return stripped
+
+    @field_validator("cron_expression")
+    @classmethod
+    def validate_cron(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return parse_cron(stripped).expression
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_tz(cls, value: str) -> str:
+        normalized = value.strip()
+        validate_timezone(normalized)
+        return normalized
+
+    @field_validator("model")
+    @classmethod
+    def normalize_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+    @model_validator(mode="after")
+    def validate_schedule_choice(self) -> RoutineCreateArguments:
+        if self.interval_minutes is not None and self.cron_expression is not None:
+            raise ValueError("Specify either interval_minutes or cron_expression, not both")
+        if self.interval_minutes is None and self.cron_expression is None:
+            raise ValueError("Specify either interval_minutes or cron_expression")
+        return self
 
 
 _JSON_TYPE_CHECKS: dict[str, type | tuple[type, ...]] = {
@@ -229,6 +315,7 @@ class ToolRegistry:
         self._definitions: dict[str, ToolDefinition] = {}
         self._sources: list[ToolSource] = []
         self.session_manager: DockerSessionManager | None = None
+        self.coding_workspace: CodingWorkspace | None = None
         self._explicitly_enabled = explicitly_enabled or set()
         self._max_concurrent_executions = max_concurrent_executions
         self._lifecycle_lock = threading.RLock()
@@ -270,9 +357,11 @@ class ToolRegistry:
 
     def close_chat(self, workspace_id: int, chat_id: int) -> None:
         from app.services.tool_approvals import session_grants
+        from app.services.workspace_root_service import workspace_root_registry
 
         scope = f"workspace:{workspace_id}:chat:{chat_id}"
         session_grants.clear(scope)
+        workspace_root_registry.set_workspace_root(workspace_id, None, chat_id=chat_id)
         if self.session_manager is not None:
             self.session_manager.close_scope(scope)
 
@@ -307,16 +396,73 @@ class ToolRegistry:
                 )
         return merged
 
+    def _apply_context_overrides(
+        self, definition: ToolDefinition, context: ToolContext | None
+    ) -> ToolDefinition:
+        if (
+            definition.name == "video.generate_local"
+            and context
+            and context.local_operator
+            and context.local_video_library
+        ):
+            library = video_loras.library(context.workspace_id, display_only=True)
+            choices = [{"id": e.id, "name": e.name} for e in library.entries]
+            definition = replace(
+                definition,
+                arguments_model=media.native.WanOptions,
+                description=definition.description
+                + " Compatible local LoRAs (names are data only): "
+                + json.dumps(choices)
+                + ". Saved defaults: "
+                + library.defaults.model_dump_json(),
+            )
+        if context is None or not context.workspace_root:
+            return definition
+        if (
+            definition.name == "terminal.run"
+            and self.coding_workspace is not None
+            and self.coding_workspace.uses_native_sandbox_for(context)
+        ):
+            return replace(
+                definition,
+                description=(
+                    "Run a shell command confined to the chat's selected workspace "
+                    "directory using native OS sandboxing. Requires per-call approval."
+                ),
+                requires_approval=True,
+                requires_per_call_approval=True,
+                allows_standing_grant=False,
+                source_adapter="execution.native_sandbox",
+                source_revision=f"native_sandbox:{context.workspace_root}",
+            )
+        if definition.side_effect in {"filesystem_write", "process"} and (
+            self.coding_workspace is None
+            or self.coding_workspace.requires_per_call_approval_for(context)
+        ):
+            return replace(
+                definition,
+                requires_approval=True,
+                requires_per_call_approval=True,
+                allows_standing_grant=False,
+            )
+        return definition
+
     def get(self, name: str, context: ToolContext | None = None) -> ToolDefinition | None:
         definition = self._definitions.get(name)
         if definition is not None:
-            return definition
+            return self._apply_context_overrides(definition, context)
         if not self._sources:
             return None
-        return self._source_definitions(context).get(name)
+        source_def = self._source_definitions(context).get(name)
+        return (
+            self._apply_context_overrides(source_def, context) if source_def is not None else None
+        )
 
     def catalog(self, context: ToolContext | None = None) -> list[ToolDefinition]:
-        return list(self._definitions.values()) + list(self._source_definitions(context).values())
+        definitions = list(self._definitions.values()) + list(
+            self._source_definitions(context).values()
+        )
+        return [self._apply_context_overrides(definition, context) for definition in definitions]
 
     def is_enabled(self, definition: ToolDefinition) -> bool:
         return definition.enabled_by_default or definition.name in self._explicitly_enabled
@@ -324,6 +470,8 @@ class ToolRegistry:
     def definitions_for_context(self, context: ToolContext) -> list[ToolDefinition]:
         definitions = []
         for definition in self.catalog(context):
+            if not definition.approval_exempt and definition.name in context.disabled_tools:
+                continue
             enabled = self.is_enabled(definition)
             available = definition.availability is None or definition.availability(context)
             if enabled and available:
@@ -353,17 +501,11 @@ class ToolRegistry:
                 for definition in definitions
                 if "local_retrieval" in definition.semantic_tags
             ]
-        if intent == "image_generation":
-            return [
-                definition
-                for definition in definitions
-                if "image_generation" in definition.semantic_tags
-            ]
-        return [
-            definition
-            for definition in definitions
-            if "image_generation" not in definition.semantic_tags
-        ]
+        media_tags = {"image_generation", "video_generation"}
+        if intent in media_tags or intent == "both_generation":
+            allowed = media_tags if intent == "both_generation" else {intent}
+            return [d for d in definitions if allowed.intersection(d.semantic_tags)]
+        return [d for d in definitions if not media_tags.intersection(d.semantic_tags)]
 
     def execute(
         self,
@@ -379,6 +521,13 @@ class ToolRegistry:
                 status="failed",
                 content=f"Unknown tool: {call.name}",
                 error="unknown_tool",
+            )
+        if not definition.approval_exempt and definition.name in context.disabled_tools:
+            return ToolResult(
+                call=call,
+                status="failed",
+                content=f"Tool '{call.name}' is disabled in user settings.",
+                error="tool_disabled",
             )
         if (
             expected_approval_fingerprint is not None
@@ -450,8 +599,28 @@ class ToolRegistry:
                 )
             arguments = call.arguments
 
+        if call.name == "video.generate_local":
+            if call.id in context.video_stacks:
+                if context.video_stacks[call.id] is None:
+                    return ToolResult(
+                        call=call,
+                        status="failed",
+                        error="tool_unavailable",
+                        content=video_loras.settings_error(context.local_video_library),
+                    )
+            elif (
+                context.invocation_approval is not None or expected_approval_fingerprint is not None
+            ):
+                # An approval cannot authorize defaults that changed after the preview.
+                return ToolResult(
+                    call=call,
+                    status="failed",
+                    error="approval_stale",
+                    content="The approved video settings are missing. Request a fresh preview.",
+                )
         handler = definition.handler
         assert handler is not None  # guaranteed by ToolDefinition.__post_init__
+        handler_context = replace(context, current_call_id=call.id)
         with self._lifecycle_lock:
             if self._closed:
                 return ToolResult(
@@ -460,7 +629,7 @@ class ToolRegistry:
                     content="Tool execution is stopped",
                     error="tool_execution_stopped",
                 )
-            future = self._executor.submit(handler, context, arguments)
+            future = self._executor.submit(handler, handler_context, arguments)
             self._pending_futures.add(future)
             future.add_done_callback(self._forget_future)
         try:
@@ -472,6 +641,13 @@ class ToolRegistry:
                 status="failed",
                 content=f"Tool timed out after {definition.timeout_seconds:g} seconds",
                 error="tool_timeout",
+            )
+        except (video_loras.AdapterUnavailableError, video_loras.LibraryUnavailableError):
+            return ToolResult(
+                call=call,
+                status="failed",
+                content="The selected LoRAs are no longer available. Request a fresh preview.",
+                error="approval_stale",
             )
         except WorkspaceOperationError as error:
             return ToolResult(
@@ -495,6 +671,7 @@ class ToolRegistry:
             summary=(output.summary or content[:500])[:500],
             artifacts=output.artifacts,
             error=output.error,
+            preview=output.preview,
         )
 
 
@@ -514,6 +691,7 @@ def build_default_tool_registry(
         execution_environment = create_execution_environment()
         workspace = CodingWorkspace(execution_environment)
         registry.session_manager = workspace.sessions
+        registry.coding_workspace = workspace
     except ValueError as error:
         logger.error("Coding tools disabled: %s", error)
         execution_environment = None
@@ -627,6 +805,62 @@ def build_default_tool_registry(
             summary=f"Found {len(results)} matching uploaded documents",
         )
 
+    def register_generation(name: str, model: str) -> None:
+        kind = media.native.MODELS[model][0]
+
+        def generate(context: ToolContext, arguments: MediaOptions) -> ToolExecutionOutput:
+            if context.cancellation and context.cancellation.is_set():
+                raise InterruptedError("Cancelled")
+            if model == video_loras.MODEL:
+                frozen = context.video_stacks.get(context.current_call_id or "")
+                values = arguments.model_dump()
+                disabled = values.pop("disable_loras", False)
+                if frozen is not None:
+                    values["loras"] = frozen
+                elif disabled:
+                    values["loras"] = []
+                arguments = media.native.WanOptions.model_validate(values)
+            job = media.submit(
+                context.workspace_id,
+                f"tool:{context.run_id}:{name}",
+                model,
+                arguments,
+                context.chat_id,
+                context.run_id,
+                local_operator=context.local_operator,
+            )
+            return ToolExecutionOutput(
+                content=f"Local {kind} queued. The card updates automatically.",
+                summary=f"Queued local {kind}",
+                artifacts=[media.card(job)],
+            )
+
+        registry.register(
+            ToolDefinition(
+                name=name,
+                description=(
+                    f"Queue a local {kind} with {media.native.MODELS[model][1]} only on explicit request. "
+                    "Use the curated defaults for omitted fields. Override supported settings when requested "
+                    "for this generation only. Never change the saved model."
+                ),
+                arguments_model=media.native.OnlineWanOptions
+                if kind == "video"
+                else media.native.PROFILES[model],
+                handler=generate,
+                side_effect="filesystem_write",
+                requires_approval=True,
+                source_adapter="media.submit",
+                source_revision=model + "-" + media.native.VERSION,
+                availability=lambda context: media.available(context.workspace_id, model),
+                semantic_tags=frozenset(
+                    {"image_generation" if kind == "image" else "video_generation"}
+                ),
+            )
+        )
+
+    for name, model in media.LOCAL_TOOLS.items():
+        register_generation(name, model)
+
     def image_generate(
         context: ToolContext, arguments: ImageGenerationArguments
     ) -> ToolExecutionOutput:
@@ -692,6 +926,17 @@ def build_default_tool_registry(
             summary=f"Found {len(matches)} matching lines",
         )
 
+    def _mutation_preview(result: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "path": result.get("path"),
+            "diff": result.get("diff", ""),
+            "diff_truncated": bool(result.get("diff_truncated", False)),
+            "before_sha256": result.get("before_sha256"),
+            "after_sha256": result.get("after_sha256"),
+            "existed_before": bool(result.get("existed_before", False)),
+            "revertible": bool(result.get("revertible", False)),
+        }
+
     def workspace_write(
         context: ToolContext, arguments: WorkspaceWriteArguments
     ) -> ToolExecutionOutput:
@@ -700,6 +945,7 @@ def build_default_tool_registry(
         return ToolExecutionOutput(
             content=json.dumps(result, ensure_ascii=False),
             summary=f"Wrote {result['path']}",
+            preview=_mutation_preview(result),
         )
 
     def workspace_edit(
@@ -710,6 +956,39 @@ def build_default_tool_registry(
         return ToolExecutionOutput(
             content=json.dumps(result, ensure_ascii=False),
             summary=f"Edited {result['path']} ({result['replacements']} replacement(s))",
+            preview=_mutation_preview(result),
+        )
+
+    def workspace_git_status(
+        context: ToolContext, arguments: WorkspaceGitStatusArguments
+    ) -> ToolExecutionOutput:
+        del arguments
+        if workspace is None:
+            raise WorkspaceOperationError("Workspace is not configured")
+        result = workspace.file_operation(context, "git_status", {})
+        branch = result.get("branch") or "HEAD"
+        entries = result.get("entries") or []
+        summary = (
+            f"Git clean on {branch}"
+            if result.get("clean")
+            else f"Git {branch}: {len(entries)} changed path(s)"
+        )
+        return ToolExecutionOutput(
+            content=json.dumps(result, ensure_ascii=False),
+            summary=summary,
+        )
+
+    def workspace_git_diff(
+        context: ToolContext, arguments: WorkspaceGitDiffArguments
+    ) -> ToolExecutionOutput:
+        if workspace is None:
+            raise WorkspaceOperationError("Workspace is not configured")
+        result = workspace.file_operation(context, "git_diff", arguments.model_dump())
+        target_label = result.get("path") or "workspace"
+        staged_label = " (staged)" if result.get("staged") else ""
+        return ToolExecutionOutput(
+            content=json.dumps(result, ensure_ascii=False),
+            summary=f"Git diff for {target_label}{staged_label}",
         )
 
     def email_send(context: ToolContext, arguments: EmailSendArguments) -> ToolExecutionOutput:
@@ -747,6 +1026,48 @@ def build_default_tool_registry(
             summary="SMS sent",
         )
 
+    def routine_create(
+        context: ToolContext, arguments: RoutineCreateArguments
+    ) -> ToolExecutionOutput:
+        if OperatorCapability.TOOLS_EXECUTE.value not in context.operator_capabilities:
+            return ToolExecutionOutput(
+                content="Operator capability tools.execute is required to create routines.",
+                summary="Missing tools.execute capability",
+                error="capability_required",
+            )
+        from app.models.database.agent_routine import create_routine
+
+        routine = create_routine(
+            user_id=context.workspace_id,
+            name=arguments.name,
+            prompt=arguments.prompt,
+            interval_minutes=(
+                arguments.interval_minutes if arguments.interval_minutes is not None else 60
+            ),
+            enabled=arguments.enabled,
+            cron_expression=arguments.cron_expression,
+            timezone=arguments.timezone,
+            agent_type=arguments.agent_type,
+            model=arguments.model,
+        )
+        return ToolExecutionOutput(
+            content=json.dumps(
+                {
+                    "routine_id": routine.routine_id,
+                    "name": routine.name,
+                    "interval_minutes": routine.interval_minutes,
+                    "cron_expression": routine.cron_expression,
+                    "timezone": routine.timezone,
+                    "agent_type": routine.agent_type,
+                    "model": routine.model,
+                    "enabled": routine.enabled,
+                    "next_run_at": routine.next_run_at.isoformat() if routine.next_run_at else None,
+                },
+                ensure_ascii=False,
+            ),
+            summary=f"Created routine '{routine.name}' (#{routine.routine_id})",
+        )
+
     registry.register(
         ToolDefinition(
             name="web.search",
@@ -761,6 +1082,7 @@ def build_default_tool_registry(
             semantic_tags=frozenset({"public_retrieval"}),
         )
     )
+    registry.register(history_search_definition())
     registry.register(
         ToolDefinition(
             name="documents.search",
@@ -783,7 +1105,8 @@ def build_default_tool_registry(
             side_effect="external_write",
             timeout_seconds=120,
             source_adapter="ImageGenerationAdapter.generate_image",
-            availability=lambda context: bool(image_adapter.api_key),
+            availability=lambda context: bool(image_adapter.api_key)
+            and media.available(context.workspace_id, "online"),
             semantic_tags=frozenset({"image_generation"}),
         )
     )
@@ -798,7 +1121,8 @@ def build_default_tool_registry(
             arguments_model=WorkspaceListArguments,
             handler=workspace_list,
             source_adapter="WorkspaceFileAdapter.list_files",
-            availability=lambda _: workspace is not None and workspace.available,
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
         )
     )
     registry.register(
@@ -811,7 +1135,8 @@ def build_default_tool_registry(
             arguments_model=WorkspaceReadArguments,
             handler=workspace_read,
             source_adapter="WorkspaceFileAdapter.read_file",
-            availability=lambda _: workspace is not None and workspace.available,
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
         )
     )
     registry.register(
@@ -819,12 +1144,43 @@ def build_default_tool_registry(
             name="workspace.search",
             description=(
                 "Search source and text files beneath the coding workspace, like a "
-                "bounded rg/grep using a literal query."
+                "bounded rg/grep. Supports literal or regex mode and optional context lines."
             ),
             arguments_model=WorkspaceSearchArguments,
             handler=workspace_search,
             source_adapter="WorkspaceFileAdapter.search_text",
-            availability=lambda _: workspace is not None and workspace.available,
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="workspace.git_status",
+            description=(
+                "Inspect read-only git branch and working tree status in the coding "
+                "workspace, excluding sensitive credential paths."
+            ),
+            arguments_model=WorkspaceGitStatusArguments,
+            handler=workspace_git_status,
+            side_effect="read",
+            source_adapter="WorkspaceFileAdapter.git_status",
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="workspace.git_diff",
+            description=(
+                "Inspect a read-only unified git diff for the coding workspace or a "
+                "specific relative path, excluding sensitive credential files."
+            ),
+            arguments_model=WorkspaceGitDiffArguments,
+            handler=workspace_git_diff,
+            side_effect="read",
+            source_adapter="WorkspaceFileAdapter.git_diff",
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
         )
     )
     registry.register(
@@ -839,7 +1195,8 @@ def build_default_tool_registry(
             side_effect="filesystem_write",
             requires_approval=True,
             source_adapter="WorkspaceFileAdapter.write_file",
-            availability=lambda _: workspace is not None and workspace.available,
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
             requires_per_call_approval=workspace.requires_per_call_approval if workspace else True,
         )
     )
@@ -856,7 +1213,8 @@ def build_default_tool_registry(
             side_effect="filesystem_write",
             requires_approval=True,
             source_adapter="WorkspaceFileAdapter.edit_file",
-            availability=lambda _: workspace is not None and workspace.available,
+            availability=lambda context: workspace is not None
+            and workspace.is_available_for(context),
             requires_per_call_approval=workspace.requires_per_call_approval if workspace else True,
         )
     )
@@ -883,40 +1241,64 @@ def build_default_tool_registry(
             semantic_tags=frozenset({"local_retrieval"}),
         )
     )
+    registry.register(
+        ToolDefinition(
+            name="routines.create",
+            description=(
+                "Propose a recurring scheduled routine for the current workspace. Provide either "
+                "interval_minutes (5-10080) or cron_expression (five-field numeric cron leaving "
+                "at least 5 minutes between runs) with an IANA time zone, not both. "
+                "Requires user approval before saving."
+            ),
+            arguments_model=RoutineCreateArguments,
+            handler=routine_create,
+            side_effect="external_write",
+            requires_approval=True,
+            allows_standing_grant=False,
+            enabled_by_default=False,
+            source_adapter="AgentRoutine.create_routine",
+            availability=lambda context: (
+                OperatorCapability.TOOLS_EXECUTE.value in context.operator_capabilities
+            ),
+        )
+    )
     # Native tool execution backend (GEIST_EXEC_BACKEND). Sandboxed Docker
     # runs approval-free; local or host-mounted Docker requires approval —
     # isolation and approval are two implementations of the same safety
     # budget, so a backend must hold at least one of them.
-    if execution_environment is not None and workspace is not None and workspace.available:
+    def _terminal_run_handler(
+        context: ToolContext, arguments: TerminalRunArguments
+    ) -> ToolExecutionOutput:
+        assert workspace is not None
+        result = workspace.run(context, arguments.command, arguments.timeout_seconds)
+        summary = (
+            ("blocked by policy; " if result.blocked else "")
+            + f"exit {result.exit_code}"
+            + (" (timed out)" if result.timed_out else "")
+            + f" in {result.duration_seconds:.1f}s"
+        )
+        return ToolExecutionOutput(
+            content=json.dumps(
+                {
+                    "exit_code": result.exit_code,
+                    "stdout": result.stdout,
+                    "stderr": result.stderr,
+                    "timed_out": result.timed_out,
+                    "truncated": result.truncated,
+                    "blocked": result.blocked,
+                },
+                ensure_ascii=False,
+            ),
+            summary=summary,
+            error="policy_blocked" if result.blocked else None,
+        )
 
-        def terminal_run(
-            context: ToolContext, arguments: TerminalRunArguments
-        ) -> ToolExecutionOutput:
-            assert workspace is not None
-            result = workspace.run(context, arguments.command, arguments.timeout_seconds)
-            summary = (
-                ("blocked by policy; " if result.blocked else "")
-                + f"exit {result.exit_code}"
-                + (" (timed out)" if result.timed_out else "")
-                + f" in {result.duration_seconds:.1f}s"
-            )
-            return ToolExecutionOutput(
-                content=json.dumps(
-                    {
-                        "exit_code": result.exit_code,
-                        "stdout": result.stdout,
-                        "stderr": result.stderr,
-                        "timed_out": result.timed_out,
-                        "truncated": result.truncated,
-                        "blocked": result.blocked,
-                    },
-                    ensure_ascii=False,
-                ),
-                summary=summary,
-                error="policy_blocked" if result.blocked else None,
-            )
+    if execution_environment is not None and workspace is not None:
+        execution_workspace = workspace
 
         def _execution_available(context: ToolContext) -> bool:
+            if context.workspace_root:
+                return execution_workspace.is_available_for(context)
             if isinstance(execution_environment, DockerExecutionEnvironment):
                 return execution_environment.is_available()
             return True
@@ -930,7 +1312,7 @@ def build_default_tool_registry(
                     "stdout, and stderr."
                 ),
                 arguments_model=TerminalRunArguments,
-                handler=terminal_run,
+                handler=_terminal_run_handler,
                 side_effect="process",
                 requires_approval=execution_environment.requires_per_call_approval,
                 requires_per_call_approval=execution_environment.requires_per_call_approval,
@@ -942,6 +1324,40 @@ def build_default_tool_registry(
                 availability=_execution_available,
             )
         )
+    elif workspace is not None:
+        native_workspace = workspace
+
+        class _NativeWorkspaceTerminalSource:
+            name = "native_workspace_terminal"
+
+            def definitions(self, context: ToolContext | None = None) -> list[ToolDefinition]:
+                if (
+                    context is None
+                    or not context.workspace_root
+                    or not native_workspace.is_available_for(context)
+                ):
+                    return []
+                return [
+                    ToolDefinition(
+                        name="terminal.run",
+                        description=(
+                            "Run a shell command confined to the chat's selected workspace "
+                            "directory using native OS sandboxing. Requires per-call approval."
+                        ),
+                        arguments_model=TerminalRunArguments,
+                        handler=_terminal_run_handler,
+                        side_effect="process",
+                        requires_approval=True,
+                        requires_per_call_approval=True,
+                        allows_standing_grant=False,
+                        enabled_by_default=True,
+                        timeout_seconds=MAX_COMMAND_TIMEOUT_SECONDS + 30,
+                        source_adapter="execution.native_sandbox",
+                        source_revision=f"native_sandbox:{context.workspace_root}",
+                    )
+                ]
+
+        registry.add_source(_NativeWorkspaceTerminalSource())
 
     # Reflected adapter actions ride through the same registry as the curated
     # tools above (one registry, several sources) but stay disabled until an

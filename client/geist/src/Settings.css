@@ -788,3 +788,16 @@
   display: grid;
   gap: 14px;
 }
+
+.recall-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.recall-progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--geist-color-accent);
+}

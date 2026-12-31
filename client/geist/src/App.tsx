@@ -5,6 +5,7 @@ import AppShell from './AppShell';
 import Chat from './Chat';
 import WorkflowBuilder from './WorkflowBuilder';
 import Files from './Files';
+import MediaGallery from './Media';
 import Models from './Models';
 import Settings from './Settings';
 import Tools from './Tools';
@@ -27,6 +28,7 @@ function App() {
               <Route path="/workflows" element={<WorkflowBuilder />} />
               <Route path="/workflows/:workflowId" element={<WorkflowBuilder />} />
               <Route path="/files" element={<Files />} />
+              <Route path="/media" element={<MediaGallery />} />
               <Route path="/models" element={<Models />} />
               <Route path="/tools" element={<Tools />} />
               <Route path="/settings" element={<Settings />} />
