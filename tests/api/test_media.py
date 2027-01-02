@@ -347,6 +347,9 @@ def test_resident_text_can_continue_only_with_headroom(monkeypatch, shared):
         ("windows", b"CUDA0\tNVIDIA GeForce\nCPU\tIntel", "cuda0"),
         ("linux", b"Vulkan0\tIntel\nVulkan1\tNVIDIA RTX", "vulkan1"),
         ("darwin", b"Metal\tApple M3", "metal"),
+        ("darwin", b"MTL0\tApple M2 Max\nBLAS\tAccelerate\nCPU\tApple M2 Max", "mtl0"),
+        ("darwin", b"BLAS\tAccelerate\nCPU\tApple M2 Max", None),
+        ("linux", b"MTL0\tApple M2 Max", None),
         ("linux", b"CPU\tIntel", None),
     ],
 )
