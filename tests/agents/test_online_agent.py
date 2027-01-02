@@ -234,6 +234,7 @@ class TestOnlineAgentInitialization:
             "tencent/hy4-preview",
             "z-ai/glm-5.3-flash",
             "stealth/union-alpha",
+            "meta/muse-ember-1.1:free",
             "meta/muse-wonder",
             "meta/muse-spark-open",
             "meta/muse-spark-1.3-contributor",
@@ -415,6 +416,49 @@ class TestOnlineAgentAPIRequests:
             assert "n" not in payload
             assert payload["tools"][0]["function"]["name"] == "lookup"
             assert payload["reasoning"] == {"effort": "medium"}
+
+    def test_muse_ember_11_applies_reasoning_and_keeps_native_tools(self):
+        context = create_mock_agent_context()
+        agent = OnlineAgent(
+            agent_context=context,
+            base_url="https://openrouter.ai/api/v1",
+            model="meta/muse-ember-1.1:free",
+            api_key="test-openrouter-key",
+        )
+
+        with patch.object(agent.client, "post") as mock_post:
+            mock_response = Mock(status_code=200)
+            mock_response.json.return_value = OPENAI_RESPONSE
+            mock_post.return_value = mock_response
+
+            agent._make_request(
+                {
+                    "model": "meta/muse-ember-1.1:free",
+                    "messages": [{"role": "user", "content": "Test prompt"}],
+                    "n": 2,
+                    "temperature": 0.7,
+                    "top_p": 0.9,
+                    "frequency_penalty": 0.5,
+                    "presence_penalty": 0.5,
+                    "stop": "END",
+                    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                    "tool_choice": "auto",
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {"name": "result", "schema": {"type": "object"}},
+                    },
+                }
+            )
+
+            payload = mock_post.call_args.kwargs["json"]
+            for parameter in ("n", "frequency_penalty", "presence_penalty", "stop"):
+                assert parameter not in payload
+            assert payload["temperature"] == 0.7
+            assert payload["top_p"] == 0.9
+            assert payload["reasoning"] == {"effort": "max"}
+            assert payload["tools"][0]["function"]["name"] == "lookup"
+            assert payload["tool_choice"] == "auto"
+            assert payload["response_format"]["type"] == "json_schema"
 
     def test_meta_model_api_removes_unsupported_parameters(self, caplog):
         context = create_mock_agent_context()
