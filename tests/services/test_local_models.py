@@ -1572,6 +1572,8 @@ def test_sharded_gguf_custom_downloader_retains_verified_shards_on_corrupt_sibli
     "version, supported",
     [
         (b"version: 1.2.0-dev (build 13368, commit abc)", True),
+        (b"version: 1.2.0-dev (build 13368)", True),
+        (b"version: 1.2.0-dev (build 13368 abc)", True),
         (b"version: 1.2.0-dev (build 10068, commit def)", False),
         (b"unknown", False),
     ],
@@ -1598,7 +1600,7 @@ def test_qwen4_requires_compatible_server(tmp_path, version, supported):
         assert not local_artifact_supported(
             artifact, system="Darwin", machine="arm64", environment=env
         )
-        run.assert_called_once()
+        assert run.call_count == (2 if version == b"unknown" else 1)
 
 
 def test_qwen4_copy_uses_managed_shard_verification(tmp_path, monkeypatch):
@@ -1611,10 +1613,9 @@ def test_qwen4_copy_uses_managed_shard_verification(tmp_path, monkeypatch):
     monkeypatch.setattr(
         local_models,
         "LocalModelManager",
-        lambda **kwargs: LocalModelManager(
-            tmp_path / "store", artifacts=(artifact,), artifact_support=lambda _: True, **kwargs
-        ),
+        lambda **kwargs: LocalModelManager(tmp_path / "store", artifacts=(artifact,), **kwargs),
     )
+    monkeypatch.setattr(local_models, "local_artifact_supported", lambda _: False)
     target = copy_qwen4_shards(tmp_path)
     assert target.read_bytes() == contents[0]
     assert (target.parent / artifact.shards[1].filename).read_bytes() == contents[1]

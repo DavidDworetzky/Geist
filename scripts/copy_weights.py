@@ -196,7 +196,8 @@ def copy_qwen4_shards(source: Path) -> Path:
         for shard in artifact.shards:
             shutil.copyfile(source / shard.filename, destination / shard.filename)
 
-    manager = LocalModelManager(downloader=copy_shards)
+    # Staging checks every shard locally. Runtime checks still apply at load time.
+    manager = LocalModelManager(downloader=copy_shards, artifact_support=lambda _: True)
     try:
         return manager.download_artifact("qwen4-35b-a3b-q4-k-m-gguf")
     finally:
@@ -205,6 +206,11 @@ def copy_qwen4_shards(source: Path) -> Path:
 
 if __name__ == "__main__":
     import argparse
+    import sys
+
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from agents.model_ids import QWEN4_GGUF_ID, canonicalize_local_model_id
 
     parser = argparse.ArgumentParser(description="Manage local model weights")
     parser.add_argument(
@@ -223,7 +229,7 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    if args.model.casefold() in {"qwen/qwen4-35b-a3b", "ggml-org/qwen4-35b-a3b-gguf"}:
+    if canonicalize_local_model_id(args.model) == QWEN4_GGUF_ID:
         if args.command != "copy" or not args.source:
             parser.error("Use copy --source DIR for all three Qwen4 shards, or manage in Settings")
         print(copy_qwen4_shards(Path(args.source)))

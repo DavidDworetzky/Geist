@@ -35,6 +35,7 @@ from agents.architectures.llama_server_process_platform import (
     process_options,
     terminate_process_tree,
 )
+from agents.model_ids import QWEN4_GGUF_ID, QWEN4_MINIMUM_BUILD
 from agents.model_load_errors import ModelLoadErrorCode, ModelMemoryError
 
 
@@ -214,20 +215,26 @@ def default_llama_runtime_root(
 
 @lru_cache(maxsize=16)
 def _llama_server_build(server: Path, modified_ns: int) -> int:
-    """Cache the configured binary's build until it is replaced."""
+    """Cache successful probes by executable and modification time."""
+    result = subprocess.run(  # nosec B603 - trusted local runtime, fixed arguments
+        [str(server), "--version"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=3,
+        check=True,
+        **process_options(),
+    )
+    match = re.search(rb"version: .*?\(build (\d+)\b", result.stdout)
+    if not match:
+        raise ValueError("Unrecognized llama-server build")
+    return int(match[1])
+
+
+def _meets_minimum_build(server: Path, minimum_build: int) -> bool:
     try:
-        result = subprocess.run(  # nosec B603 - trusted local runtime, fixed arguments
-            [str(server), "--version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=3,
-            check=True,
-            **process_options(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return 0
-    match = re.search(rb"version: .*?\(build (\d+),", result.stdout)
-    return int(match[1]) if match else 0
+        return _llama_server_build(server, server.stat().st_mtime_ns) >= minimum_build
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
 
 
 def llama_server_runtime_available(
@@ -251,20 +258,12 @@ def llama_server_runtime_available(
         order = ["vulkan", "cpu"] if acceleration == "auto" else [acceleration]
         candidates = [root / backend / _server_filename(platform_name) for backend in order]
 
-    available = False
-    for candidate in candidates:
-        if not candidate.is_file() or (
-            platform_name != "windows" and not os.access(candidate, os.X_OK)
-        ):
-            continue
-        if minimum_build:
-            try:
-                if _llama_server_build(candidate, candidate.stat().st_mtime_ns) < minimum_build:
-                    return False
-            except OSError:
-                return False
-        available = True
-    return available
+    return any(
+        candidate.is_file()
+        and (platform_name == "windows" or os.access(candidate, os.X_OK))
+        and (not minimum_build or _meets_minimum_build(candidate, minimum_build))
+        for candidate in candidates
+    )
 
 
 def _free_loopback_port() -> int:
@@ -515,6 +514,17 @@ class LlamaServerManager:
                     resolved_model,
                     allow_system_ram,
                 )
+                if model_id == QWEN4_GGUF_ID:
+                    candidates = [
+                        candidate
+                        for candidate in candidates
+                        if _meets_minimum_build(candidate.executable, QWEN4_MINIMUM_BUILD)
+                    ]
+                    if not candidates:
+                        raise RuntimeError(
+                            f"Qwen4 requires llama-server b{QWEN4_MINIMUM_BUILD} or newer "
+                            "on the selected backend."
+                        )
             except Exception as error:
                 with self._lock:
                     if requested_epoch != self._stop_epoch:

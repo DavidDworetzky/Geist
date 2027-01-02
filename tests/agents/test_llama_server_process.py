@@ -1172,3 +1172,60 @@ def test_stop_can_terminate_process_while_health_probe_is_waiting(tmp_path):
     assert result and "cancelled" in str(result[0])
     assert process_holder[0].terminated is True
     assert manager.public_status()["status"] == "stopped"
+
+
+@pytest.mark.parametrize("compatible", ["cpu", "vulkan"])
+def test_qwen4_auto_skips_stale_server_at_discovery_and_startup(tmp_path, monkeypatch, compatible):
+    from agents.model_ids import QWEN4_GGUF_ID
+
+    runtime = _runtime_tree(tmp_path)
+    env = {"GEIST_LLAMA_RUNTIME_ROOT": str(runtime)}
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUFtest")
+
+    def version(args, **kwargs):
+        build = 13368 if Path(args[0]).parent.name == compatible else 10068
+        return subprocess.CompletedProcess(
+            args, 0, stdout=f"version: test (build {build})".encode()
+        )
+
+    monkeypatch.setattr(subprocess, "run", version)
+    assert llama_server_runtime_available(env, minimum_build=13368)
+    stale = "cpu" if compatible == "vulkan" else "vulkan"
+    forced = {**env, "GEIST_LLAMA_ACCELERATION": stale}
+    assert not llama_server_runtime_available(forced, minimum_build=13368)
+    manager = LlamaServerManager(
+        environment=env,
+        process_factory=lambda args, **kwargs: FakeProcess(args),
+        health_probe=lambda *args: None,
+        device_service=StaticDeviceService(),
+    )
+    try:
+        assert manager.start(model, QWEN4_GGUF_ID).backend == compatible
+        with pytest.raises(RuntimeError, match="requires llama-server"):
+            manager.start(
+                model,
+                QWEN4_GGUF_ID,
+                backend="cpu" if stale == "cpu" else "gpu",
+                device_ids=[] if stale == "cpu" else ["gpu-0"],
+            )
+    finally:
+        manager.stop()
+
+
+def test_qwen4_version_probe_retries_timeout_and_caches_success(tmp_path, monkeypatch):
+    runtime = _runtime_tree(tmp_path)
+    env = {"GEIST_LLAMA_RUNTIME_ROOT": str(runtime), "GEIST_LLAMA_ACCELERATION": "cpu"}
+    calls = []
+
+    def version(args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(args, 3)
+        return subprocess.CompletedProcess(args, 0, stdout=b"version: test (build 13368)")
+
+    monkeypatch.setattr(subprocess, "run", version)
+    assert not llama_server_runtime_available(env, minimum_build=13368)
+    assert llama_server_runtime_available(env, minimum_build=13368)
+    assert llama_server_runtime_available(env, minimum_build=13368)
+    assert len(calls) == 2

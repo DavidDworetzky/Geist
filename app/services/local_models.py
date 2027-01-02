@@ -667,7 +667,7 @@ def local_artifact_supported(
         }
         if artifact.model_id == model_ids.QWEN4_GGUF_ID:
             return platform_supported and llama_server_runtime_available(
-                environment, system=platform_name, minimum_build=13368
+                environment, system=platform_name, minimum_build=model_ids.QWEN4_MINIMUM_BUILD
             )
         return platform_supported and llama_server_runtime_available(
             environment,

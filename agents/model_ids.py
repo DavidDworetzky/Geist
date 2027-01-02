@@ -7,6 +7,7 @@ META_LLAMA_3_8B_INSTRUCT_ID = "meta-llama/Meta-Llama-3-8B-Instruct"
 # The upstream Qwen ID case-folds to the OpenRouter slug. Use the concrete
 # weights repository as the local key in the shared case-insensitive catalog.
 QWEN4_GGUF_ID = "ggml-org/Qwen4-35B-A3B-GGUF"
+QWEN4_MINIMUM_BUILD = 13368
 
 DEFAULT_LOCAL_MODEL_ID = META_LLAMA_31_8B_INSTRUCT_ID
 

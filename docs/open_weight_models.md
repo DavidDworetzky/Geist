@@ -8,8 +8,8 @@ catalog lives in `agents/model_catalog.py`.
 ## Local Qwen4 35B A3B
 
 Select [Qwen4 35B A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) in Settings
-on Windows or Linux x64 with llama.cpp b13368 or newer. Geist checks the build
-of each available configured server before enabling the download. Older builds
+on Windows or Linux x64 with llama.cpp b13368 or newer. In Auto mode either a compatible CPU
+or Vulkan server enables the download. Startup skips incompatible servers. Older builds
 such as b10068 lack the qwen4exp architecture. The MLX runner is unsupported.
 The text-only [Q4_K_M files](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/3491e7cd686ae33d406931faf76db98fc6cb9c06)
 total 32.9 GB. Allow additional memory for context and runtime buffers.
@@ -17,7 +17,8 @@ total 32.9 GB. Allow additional memory for context and runtime buffers.
 To install previously downloaded shards, stop Geist and run
 `python -m scripts.copy_weights --model Qwen/Qwen4-35B-A3B copy --source DIR`
 from the repository root. Keep all three original filenames together in DIR.
-The managed store checks the size and SHA-256 of each file before installation.
+Offline staging verifies every file size and SHA-256 without needing a runtime.
+Running the model still requires a compatible server.
 
 ## Baseline families
 
