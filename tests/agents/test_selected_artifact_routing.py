@@ -309,3 +309,28 @@ def test_runtime_info_does_not_claim_a_runner_for_an_incompatible_override():
 
     assert info["engine"] == "unavailable"
     assert info["acceleration"] is None
+
+
+def test_qwen4_managed_settings_select_local_server():
+    from agents.model_catalog import get_model_spec, infer_model_spec
+
+    model = "ggml-org/Qwen4-35B-A3B-GGUF"
+    spec = get_model_spec(model)
+    assert spec and spec.local and spec.context_window == 1_048_576
+    assert spec.supports_streaming and not spec.supports_vision
+    assert infer_model_spec(model.lower()) is spec
+    assert get_model_spec("qwen/qwen4-35b-a3b") is not spec
+    assert AgentFactory._infer_runner_type(model.lower()) == "llama_server"
+    artifact_id = "qwen4-35b-a3b-q4-k-m-gguf"
+    config = AgentFactoryConfig.from_user_settings(
+        _settings(default_local_model="Qwen/Qwen4-35B-A3B", default_local_artifact_id=artifact_id)
+    )
+    with (
+        patch.dict(os.environ, {"GEIST_LOCAL_RUNNER": ""}),
+        patch("agents.local_agent.LocalAgent") as local,
+    ):
+        AgentFactory.create_agent(
+            "local", MagicMock(), model=config.model, device_config=config.device_config
+        )
+    assert local.call_args.kwargs["runner_type"] == "llama_server"
+    assert local.call_args.kwargs["device_config"]["artifact_id"] == artifact_id

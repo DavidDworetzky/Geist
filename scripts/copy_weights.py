@@ -188,8 +188,29 @@ def copy_from_desktop(model_id: str = DEFAULT_MODEL) -> tuple[bool, str]:
     return copy_weights(desktop_dir, destination_for_model(model_id))
 
 
+def copy_qwen4_shards(source: Path) -> Path:
+    """Stage a local Q4_K_M set through the same verifier as managed downloads."""
+    from app.services.local_models import LocalModelManager
+
+    def copy_shards(artifact, destination: Path, progress) -> None:
+        for shard in artifact.shards:
+            shutil.copyfile(source / shard.filename, destination / shard.filename)
+
+    # Staging checks every shard locally. Runtime checks still apply at load time.
+    manager = LocalModelManager(downloader=copy_shards, artifact_support=lambda _: True)
+    try:
+        return manager.download_artifact("qwen4-35b-a3b-q4-k-m-gguf")
+    finally:
+        manager.shutdown()
+
+
 if __name__ == "__main__":
     import argparse
+    import sys
+
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from agents.model_ids import QWEN4_GGUF_ID, canonicalize_local_model_id
 
     parser = argparse.ArgumentParser(description="Manage local model weights")
     parser.add_argument(
@@ -207,6 +228,12 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+
+    if canonicalize_local_model_id(args.model) == QWEN4_GGUF_ID:
+        if args.command != "copy" or not args.source:
+            parser.error("Use copy --source DIR for all three Qwen4 shards, or manage in Settings")
+        print(copy_qwen4_shards(Path(args.source)))
+        exit(0)
 
     if args.command == "delete":
         success, message = delete_weights(destination_for_model(args.model))

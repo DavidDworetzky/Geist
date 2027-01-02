@@ -1354,7 +1354,9 @@ def test_sharded_gguf_resumes_skipping_verified_shards(tmp_path: Path, managers,
     assert manager.status(artifact.id)["status"] == "installed"
 
 
-def test_sharded_gguf_partial_install_does_not_hash_on_status(tmp_path: Path, managers, monkeypatch):
+def test_sharded_gguf_partial_install_does_not_hash_on_status(
+    tmp_path: Path, managers, monkeypatch
+):
     shard1 = b"GGUF" + b"partial-shard-one"
     shard2 = b"GGUF" + b"missing-shard-two"
     artifact = _sharded_artifact(shard1, shard2)
@@ -1564,3 +1566,56 @@ def test_sharded_gguf_custom_downloader_retains_verified_shards_on_corrupt_sibli
     staging = manager._partial_path(artifact)
     assert (staging / artifact.shards[0].filename).read_bytes() == shard1
     assert not (staging / artifact.shards[1].filename).exists()
+
+
+@pytest.mark.parametrize(
+    "version, supported",
+    [
+        (b"version: 1.2.0-dev (build 13368, commit abc)", True),
+        (b"version: 1.2.0-dev (build 13368)", True),
+        (b"version: 1.2.0-dev (build 13368 abc)", True),
+        (b"version: 1.2.0-dev (build 10068, commit def)", False),
+        (b"unknown", False),
+    ],
+)
+def test_qwen4_requires_compatible_server(tmp_path, version, supported):
+    artifact = next(
+        a for a in CURATED_LOCAL_ARTIFACTS if a.model_id == "ggml-org/Qwen4-35B-A3B-GGUF"
+    )
+    assert artifact.revision == "3491e7cd686ae33d406931faf76db98fc6cb9c06"
+    assert len(artifact.shards) == 3
+    assert artifact.filename == artifact.shards[0].filename
+    assert artifact.sha256 == artifact.shards[0].sha256
+    assert sum(s.size_bytes for s in artifact.shards) == artifact.size_bytes == 32_897_838_496
+    server = tmp_path / "llama-server"
+    server.touch(mode=0o755)
+    env = {"GEIST_LLAMA_SERVER_PATH": str(server)}
+    with patch("agents.architectures.llama_server_process.subprocess.run") as run:
+        run.return_value.stdout = version
+        for system in ("Linux", "Windows"):
+            assert (
+                local_artifact_supported(artifact, system=system, machine="x86_64", environment=env)
+                is supported
+            )
+        assert not local_artifact_supported(
+            artifact, system="Darwin", machine="arm64", environment=env
+        )
+        assert run.call_count == (2 if version == b"unknown" else 1)
+
+
+def test_qwen4_copy_uses_managed_shard_verification(tmp_path, monkeypatch):
+    from scripts.copy_weights import copy_qwen4_shards
+
+    contents = (b"GGUFone", b"GGUFtwo")
+    artifact = _sharded_artifact(*contents, id="qwen4-35b-a3b-q4-k-m-gguf")
+    for shard, data in zip(artifact.shards, contents, strict=True):
+        (tmp_path / shard.filename).write_bytes(data)
+    monkeypatch.setattr(
+        local_models,
+        "LocalModelManager",
+        lambda **kwargs: LocalModelManager(tmp_path / "store", artifacts=(artifact,), **kwargs),
+    )
+    monkeypatch.setattr(local_models, "local_artifact_supported", lambda _: False)
+    target = copy_qwen4_shards(tmp_path)
+    assert target.read_bytes() == contents[0]
+    assert (target.parent / artifact.shards[1].filename).read_bytes() == contents[1]

@@ -31,6 +31,7 @@ from typing import Any, BinaryIO
 import httpx
 from huggingface_hub import hf_hub_url
 
+from agents import model_ids
 from agents.architectures.llama_server_process import llama_server_runtime_available
 from app.runtime_config import default_data_dir
 from app.services import history_encoder
@@ -182,6 +183,38 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
         quantization="Q4_K_M",
         license="Apache-2.0",
         supports_tool_calling=True,
+    ),
+    LocalModelArtifact(
+        id="qwen4-35b-a3b-q4-k-m-gguf",
+        model_id=model_ids.QWEN4_GGUF_ID,
+        display_name="Qwen4 35B A3B Q4_K_M (GGUF)",
+        format="gguf",
+        backend="llama_server",
+        repo_id=model_ids.QWEN4_GGUF_ID,
+        revision="3491e7cd686ae33d406931faf76db98fc6cb9c06",
+        filename="Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        size_bytes=32_897_838_496,
+        sha256="3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+        quantization="Q4_K_M",
+        license="Apache-2.0",
+        license_url="https://huggingface.co/Qwen/Qwen4-35B-A3B",
+        shards=(
+            LocalModelShard(
+                filename="Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+                size_bytes=10_948_032,
+                sha256="3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+            ),
+            LocalModelShard(
+                filename="Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+                size_bytes=27_989_660_224,
+                sha256="5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+            ),
+            LocalModelShard(
+                filename="Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+                size_bytes=4_897_230_240,
+                sha256="70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+            ),
+        ),
     ),
     LocalModelArtifact(
         id="kokoro-82m-bf16-mlx",
@@ -632,6 +665,10 @@ def local_artifact_supported(
             ("linux", "amd64"),
             ("linux", "x86_64"),
         }
+        if artifact.model_id == model_ids.QWEN4_GGUF_ID:
+            return platform_supported and llama_server_runtime_available(
+                environment, system=platform_name, minimum_build=model_ids.QWEN4_MINIMUM_BUILD
+            )
         return platform_supported and llama_server_runtime_available(
             environment,
             system=platform_name,
