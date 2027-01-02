@@ -628,6 +628,8 @@ def has_text_headroom() -> bool:
 def device(folder: Path) -> str:
     """Require the selected native backend, even on machines with nvidia-smi but no Vulkan."""
     backend = {"windows": "cuda", "darwin": "metal", "linux": "vulkan"}[SYSTEM]
+    # The pinned arm64 CLI advertises Metal devices as MTL0, MTL1, etc.
+    device_pattern = r"(?:metal|mtl)" if SYSTEM == "darwin" else backend
     try:
         result = subprocess.run(
             [str(folder / ("sd-cli" + EXE)), "--list-devices"],
@@ -646,10 +648,15 @@ def device(folder: Path) -> str:
         ) from exc
     for line in result.stdout.decode("utf8", errors="replace").splitlines():
         name, _, description = line.partition("\t")
-        if re.fullmatch(backend + r"[0-9]*", name.lower()) and (
+        if re.fullmatch(device_pattern + r"[0-9]*", name.lower()) and (
             SYSTEM == "darwin" or "nvidia" in description.lower()
         ):
             return name.lower()
+    if SYSTEM == "darwin":
+        raise DeviceUnavailableError(
+            "Geist could not access a Metal GPU. Run Geist natively on an Apple silicon Mac "
+            "with GPU access."
+        )
     raise DeviceUnavailableError(
         f"No compatible {backend.upper()} GPU found. Check your graphics drivers."
     )
