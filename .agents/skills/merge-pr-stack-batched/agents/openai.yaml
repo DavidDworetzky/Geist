@@ -1,0 +1,4 @@
+interface:
+  display_name: "Geist Batched PR Stack Merge"
+  short_description: "Gate, approve, and merge a PR batch into main, then batch-test"
+  default_prompt: "Use $merge-pr-stack-batched to gate and merge PRs <numbers> into main one at a time and record batched test results."
