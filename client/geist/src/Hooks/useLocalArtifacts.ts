@@ -15,6 +15,7 @@ export interface LocalArtifact {
   repo_id?: string | null;
   error?: string | null;
   supported?: boolean;
+  supports_vision?: boolean;
   requires_auth?: boolean;
   progress_unit?: 'bytes' | 'files';
   progress_completed?: number | null;

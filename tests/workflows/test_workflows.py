@@ -5,8 +5,9 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.models.database.database import SessionLocal
-from app.models.database.geist_user import get_default_workspace
+from app.models.database.geist_user import ensure_default_workspace
 from app.models.database.workflow import Workflow, WorkflowStep
+from tests.database.test_job_queue import sqlite_database as sqlite_database
 
 
 @pytest.fixture
@@ -20,8 +21,9 @@ def client(test_workspace):
 
 
 @pytest.fixture
-def db_session():
+def db_session(request):
     """Database session fixture."""
+    request.getfixturevalue("sqlite_database")
     session = SessionLocal()
     try:
         yield session
@@ -44,7 +46,7 @@ def db_session():
 @pytest.fixture
 def test_workspace(db_session):
     """Return the singleton workspace used by workflow ownership checks."""
-    return get_default_workspace()
+    return ensure_default_workspace()
 
 
 @pytest.fixture
@@ -171,3 +173,32 @@ def test_get_nonexistent_workflow(client, auth_headers):
     """Test retrieving a non-existent workflow."""
     response = client.get("/api/v1/workflows/99999", headers=auth_headers)
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_run_matches_persisted_completion_and_rejects_draft(client, db_session, background):
+    from app.models.database.job import get_job
+    from app.models.database.workflow import WorkflowRun
+    from app.services.job_queue import JobWorker
+
+    trigger = {"step_name": "Start", "step_type": "trigger"}
+    draft = {"name": "Draft", "steps": [trigger, {"step_name": "Write", "step_type": "llm"}]}
+    created = client.post("/api/v1/workflows/", json=draft)
+    assert created.status_code == 201
+    url = "/api/v1/workflows/" + str(created.json()["workflow_id"])
+    blocked = client.post(url + "/run", params={"background": background})
+    assert blocked.status_code == 400
+    assert "Write (llm)" in blocked.json()["detail"]
+    assert db_session.query(WorkflowRun).count() == 0
+    assert client.put(url, json={"steps": [trigger]}).status_code == 200
+    result = client.post(url + "/run", params={"background": background}).json()
+    if background:
+        assert result["status"] == "queued"
+        assert JobWorker().run_once()
+        job = get_job(result["job_id"])
+        assert job.status == "succeeded"
+        result = job.to_dict()["result"]
+    stored = db_session.get(WorkflowRun, result["run_id"])
+    assert result["status"] == stored.status == "completed"
+    assert stored.completed_at is not None
+    assert stored.output_data["step_name"] == "Start"

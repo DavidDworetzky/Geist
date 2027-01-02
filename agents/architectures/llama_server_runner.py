@@ -9,6 +9,7 @@ import re
 import uuid
 from collections.abc import Iterator
 from copy import deepcopy
+from threading import Event
 from typing import Any, Literal
 
 import httpx
@@ -88,6 +89,8 @@ class LlamaServerRunner(BaseRunner):
     """Resolve a managed GGUF and speak llama-server's OpenAI wire protocol."""
 
     supports_native_tool_calling = False
+    supports_vision = False
+    supports_cancellation = True
 
     def __init__(
         self,
@@ -123,17 +126,24 @@ class LlamaServerRunner(BaseRunner):
             unsupported = ", ".join(sorted(config))
             raise ValueError(f"Unsupported llama-server device options: {unsupported}")
         artifact, model_path = self.model_manager.require_installed(artifact_reference)
+        projector = None
+        if getattr(artifact, "supports_vision", False) is True:
+            if artifact.source != "curated" or not artifact.projector_filename:
+                raise ValueError("An installed, verified vision projector is required")
+            projector = model_path.with_name(artifact.projector_filename)
         connection = self.server_manager.start(
             model_path,
             artifact.model_id,
             backend=backend,
             device_ids=tuple(raw_device_ids),
             allow_system_ram=allow_system_ram,
+            projector_path=projector,
         )
         if self.client is not None:
             self.client.close()
         self.model_id = artifact.model_id
         self.artifact_id = artifact.id
+        self.supports_vision = projector is not None
         if connection.backend == "vulkan":
             self.effective_backend = "gpu"
         elif connection.backend == "cpu":
@@ -153,6 +163,8 @@ class LlamaServerRunner(BaseRunner):
         if request_timeout <= 0:
             raise ValueError("GEIST_LLAMA_REQUEST_TIMEOUT_SECONDS must be positive")
         self.client = httpx.Client(
+            # Keep local prompts and screenshots off environment-configured proxies.
+            trust_env=False,
             timeout=httpx.Timeout(
                 request_timeout,
                 connect=min(10.0, request_timeout),
@@ -266,7 +278,11 @@ class LlamaServerRunner(BaseRunner):
         messages: list[ChatMessage],
         tools: list[ToolDefinition],
         config: ModelRequestConfig,
+        *,
+        cancellation: Event | None = None,
     ) -> Iterator[ModelEvent]:
+        if cancellation is not None and cancellation.is_set():
+            return
         client = self._require_client()
         internal_to_provider, provider_to_internal = self._tool_name_maps(tools, messages)
         payload: dict[str, Any] = {
@@ -300,6 +316,8 @@ class LlamaServerRunner(BaseRunner):
         ) as response:
             response.raise_for_status()
             for line in response.iter_lines():
+                if cancellation is not None and cancellation.is_set():
+                    return
                 if not line or not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
@@ -328,6 +346,8 @@ class LlamaServerRunner(BaseRunner):
                     current["name"] += function.get("name") or ""
                     current["arguments"] += function.get("arguments") or ""
 
+        if cancellation is not None and cancellation.is_set():
+            return
         if not saw_done and finish_reason is None:
             raise RuntimeError("llama-server stream ended without a terminal marker")
         calls = [
@@ -347,6 +367,7 @@ class LlamaServerRunner(BaseRunner):
         )
 
     def cleanup(self) -> None:
+        self.supports_vision = False
         if self.client is not None:
             self.client.close()
             self.client = None

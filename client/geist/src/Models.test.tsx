@@ -171,6 +171,14 @@ it('separates local models from online models', async () => {
   expect(screen.getByRole('region', { name: 'Online models' })).toBeInTheDocument();
 });
 
+it('identifies local chat models that accept screenshots', async () => {
+  availableArtifacts = [artifact, {
+    ...mlxArtifact, id: 'vision', model_id: 'vl', display_name: 'Qwen VL', supports_vision: true,
+  }];
+  render(<Models />);
+  expect(await screen.findAllByText('Vision')).toHaveLength(1);
+});
+
 it('shows only local artifacts compatible with the current architecture', async () => {
   availableArtifacts = [
     { ...artifact, supported: false },

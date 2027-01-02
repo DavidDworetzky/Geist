@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 MLX_DEFAULT_LOCAL_MODEL = "Qwen/Qwen3.8-27B"
 GGUF_DEFAULT_LOCAL_MODEL = "Qwen/Qwen3-4B"
+QWEN3_VL_MODEL = "Qwen/Qwen3-VL-2B-Instruct"
 
 
 def default_local_model_id() -> str:
@@ -140,6 +141,20 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         min_transformers_version="4.51.0",
         parameter_count="4B",
         performance_note="Use non-thinking mode for lower latency when reasoning is unnecessary.",
+    ),
+    ModelSpec(
+        QWEN3_VL_MODEL,
+        "Qwen3-VL 2B Instruct (Local)",
+        "qwen",
+        context_window=32768,
+        max_output_tokens=8192,
+        supports_vision=True,
+        supports_streaming=True,
+        parameter_count="2B",
+        performance_note=(
+            "For screenshots, download the local GGUF with its vision projector "
+            "on Windows/Linux or the MLX vision snapshot on Apple Silicon."
+        ),
     ),
     ModelSpec(
         "mlabonne/Qwen3-4B-abliterated",
@@ -1285,6 +1300,8 @@ def infer_model_spec(model_id: str) -> ModelSpec | None:
             ),
         )
     curated_artifact_repos = {
+        "qwen/qwen3-vl-2b-instruct-gguf": QWEN3_VL_MODEL,
+        "mlx-community/qwen3-vl-2b-instruct-4bit": QWEN3_VL_MODEL,
         "bartowski/mlabonne_qwen3-4b-abliterated-gguf": "mlabonne/Qwen3-4B-abliterated",
         "mlx-community/qwen3-8b-abliterated-v2-mxfp4": "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
         "mradermacher/huihui-qwen3-8b-abliterated-v2-gguf": (

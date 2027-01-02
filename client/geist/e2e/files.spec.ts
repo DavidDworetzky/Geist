@@ -10,7 +10,7 @@ test('stores and processes every file in a batch without closing the uploader', 
   })));
   for (const name of names) {
     const card = page.locator('.file-card').filter({ has: page.getByRole('heading', { name, exact: true }) });
-    await expect(card.getByText('Processed', { exact: true })).toBeVisible();
+    await expect(card.getByText('Searchable', { exact: true })).toBeVisible();
   }
   await expect(page.getByRole('button', { name: 'Hide Upload' })).toBeVisible();
 });

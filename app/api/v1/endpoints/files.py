@@ -12,8 +12,8 @@ from app.models.database.file_upload import (
 )
 from app.services.document_search import DocumentSearchService
 from app.services.file_processor import FileProcessingService
-from app.services.file_storage import FileStorageService
-from app.services.job_queue import enqueue, enqueue_file_processing
+from app.services.file_storage import MAX_FILE_SIZE, FileStorageService
+from app.services.job_queue import enqueue_file_processing
 
 
 router = APIRouter()
@@ -26,7 +26,7 @@ async def upload_file(
     """Upload a file and store it in database"""
     try:
         # Read file data
-        file_data = await file.read()
+        file_data = await file.read(MAX_FILE_SIZE + 1)
 
         # Store file using the file storage service
         storage_result = await run_in_threadpool(
@@ -41,14 +41,16 @@ async def upload_file(
 
         file_id = storage_result["file_id"]
         needs_processing = True
+        retry_failed = False
         if storage_result.get("duplicate", False):
             uploaded = await run_in_threadpool(get_file_upload_by_id, file_id)
             if uploaded is None or uploaded.user_id != current_workspace.workspace_id:
                 raise HTTPException(status_code=403, detail="Access denied")
-            needs_processing = not uploaded.is_processed
-            if uploaded.processing_error:
+            retry_failed = uploaded.processing_status == "failed"
+            needs_processing = retry_failed or uploaded.processing_status in ("waiting", "processing")
+            if not needs_processing:
                 storage_result["processing_status"] = {
-                    "status": "failed",
+                    "status": uploaded.processing_status,
                     "error": uploaded.processing_error,
                 }
         if needs_processing:
@@ -56,8 +58,12 @@ async def upload_file(
                 enqueue_file_processing,
                 file_id,
                 current_workspace.workspace_id,
+                reprocess=retry_failed,
             )
-            storage_result["processing_status"] = {"status": "queued", "job_id": job.job_id}
+            storage_result["processing_status"] = {
+                "status": "processing" if getattr(job, "status", None) == "running" else "waiting",
+                "job_id": job.job_id,
+            }
 
         return {
             "success": True,
@@ -111,7 +117,8 @@ def list_files(
                     "mime_type": f.mime_type,
                     "upload_date": f.upload_date.isoformat() if f.upload_date else None,
                     "is_processed": f.is_processed,
-                    "processing_error": f.processing_error,
+                    "processing_status": f.processing_status,
+                    "processing_error": f.processing_error if f.processing_status not in ("waiting", "processing") else None,
                 }
                 for f in files
             ],
@@ -192,9 +199,10 @@ def get_file_content(
             "file_id": file_upload.file_id,
             "filename": file_upload.filename,
             "is_processed": file_upload.is_processed,
-            "processing_error": file_upload.processing_error,
-            "extracted_text": file_upload.extracted_text,
-            "text_length": len(file_upload.extracted_text) if file_upload.extracted_text else 0,
+            "processing_error": file_upload.visible_error,
+            "processing_status": file_upload.processing_status,
+            "extracted_text": file_upload.searchable_text,
+            "text_length": len(file_upload.searchable_text or ""),
         }
 
     except HTTPException:
@@ -238,18 +246,13 @@ def reprocess_file(
             raise HTTPException(status_code=403, detail="Access denied")
 
         # Reprocess the file
-        job = enqueue(
-            "file.process",
-            payload={
-                "file_id": file_id,
-                "user_id": current_workspace.workspace_id,
-                "reprocess": True,
-                "force": force,
-            },
-            user_id=current_workspace.workspace_id,
-            max_attempts=1,
+        job = enqueue_file_processing(
+            file_id, current_workspace.workspace_id, reprocess=True, force=force
         )
-        processing_result = {"status": "queued", "job_id": job.job_id}
+        processing_result = {
+            "status": "processing" if job.status == "running" else "waiting",
+            "job_id": job.job_id,
+        }
 
         return {"success": True, "file_id": file_id, "processing_result": processing_result}
 

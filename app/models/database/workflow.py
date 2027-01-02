@@ -32,7 +32,7 @@ class Workflow(Base):
     workflow_id: Mapped[int] = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(Integer, ForeignKey("geist_user.user_id"))
     name = Column(String)
-    steps: Mapped[list["WorkflowStep"]] = relationship("WorkflowStep", back_populates="workflow", cascade="all, delete-orphan")
+    steps: Mapped[list["WorkflowStep"]] = relationship("WorkflowStep", back_populates="workflow", cascade="all, delete-orphan", order_by="WorkflowStep.step_id")
 
 class WorkflowStep(Base):
     """Model representing a step within a workflow.
@@ -288,7 +288,7 @@ def update_workflow_run_status(run_id: int, status: WorkflowRunStatus, error_mes
             run.completed_at = datetime.datetime.utcnow()
             if error_message:
                 run.error_message = error_message
-            if output_data:
+            if output_data is not None:
                 run.output_data = output_data
             session.commit()
             session.refresh(run)

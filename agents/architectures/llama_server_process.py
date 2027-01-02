@@ -55,6 +55,7 @@ class LlamaServerConnection:
     detection_error: str | None = None
     allow_system_ram: bool = False
     model_specific_placement: bool = False
+    projector_path: Path | None = None
 
 
 @dataclass
@@ -473,10 +474,15 @@ class LlamaServerManager:
         backend: str = "auto",
         device_ids: list[str] | tuple[str, ...] | None = None,
         allow_system_ram: bool = False,
+        projector_path: Path | None = None,
     ) -> LlamaServerConnection:
         if not isinstance(allow_system_ram, bool):
             raise ValueError("allow_system_ram must be a boolean")
         resolved_model = Path(model_path).expanduser().resolve(strict=True)
+        if projector_path is not None:
+            projector_path = projector_path.resolve(strict=True)
+            if projector_path.parent != resolved_model.parent or not projector_path.is_file():
+                raise ValueError("Vision projector must be installed beside the model")
         requested_backend = backend.strip().lower()
         requested_device_ids = tuple(device_ids or ())
         selection_backend, selection_device_ids = self._selection_identity(
@@ -498,6 +504,7 @@ class LlamaServerManager:
                     and self._connection is not None
                     and self._connection.model_id == model_id
                     and self._connection.model_path == str(resolved_model)
+                    and self._connection.projector_path == projector_path
                     and self._connection.selection_backend == selection_backend
                     and self._connection.selection_device_ids == selection_device_ids
                     and self._connection.allow_system_ram == allow_system_ram
@@ -574,6 +581,7 @@ class LlamaServerManager:
                         selection_device_ids,
                         allow_system_ram,
                         adaptive,
+                        projector_path,
                     )
                 except Exception as error:
                     with self._lock:
@@ -604,6 +612,7 @@ class LlamaServerManager:
         selection_device_ids: tuple[str, ...],
         allow_system_ram: bool,
         adaptive: bool,
+        projector_path: Path | None,
     ) -> LlamaServerConnection:
         executable = candidate.executable
         backend = candidate.backend
@@ -624,6 +633,8 @@ class LlamaServerManager:
             "--no-webui",
             "--jinja",
         ]
+        if projector_path is not None:
+            args.extend(["--mmproj", str(projector_path)])
         context_size = self.environment.get("GEIST_LLAMA_CONTEXT_SIZE", "32768").strip()
         if not context_size.isdigit() or int(context_size) <= 0:
             raise ValueError("GEIST_LLAMA_CONTEXT_SIZE must be a positive integer")
@@ -702,6 +713,7 @@ class LlamaServerManager:
                 candidate.detection_error,
                 allow_system_ram,
                 adaptive,
+                projector_path,
             )
             self._connection = connection
             self._state = LlamaServerState(

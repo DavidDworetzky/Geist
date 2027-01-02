@@ -17,7 +17,7 @@ from app.schemas.workflow import (
     WorkflowResponse,
     WorkflowUpdate,
 )
-from app.services.workflow_execution import WorkflowExecutor
+from app.services.workflow_execution import UnsupportedWorkflowError, WorkflowExecutor
 
 
 router = APIRouter()
@@ -195,10 +195,11 @@ async def run_workflow(
     if not workflow:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found")
 
-    if not workflow.steps:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Workflow has no steps to execute"
-        )
+    executor = WorkflowExecutor()
+    try:
+        executor.validate(workflow)
+    except UnsupportedWorkflowError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     if background:
         from app.services.job_queue import enqueue
@@ -219,9 +220,6 @@ async def run_workflow(
         }
 
     try:
-        # Initialize the workflow executor
-        executor = WorkflowExecutor()
-
         # Execute the workflow synchronously
         run = executor.execute_workflow(
             workflow=workflow,

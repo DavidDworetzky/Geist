@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef, useLayoutEffect, useCallback, useMemo } from 'react';
 import useCompleteText from './Hooks/useCompleteText';
+import useChatImages from './Hooks/useChatImages';
+import { ScreenshotDraft, ScreenshotPicker } from './Components/ChatImages';
 import useGetChatSessions from './Hooks/useGetChatSessions';
 import useFileContext from './Hooks/useFileContext';
 import useUserSettings, { PrivacyMode } from './Hooks/useUserSettings';
@@ -18,7 +20,7 @@ import ChatPrivacyControls from './Components/ChatPrivacyControls';
 import MemoryExplorer from './Components/MemoryExplorer';
 import StagePanelIcon from './Components/StagePanelIcon';
 import ModelLoadFailureModal from './Components/ModelLoadFailureModal';
-import { ChatPair, ChatHistory, ChatTurnResult, ToolApprovalDecision } from './chatTypes';
+import { ChatImageRequest, ChatPair, ChatHistory, ChatTurnResult, ToolApprovalDecision } from './chatTypes';
 import { NavLink, useNavigate, useParams } from 'react-router-dom';
 
 const PAGE_SIZE = 20;
@@ -96,6 +98,8 @@ const Chat = () => {
   const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<number | null>(null);
   const [openChatMenuId, setOpenChatMenuId] = useState<number | null>(null);
   const [movingChatId, setMovingChatId] = useState<number | null>(null);
+  const [deletingChatId, setDeletingChatId] = useState<number | null>(null);
+  const [deleteError, setDeleteError] = useState('');
   const chatMenuHostRef = useRef<HTMLDivElement>(null);
   const chatMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const { chatSessions, loading: isChatSessionLoading, error: chatSessionError, loadMore: loadMoreSessions, hasMore: hasMoreSessions, refreshChatSessions } = useGetChatSessions();
@@ -246,6 +250,13 @@ const Chat = () => {
     prepareNewChat,
     setChatFolder,
   } = useChatMemory(selectedChatId);
+  const screenshots = useChatImages(routeChatId, state_chat_id,
+    activePrivacyMode === 'local_only' && !memorySettings.memory_enabled, userSettings);
+  const selectedChat = useRef(selectedChatId);
+  useLayoutEffect(() => {
+    selectedChat.current = selectedChatId;
+    return () => { selectedChat.current = null; };
+  }, [selectedChatId]);
 
   useEffect(() => {
     if (openChatMenuId === null) return undefined;
@@ -338,6 +349,7 @@ const Chat = () => {
       const newMessages = data.chat_history.map((h: any) => ({
         turn_id: h.turn_id,
         run_id: h.run_id,
+        image_ids: h.image_ids,
         user: h.user,
         ai: h.ai,
         status: h.status,
@@ -455,10 +467,11 @@ const Chat = () => {
     }
   }, [chatContainerRef, handleScroll]);
 
-  const chatWithServer = async (input: string) => {
+  const chatWithServer = async (input: string, attachments?: ChatImageRequest, signal?: AbortSignal) => {
     const parsedChatId = routeChatId ?? state_chat_id;
     try {
       const processedMessage = await processMessage(input);
+      if (signal?.aborted) return false;
 
       if (processedMessage.contexts.length > 0) {
         const contextInfo = `Files referenced: ${processedMessage.contexts.map(c => c.filename).join(', ')}`;
@@ -468,13 +481,24 @@ const Chat = () => {
       }
 
       const messageToSend = processedMessage.enhancedMessage || input;
-      await completeText(messageToSend, parsedChatId, {
+      const memory = {
         memory_enabled: memorySettings.memory_enabled,
         memory_mode: memorySettings.memory_mode,
         folder_id: memorySettings.folder_id,
-      });
+      };
+      if (attachments) {
+        let completed = false;
+        await completeText(messageToSend, parsedChatId, memory, {
+          attachments, signal, onFinal: () => { completed = true; },
+        });
+        if (completed && !signal?.aborted) setUserInput('');
+        return completed;
+      }
+      await completeText(messageToSend, parsedChatId, memory);
+      return true;
     } catch (err) {
-      console.error('Error chatting with server:', err);
+      if (!attachments) console.error('Error chatting with server:', err);
+      return false;
     }
   };
 
@@ -511,6 +535,7 @@ const Chat = () => {
 
     const newHistory: ChatPair = {
       run_id: completedTurn.run_id,
+      image_ids: completedTurn.image_ids,
       user: completedTurn.prompt,
       ai: completedTurn.message,
       tool_calls: completedTurn.tool_calls,
@@ -542,13 +567,16 @@ const Chat = () => {
       || userSettings?.default_agent_type !== 'online',
   });
   const command = sideCommand(userInput);
-  const submitDisabled = command
+  const deletingCurrentChat = deletingChatId !== null && deletingChatId === selectedChatId;
+  const submitDisabled = screenshots.busy || deletingCurrentChat || (command
     ? localRuntimeBlocking
     : isSteering || (isLoading && (!activeTurn?.run_id || activeTurn.status === 'cancelling'))
-      || isProcessingFiles || isMemoryLoading || localRuntimeBlocking;
+      || isProcessingFiles || isMemoryLoading || localRuntimeBlocking);
+  const imagesBlocked = screenshots.attachments.length > 0
+    && Boolean(command || isLoading || userSettingsLoading || isPrivacyUpdating);
 
   const handleSubmit = async (message: string) => {
-    if (message.trim() && !submitDisabled) {
+    if (message.trim() && !submitDisabled && !imagesBlocked) {
       const requestedSide = sideCommand(message);
       if (requestedSide) {
         if (sideDisabled || requestedSide.question.length > 20000) return;
@@ -563,8 +591,12 @@ const Chat = () => {
         }
         return;
       }
-      setUserInput('');
-      await chatWithServer(message);
+      if (screenshots.attachments.length) {
+        await screenshots.submit((request, signal) => chatWithServer(message, request, signal));
+      } else {
+        setUserInput('');
+        await chatWithServer(message);
+      }
     }
   };
 
@@ -606,6 +638,7 @@ const Chat = () => {
   }, [chatId, fetchHistory, navigate, setDrawerState]);
 
   const handleNewChat = () => {
+    screenshots.clear();
     side.close();
     jumpToLatest();
     const newChatScope: MemoryScope = folderFilter === 'all'
@@ -619,6 +652,31 @@ const Chat = () => {
     setFileContextInfo('');
     navigate('/chat');
   };
+  const deleteChat = async (session: ChatSessionListItem) => {
+    setOpenChatMenuId(null);
+    if (!window.confirm(`Delete “${session.name}” and its saved screenshots, goals and memories? This cannot be undone.`)) return;
+    setDeletingChatId(session.id);
+    setDeleteError('');
+    try {
+      const response = await fetch(`/agent/chat_sessions/${session.id}`, { method: 'DELETE' });
+      if (!response.ok) throw new Error();
+      if (selectedChat.current === session.id) handleNewChat();
+      const titles = { ...chatTitles };
+      delete titles[String(session.id)];
+      setChatTitles(titles);
+      try {
+        window.localStorage.setItem(CHAT_TITLES_STORAGE_KEY, JSON.stringify(titles));
+      } catch {
+        setDeleteError('Chat deleted. Could not remove the cached chat name.');
+      }
+      await Promise.all([refreshChatSessions(), refreshFolders()]);
+    } catch {
+      setDeleteError('Could not delete this chat. Please try again.');
+    } finally {
+      setDeletingChatId(null);
+    }
+  };
+
   const startEditingChatTitle = (session: ChatSessionListItem) => {
     setOpenChatMenuId(null);
     setEditingChatId(session.id);
@@ -952,6 +1010,8 @@ const Chat = () => {
               <ChatTextArea
                 chatHistory={displayedHistory}
                 chatId={selectedChatId}
+                onReuseImage={creationMode === 'text' && !isLoading && !screenshots.busy && !deletingCurrentChat
+                  ? screenshots.reuse : undefined}
                 onOpenSource={openSource}
                 isLoading={isLoading}
                 onToolApproval={handleToolApproval}
@@ -1196,6 +1256,7 @@ const Chat = () => {
                       <span>{searchQuery ? 'Matching chat titles' : 'Recent chats'}</span>
                     </div>
 
+                    {deleteError && <div className="chat-title-error" role="alert">{deleteError}</div>}
                     {filteredChatSessionLinks.length > 0 ? (
                       <div className="chat-session-list" role="list" aria-label="Recent chats">
                         {filteredChatSessionLinks.map((session, index) => {
@@ -1311,6 +1372,13 @@ const Chat = () => {
                                             <span>{folder.name}</span>
                                           </button>
                                         ))}
+                                        <button type="button" role="menuitem"
+                                          disabled={deletingChatId !== null || movingChatId === session.id
+                                            || isLoading || screenshots.busy}
+                                          onClick={() => void deleteChat(session)}>
+                                          <StagePanelIcon name="close" />
+                                          <span>Delete chat</span>
+                                        </button>
                                       </div>
                                     )}
                                   </div>
@@ -1342,7 +1410,7 @@ const Chat = () => {
                 <button
                   key={mode}
                   type="button"
-                  disabled={isLoading && mode !== 'text'}
+                  disabled={(isLoading || screenshots.busy) && mode !== 'text'}
                   aria-pressed={creationMode === mode}
                   onClick={() => setCreationMode(mode)}
                 >
@@ -1360,6 +1428,7 @@ const Chat = () => {
                 Side chat
               </button>
               <NavLink to="/media">Gallery</NavLink>
+              {creationMode === 'text' && <ScreenshotPicker draft={screenshots} disabled={isLoading || deletingCurrentChat} />}
             </div>
             {creationMode !== 'text' ? (
               <MediaComposer
@@ -1434,12 +1503,35 @@ const Chat = () => {
               </div>
             )}
 
-            <div className="ChatInputForm">
+            <div className="ChatInputForm"
+              onPaste={event => {
+                const files = Array.from(event.clipboardData.files ?? []);
+                if (!files.length) {
+                  for (const item of Array.from(event.clipboardData.items ?? [])) {
+                    const image = item.kind === 'file' && item.type.startsWith('image/') && item.getAsFile();
+                    if (image) files.push(image);
+                  }
+                }
+                if (!files.length) return;
+                event.preventDefault();
+                if (!isLoading) void screenshots.attach(files);
+              }}
+              onDragOver={event => {
+                if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+              }}
+              onDrop={event => {
+                if (!event.dataTransfer.files.length) return;
+                event.preventDefault();
+                if (!isLoading) void screenshots.attach(Array.from(event.dataTransfer.files));
+              }}
+            >
+              <ScreenshotDraft draft={screenshots} blocked={imagesBlocked} />
               <EnhancedChatInput
                 value={userInput}
                 onChange={setUserInput}
                 onSubmit={handleSubmit}
                 disabled={submitDisabled}
+                sendDisabled={imagesBlocked}
                 placeholder={isLoading ? 'Add instructions for the agent...' : localModelPlaceholder}
                 modelLoading={userSettings?.default_agent_type === 'local' && localRuntimeLoading}
                 onShowModelError={runtimeFailed ? () => setDismissedFailure(null) : undefined}
@@ -1451,7 +1543,7 @@ const Chat = () => {
                 agentSettingsLoading={userSettingsLoading}
                 voiceAgentSettings={userSettings}
                 memorySettings={memorySettings}
-                enableVoice={!isLoading}
+                enableVoice={!isLoading && !screenshots.busy && !screenshots.attachments.length}
                 workspaceRoot={workspaceRoot}
                 onWorkspaceRootChange={handleWorkspaceRootChange}
                 workspaceFiles={workspaceFiles}

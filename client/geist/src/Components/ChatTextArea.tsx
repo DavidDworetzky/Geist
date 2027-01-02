@@ -1,4 +1,5 @@
 import { MediaCard } from '../Media';
+import { SavedScreenshots } from './ChatImages';
 import React, { forwardRef, memo, useState } from 'react';
 import CitedAnswer from './CitedAnswer';
 import type { MessageMatch } from './ChatMessageSearch';
@@ -38,6 +39,7 @@ function shouldShowAgenticPlan(orchestration: ChatPair['orchestration']): boolea
 }
 
 interface ChatTextAreaProps extends ChatHistory {
+  onReuseImage?: (id: string) => void;
   chatId?: number | null;
   onOpenSource?: (match: MessageMatch) => void;
   isLoading?: boolean;
@@ -64,7 +66,8 @@ const diffLineClassName = (line: string): string => {
   return 'tool-diff-line tool-diff-ctx';
 };
 
-const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOpenSource }: {
+const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOpenSource, onReuseImage }: {
+  onReuseImage: ChatTextAreaProps['onReuseImage'];
   chatId: ChatTextAreaProps['chatId'];
   onOpenSource: ChatTextAreaProps['onOpenSource'];
   element: ChatPair;
@@ -157,6 +160,9 @@ const ChatTurn = memo(({ element, onToolApproval, onRevertToolCall, chatId, onOp
           <div className="chat-message chat-message-user">
             <span className="chat-speaker">User</span>
             {element.user}
+            {chatId != null && element.image_ids && element.image_ids.length > 0 && (
+              <SavedScreenshots chatId={chatId} ids={element.image_ids} reuse={onReuseImage} />
+            )}
           </div>
           <div className="chat-message chat-message-ai">
             <span className="chat-speaker">Geist</span>
@@ -471,6 +477,7 @@ const ChatTextArea = forwardRef<HTMLDivElement, ChatTextAreaProps>((props, ref) 
           key={element.run_id ?? element.turn_id ?? index}
           element={element}
           chatId={props.chatId}
+          onReuseImage={props.onReuseImage}
           onOpenSource={props.onOpenSource}
           onToolApproval={props.onToolApproval}
           onRevertToolCall={props.onRevertToolCall}

@@ -55,11 +55,11 @@ it('does not let a superseded batch upload remaining files or cancel the new bat
   const complete = jest.fn();
   render(<FileUpload multiple acceptedFileTypes={['text/plain']} onUploadComplete={complete} />);
   const file = (name: string) => new File(['hi'], name, { type: 'text/plain' });
-  fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [file('a.txt'), file('a2.txt')] } });
+  fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [file('a.txt'), file('a2.txt'), file('a3.txt'), file('a4.txt')] } });
   await screen.findByText('a.txt uploaded. Processing text...');
   fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [file('b.txt')] } });
   await screen.findByText('b.txt uploaded. Processing text...');
-  expect(posted).toEqual(['a.txt', 'b.txt']);
+  expect(posted).toEqual(['a.txt', 'a2.txt', 'a3.txt', 'b.txt']);
   expect(newSignal?.aborted).toBe(false);
   await act(async () => { finishNew({ ok: true, json: async () => ({ status: 'succeeded' }) } as Response); });
   await waitFor(() => expect(complete).toHaveBeenCalledTimes(1));
@@ -78,4 +78,28 @@ it.each(['failed', 'unavailable'])('notifies the file list after storage and %s 
   fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['hello'], 'notes.txt', { type: 'text/plain' })] } });
   await waitFor(() => expect(stored).toHaveBeenCalledTimes(2));
   expect(complete).not.toHaveBeenCalled();
+});
+
+
+it('keeps a scan outcome visible while another upload finishes independently', async () => {
+  const ok = (data: unknown) => ({ ok: true, json: async () => data } as Response);
+  let finish: (response: Response) => void = () => {};
+  global.fetch = jest.fn((url, options) => {
+    if (url === '/api/v1/files/upload') {
+      const file = (options?.body as FormData).get('file') as File;
+      return Promise.resolve(ok({ processing_status: { job_id: file.name === 'scan.pdf' ? 1 : 2 } }));
+    }
+    if (url === '/api/v1/jobs/1') return new Promise<Response>(resolve => { finish = resolve; });
+    return Promise.resolve(ok({ status: 'succeeded' }));
+  });
+  const complete = jest.fn();
+  render(<FileUpload multiple onUploadComplete={complete} />);
+  const files = [new File(['scan'], 'scan.pdf'), new File(['notes'], 'notes.txt')];
+  fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files } });
+  await screen.findByText('notes.txt is searchable.');
+  expect(screen.getByText('scan.pdf uploaded. Processing text...')).toBeInTheDocument();
+  await act(async () => { finish(ok({ status: 'failed', error: 'Needs text recognition.' })); });
+  expect(screen.getAllByText(/Needs text recognition/)).toHaveLength(1);
+  expect(screen.getByText('notes.txt is searchable.')).toBeInTheDocument();
+  expect(complete).toHaveBeenCalledTimes(1);
 });

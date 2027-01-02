@@ -7,10 +7,17 @@ from typing import Any
 from adapters.base_adapter import BaseAdapter
 
 
-# MMS is a voice-only InertAdapter, not a legacy BaseAdapter tool. Importing it
-# during generic tool discovery would make every text AgentContext depend on
-# the optional Torch/Transformers voice stack.
-_DISCOVERY_EXCLUDED_FILES = frozenset({"mms_adapter.py"})
+# Voice-only InertAdapters aren't tools. Discovering them during an ordinary
+# chat would require the optional NumPy and Torch stack in the native sidecar.
+_DISCOVERY_EXCLUDED_FILES = frozenset(
+    {
+        "mms_adapter.py",
+        "faster_whisper_adapter.py",
+        "local_whisper_adapter.py",
+        "parakeet_adapter.py",
+        "whisper_adapter.py",
+    }
+)
 
 
 @dataclass

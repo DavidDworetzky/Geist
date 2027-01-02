@@ -1,17 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import { fileStatus, isSearchable, ProcessingInfo, statusLabels } from './Utils/fileStatus';
+import { fileReferenceParser } from './Utils/fileReferenceParser';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import FileUpload from './Components/FileUpload';
 import { acknowledgeModalBackdrop } from './Utils/modalFeedback';
 import { createPortal } from 'react-dom';
 
-interface FileItem {
+interface FileItem extends ProcessingInfo {
   file_id: number;
   filename: string;
   original_filename: string;
   file_size: number;
   mime_type: string;
   upload_date: string;
-  is_processed: boolean;
-  processing_error?: string;
 }
 
 interface FileListResponse {
@@ -32,48 +32,44 @@ const Files: React.FC = () => {
   const [showUpload, setShowUpload] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState<{ show: boolean; fileId: number | null }>({ show: false, fileId: null });
 
-  const fetchFiles = async () => {
+  const requestId = useRef(0);
+  const activeSearch = useRef('');
+  const fetchFiles = useCallback(async (query = activeSearch.current, silent = false) => {
+    activeSearch.current = query.trim();
+    const id = ++requestId.current;
     try {
-      setLoading(true);
-      const response = await fetch('/api/v1/files/');
-
-      if (!response.ok) {
-        throw new Error('Failed to fetch files');
-      }
-
+      if (!silent) setLoading(true);
+      const response = activeSearch.current
+        ? await fetch(`/api/v1/files/search?query=${encodeURIComponent(activeSearch.current)}`, { method: 'POST' })
+        : await fetch('/api/v1/files/');
+      if (!response.ok) throw new Error('Failed to fetch files');
       const data: FileListResponse = await response.json();
+      if (id !== requestId.current) return;
       setFiles(data.files || []);
+      if (!activeSearch.current) fileReferenceParser.updateAvailableFiles(data.files || []);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load files');
+      if (id === requestId.current) setError(err instanceof Error ? err.message : 'Failed to load files');
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
-  };
+  }, []);
 
-  const searchFiles = async (query: string) => {
-    if (!query.trim()) {
-      void fetchFiles();
-      return;
-    }
-
+  const retry = async (file: FileItem) => {
     try {
-      setLoading(true);
-      const response = await fetch(`/api/v1/files/search?query=${encodeURIComponent(query)}`);
-
-      if (!response.ok) {
-        throw new Error('Search failed');
-      }
-
-      const data = await response.json();
-      setFiles(data.files || []);
-      setError(null);
+      const response = await fetch(`/api/v1/files/${file.file_id}/reprocess`, { method: 'POST' });
+      if (!response.ok) throw new Error('Could not queue processing. Please try again.');
+      await fetchFiles(undefined, true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Search failed');
-    } finally {
-      setLoading(false);
+      setError(err instanceof Error ? err.message : 'Failed to process file');
     }
   };
+
+  useEffect(() => {
+    if (!files.some(file => ['processing', 'waiting'].includes(fileStatus(file)))) return;
+    const timer = window.setTimeout(() => { void fetchFiles(undefined, true); }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [files, fetchFiles]);
 
   const handleDeleteClick = (fileId: number) => {
     setDeleteConfirm({ show: true, fileId });
@@ -170,12 +166,12 @@ const Files: React.FC = () => {
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    void searchFiles(searchQuery);
+    void fetchFiles(searchQuery);
   };
 
   useEffect(() => {
     void fetchFiles();
-  }, []);
+  }, [fetchFiles]);
 
   return (
     <div className="files-page page-surface">
@@ -193,8 +189,8 @@ const Files: React.FC = () => {
       {showUpload && (
         <section className="file-upload-panel">
           <FileUpload
-            onUploadStored={() => { void fetchFiles(); }}
-            onUploadError={(uploadError) => setError(uploadError)}
+            onUploadStored={() => { setSearchQuery(''); void fetchFiles('', true); }}
+            showStoredStatus={false}
             multiple={true}
           />
         </section>
@@ -215,7 +211,7 @@ const Files: React.FC = () => {
             type="button"
             onClick={() => {
               setSearchQuery('');
-              void fetchFiles();
+              void fetchFiles('');
             }}
           >
             Clear
@@ -238,6 +234,7 @@ const Files: React.FC = () => {
             <div className="file-list">
               {files.map((file) => {
                 const selected = selectedFile?.file_id === file.file_id;
+                const status = fileStatus(file);
                 return (
                   <article key={file.file_id} className={`file-card ${selected ? 'selected' : ''}`}>
                     <div className="file-card-main">
@@ -246,17 +243,19 @@ const Files: React.FC = () => {
                         {formatFileSize(file.file_size)} | {file.mime_type} | {formatDate(file.upload_date)}
                       </p>
                       <div className="file-status-row">
-                        <span className={`status-badge ${file.is_processed ? 'success' : 'warning'}`}>
-                          {file.is_processed ? 'Processed' : 'Processing'}
+                        <span className={`status-badge ${isSearchable(file) ? 'success' : 'warning'}`}>
+                          {status === 'failed' && file.processing_error ? file.processing_error : statusLabels[status]}
                         </span>
-                        {file.processing_error && <span className="status-badge danger">{file.processing_error}</span>}
                       </div>
                     </div>
 
                     <div className="file-actions">
-                      <button className={`button button-small ${selected ? 'button-danger' : ''}`} onClick={() => viewFileContent(file)}>
+                      {status === 'failed' && (
+                        <button className="button button-small" onClick={() => void retry(file)}>Retry processing</button>
+                      )}
+                      {isSearchable(file) && <button className={`button button-small ${selected ? 'button-danger' : ''}`} onClick={() => viewFileContent(file)}>
                         {selected ? 'Hide Content' : 'View Content'}
-                      </button>
+                      </button>}
                       <button className="button button-secondary button-small" onClick={() => downloadFile(file.file_id, file.original_filename)}>
                         Download
                       </button>

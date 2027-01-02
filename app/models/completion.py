@@ -5,10 +5,23 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 from agents.agent_type import AgentType
 
 
+class VisionPreflight(BaseModel):
+    agent_type: AgentType | None = AgentType.LLAMA
+    chat_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    image_ids: list[str] = Field(default_factory=list)
+    temporary_images: bool = False
+
+
 class CompleteTextParams(BaseModel):
     # Set by the authenticated request boundary. Never accept locality from JSON.
     _local_operator: bool = PrivateAttr(default=False)
+    _vision_operator: str = PrivateAttr(default="")
+    _attachments: tuple = PrivateAttr(default=())
     prompt: str
+    images: list[str] = Field(default_factory=list, repr=False)
+    image_ids: list[str] = Field(default_factory=list)
+    image_consent: str | None = Field(default=None, repr=False)
+    temporary_images: bool = False
     max_tokens: int = 16
     n: int = 1
     stop: list[str] | None = None

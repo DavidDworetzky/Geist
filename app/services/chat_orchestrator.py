@@ -257,6 +257,16 @@ class RunControlRegistry:
             control.accepting_input = False
             return True
 
+    def cancel_chat(self, workspace_id: int, chat_id: int) -> None:
+        with self._lock:
+            active = [
+                key
+                for key, control in self._runs.items()
+                if control.workspace_id == workspace_id and control.chat_id == chat_id
+            ]
+        for key in active:
+            self.cancel(key, workspace_id=workspace_id)
+
     def cancel(self, run_id: str, *, workspace_id: int) -> bool:
         callback: Callable[[], bool] | None = None
         control: _RunControl | None = None
@@ -738,12 +748,18 @@ class ChatOrchestrator:
         yield_approval_wait: bool = False,
         cancellation: threading.Event | None = None,
         operator_capabilities: frozenset[str] = frozenset(),
+        vision=None,
     ) -> Iterator[ChatStreamEvent]:
+        if vision is not None:
+            enable_tools = agentic_mode = enable_intent_router = False
         conversation = ConversationState(chat_id=chat_id, user_id=workspace_id)
         conversation.add_system_prompt(system_prompt)
+        require_existing = vision is not None and chat_id is not None
         if chat_id is not None:
             try:
-                conversation.hydrate(self._history_messages(self.history_loader(chat_id)))
+                loaded_history = self.history_loader(chat_id)
+                require_existing = require_existing or bool(loaded_history)
+                conversation.hydrate(self._history_messages(loaded_history))
             except Exception as error:
                 logger.warning("Could not hydrate chat %s: %s", chat_id, error)
         run = conversation.begin_run(prompt)
@@ -830,6 +846,8 @@ class ChatOrchestrator:
                 omit_history_excerpts(snapshot["transcript"], run.transcript)
                 snapshot["new_ai_message"] = ai_message
                 snapshot["memory_enabled"] = memory_enabled
+                if require_existing:
+                    snapshot["require_existing"] = True
                 snapshot["memory_mode"] = memory_mode
                 snapshot["folder_id"] = folder_id
                 snapshot["orchestration"] = runtime.snapshot() if runtime is not None else None
@@ -838,6 +856,12 @@ class ChatOrchestrator:
                     self._artifact_for_history(artifact) for artifact in list(run.artifacts)
                 ]
                 try:
+                    if (
+                        status == "completed"
+                        and vision is not None
+                        and not vision.request.temporary
+                    ):
+                        snapshot["vision"] = vision
                     history = self.history_writer(**snapshot)
                 except Exception:
                     logger.exception(
@@ -1127,7 +1151,26 @@ class ChatOrchestrator:
                 responses = None
                 malformed_error = None
                 try:
-                    responses = backend.stream_model_turn(model_messages, tools, config)
+                    if vision is not None:
+                        # Never attach pixels to a run, checkpoint, classifier or tool.
+                        model_messages = list(model_messages)
+                        index = next(
+                            i
+                            for i in reversed(range(len(model_messages)))
+                            if model_messages[i].role == "user"
+                        )
+                        model_messages[index] = replace(
+                            model_messages[index], images=vision.dispatch(backend)
+                        )
+                        responses = backend.stream_model_turn(
+                            model_messages, [], config, cancellation=cancellation
+                        )
+                    elif getattr(backend, "supports_cancellation", False) is True:
+                        responses = backend.stream_model_turn(
+                            model_messages, tools, config, cancellation=cancellation
+                        )
+                    else:
+                        responses = backend.stream_model_turn(model_messages, tools, config)
                     for event in responses:
                         if cancellation.is_set():
                             yield ChatStreamEvent("cancelled", cancelled_payload())
@@ -1148,6 +1191,12 @@ class ChatOrchestrator:
                     close = getattr(responses, "close", None)
                     if callable(close):
                         close()
+
+                # A cooperative runner can stop without yielding another event
+                # when cancelled. That is a normal end to the stream.
+                if cancellation.is_set():
+                    yield ChatStreamEvent("cancelled", cancelled_payload())
+                    return
 
                 if completed_turn is not None and any(
                     call.name not in {tool.name for tool in tools}
@@ -1720,6 +1769,7 @@ class ChatOrchestrator:
                 artifacts=run.artifacts,
                 orchestration=runtime.snapshot() if runtime is not None else None,
                 instructions=list(run_instructions),
+                image_ids=vision.image_ids if vision is not None else [],
             )
             yield ChatStreamEvent("final", completion)
             yield ChatStreamEvent(

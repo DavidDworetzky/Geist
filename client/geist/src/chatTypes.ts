@@ -91,7 +91,15 @@ export interface OrchestrationState {
   instructions?: Array<{ id: string; text: string; status: string }>;
 }
 
+export interface ChatImageRequest {
+  images: string[];
+  image_ids: string[];
+  temporary_images: boolean;
+  image_consent: string | null;
+}
+
 export interface CompleteTextResponse {
+  image_ids?: string[];
   instructions?: UserInstruction[];
   message: string | string[];
   chat_id: number | null;
@@ -102,6 +110,7 @@ export interface CompleteTextResponse {
 }
 
 export interface ChatTurnResult {
+  image_ids?: string[];
   instructions?: UserInstruction[];
   run_id: string | null;
   prompt: string;
@@ -142,6 +151,7 @@ export interface ActiveChatTurn extends ChatTurnResult {
 }
 
 export interface ChatPair {
+  image_ids?: string[];
   turn_id?: string;
   instructions?: UserInstruction[];
   run_id?: string | null;

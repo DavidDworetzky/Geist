@@ -15,7 +15,9 @@ import anyio
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from adapters.image_generation_adapter import ImageGenerationAdapter
@@ -61,6 +63,7 @@ from app.models.completion import (
     SideConversationParams,
     ToolApprovalParams,
     ToolToggleParams,
+    VisionPreflight,
 )
 from app.models.database.agent_preset import AgentPreset
 from app.models.database.chat_session import (
@@ -90,7 +93,7 @@ from app.security.operator import (
     get_operator_principal,
     require_operator_capability,
 )
-from app.services import media
+from app.services import chat_vision, media
 from app.services.chat_orchestrator import (
     ChatOrchestrator,
     ChatStreamEvent,
@@ -543,6 +546,11 @@ def authorize_requested_workspace_root(params: CompleteTextParams, request: Requ
     """
     principal = get_operator_principal(request)
     params._local_operator = principal.is_local_operator
+    if params.images or params.image_ids:
+        if not principal.has_capability(OperatorCapability.WORKSPACE_WRITE):
+            raise HTTPException(403, "Workspace write access required")
+        params._vision_operator = principal.subject
+        params._attachments = chat_vision.decode_images(params.images, params.image_ids)
     if params.workspace_root is None or not params.workspace_root.strip():
         return
     if not principal.has_capability(OperatorCapability.TOOLS_MANAGE):
@@ -594,6 +602,7 @@ def _run_chat_completion(
 ) -> AgentCompletion:
     active_agent = agent or get_active_agent(resolve_agent_type(params.agent_type))
     workspace_id = get_default_workspace().workspace_id
+    vision = chat_vision.authorize(params, workspace_id, chat_id, active_agent)
     agentic_mode = resolved_agentic_mode(params, workspace_id)
     memory_enabled, memory_mode, folder_id = resolved_memory_settings(params, chat_id, workspace_id)
     workspace_root = resolved_workspace_root(params, chat_id, workspace_id)
@@ -625,6 +634,7 @@ def _run_chat_completion(
         return completion_to_response(completion)
     return chat_orchestrator.complete(
         backend=active_agent,
+        vision=vision,
         local_operator=params._local_operator,
         prompt=params.prompt,
         workspace_id=workspace_id,
@@ -681,6 +691,11 @@ def _stream_chat_events(
 ):
     try:
         agent = get_active_agent(resolve_agent_type(params.agent_type))
+        vision = None
+        if params.images or params.image_ids:
+            vision = chat_vision.authorize(
+                params, get_default_workspace().workspace_id, chat_id, agent
+            )
         if hasattr(agent, "stream_model_turn"):
             workspace_id = get_default_workspace().workspace_id
             agentic_mode = resolved_agentic_mode(params, workspace_id)
@@ -698,6 +713,7 @@ def _stream_chat_events(
             )
             yield from chat_orchestrator.stream(
                 backend=agent,
+                vision=vision,
                 local_operator=params._local_operator,
                 prompt=params.prompt,
                 workspace_id=workspace_id,
@@ -1377,6 +1393,60 @@ def create_app(
         chat_history = get_paginated_chat_history(session_id, page, page_size)
         return chat_history
 
+    @agent_router.post("/vision/preflight")
+    def vision_preflight(
+        params: VisionPreflight,
+        operator: OperatorPrincipal = Depends(
+            require_operator_capability(OperatorCapability.WORKSPACE_WRITE)
+        ),
+    ):
+        agent_type = resolve_agent_type(params.agent_type)
+        try:
+            if agent_type in _LOCAL_AGENT_TYPES:
+                from app.services.local_models import local_vision_ready
+
+                config = _get_local_agent_factory_config()
+                model = config.model or DEFAULT_LOCAL_MODEL
+                route = chat_vision.local_route(
+                    model, local_vision_ready(model, config.device_config.get("artifact_id"))
+                )
+            else:
+                route = chat_vision.agent_route(get_active_agent(agent_type))
+            return chat_vision.preflight(params, operator.workspace_id, route, operator.subject)
+        except (HTTPException, PrivacyPolicyError):
+            raise
+        except Exception:
+            raise HTTPException(
+                422, "Cannot verify vision model readiness or privacy settings."
+            ) from None
+
+    @agent_router.get("/chat_sessions/{chat_id}/images/{image_id}")
+    def chat_preview(
+        chat_id: int,
+        image_id: str,
+        operator: OperatorPrincipal = Depends(
+            require_operator_capability(OperatorCapability.WORKSPACE_READ)
+        ),
+    ):
+        image = chat_vision.preview(operator.workspace_id, chat_id, image_id)
+        return Response(
+            image.content,
+            media_type=image.media_type,
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @agent_router.delete("/chat_sessions/{chat_id}", status_code=204)
+    def delete_chat(
+        chat_id: int,
+        operator: OperatorPrincipal = Depends(
+            require_operator_capability(OperatorCapability.WORKSPACE_WRITE)
+        ),
+    ):
+        run_controls.cancel_chat(operator.workspace_id, chat_id)
+        chat_vision.delete_chat(operator.workspace_id, chat_id)
+        workspace_root_registry.set_workspace_root(operator.workspace_id, None, chat_id=chat_id)
+        return Response(status_code=204)
+
     @agent_router.get("/chat_sessions")
     async def get_chat_sessions():
         chat_sessions = get_all_chat_history()
@@ -1596,6 +1666,18 @@ def create_app(
     @app.exception_handler(media.MediaBusyError)
     async def media_busy_handler(_request, exc: media.MediaBusyError):
         return JSONResponse(status_code=409, content={"code": "media_busy", "detail": str(exc)})
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        # Pydantic normally echoes invalid inputs, including malformed data URLs.
+        if request.url.path.startswith(("/agent/complete_text", "/agent/vision/")) and (
+            not isinstance(exc.body, dict)
+            or any(field in exc.body for field in ("images", "image_ids", "image_consent"))
+        ):
+            return JSONResponse(
+                status_code=422, content={"detail": "Invalid chat attachment request."}
+            )
+        return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(PrivacyPolicyError)
     async def privacy_policy_error_handler(_request, exc: PrivacyPolicyError):

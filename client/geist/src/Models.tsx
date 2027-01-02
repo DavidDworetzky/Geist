@@ -332,6 +332,7 @@ export default function Models(): JSX.Element {
                 <span>
                   <strong>{artifact.display_name}</strong>
                   <small>{artifact.model_id}</small>
+                  {artifact.supports_vision && <span className="capability-pill">Vision</span>}
                 </span>
                 <span>
                   {artifact.quantization

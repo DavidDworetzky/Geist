@@ -368,7 +368,7 @@ class TestWorkflowExecutor:
         mock_update_step.assert_called_once()
         mock_update_run.assert_called_once()
 
-        assert result == mock_run
+        assert result == mock_update_run.return_value
 
     @patch('app.services.workflow_execution.create_workflow_run')
     @patch('app.services.workflow_execution.create_workflow_step_result')
@@ -426,7 +426,7 @@ class TestWorkflowExecutor:
         assert mock_update_step.call_count == 2
         mock_update_run.assert_called_once()
 
-        assert result == mock_run
+        assert result == mock_update_run.return_value
 
     @patch('app.services.workflow_execution.create_workflow_run')
     @patch('app.services.workflow_execution.create_workflow_step_result')
@@ -465,7 +465,29 @@ class TestWorkflowExecutor:
         with pytest.raises(Exception):  # noqa: B017 - engine raises bare Exception
             self.executor.execute_workflow(workflow, user_id=1, input_data=input_data)
 
-        # Verify error handling was called
-        mock_create_run.assert_called_once_with(1, 1, input_data)
-        mock_create_step.assert_called_once_with(1, 1, input_data)
-        mock_update_run.assert_called_once()  # Should be called to mark as failed
+        mock_create_run.assert_not_called()
+        mock_create_step.assert_not_called()
+        mock_update_run.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["llm", "agent", "adapter"])
+@pytest.mark.parametrize("background", [False, True])
+def test_preflight_blocks_later_step_before_any_work(kind, background):
+    import asyncio
+
+    from fastapi import HTTPException
+
+    from app.api.v1.endpoints.workflows import run_workflow
+    from app.services.workflow_execution import TriggerProcessor
+
+    db = Mock()
+    db.query.return_value.options.return_value.filter.return_value.first.return_value = Mock(
+        steps=[Mock(step_name="First", step_type="trigger"), Mock(step_name="Later", step_type=kind)]
+    )
+    with patch.object(TriggerProcessor, "process") as first, patch("app.services.job_queue.enqueue") as enqueue:
+        with pytest.raises(HTTPException) as err:
+            asyncio.run(run_workflow(1, {}, background, db, Mock(workspace_id=1)))
+        assert err.value.status_code == 400
+        assert f"Later ({kind})" in err.value.detail
+        first.assert_not_called()
+        enqueue.assert_not_called()

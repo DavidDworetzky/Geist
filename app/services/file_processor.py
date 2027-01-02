@@ -35,6 +35,9 @@ class FileProcessingService:
                 file_upload.file_data, file_upload.mime_type, file_upload.filename
             )
 
+            if extraction_result["success"] and not extraction_result["text"].strip():
+                extraction_result = {"success": False, "error": "Empty file. Upload a file with text."}
+
             if extraction_result["success"]:
                 # Clean the extracted text
                 cleaned_text = TextExtractionService.clean_extracted_text(extraction_result["text"])
@@ -138,7 +141,7 @@ class FileProcessingService:
             if not file_upload:
                 return {"success": False, "error": f"File with ID {file_id} not found"}
 
-            if file_upload.is_processed and not file_upload.processing_error:
+            if file_upload.is_processed and file_upload.extracted_text and not file_upload.processing_error:
                 return {
                     "success": True,
                     "message": "File already processed successfully. Use force=True to reprocess.",
@@ -150,15 +153,6 @@ class FileProcessingService:
             update_file_processing_status(
                 file_id=file_id, extracted_text=None, processing_error=None
             )
-            # Set is_processed back to False
-            from app.models.database.database import SessionLocal
-            from app.models.database.file_upload import FileUpload
-
-            with SessionLocal() as session:
-                db_file = session.query(FileUpload).filter_by(file_id=file_id).first()
-                if db_file:
-                    db_file.is_processed = False
-                    session.commit()
         except Exception as e:
             return {"success": False, "error": f"Failed to reset processing status: {str(e)}"}
 
@@ -177,7 +171,8 @@ class FileProcessingService:
             "file_id": file_upload.file_id,
             "filename": file_upload.filename,
             "is_processed": file_upload.is_processed,
-            "processing_error": file_upload.processing_error,
-            "has_extracted_text": bool(file_upload.extracted_text),
-            "text_length": len(file_upload.extracted_text) if file_upload.extracted_text else 0,
+            "processing_error": file_upload.visible_error,
+            "processing_status": file_upload.processing_status,
+            "has_extracted_text": file_upload.processing_status == "searchable",
+            "text_length": len(file_upload.searchable_text or ""),
         }

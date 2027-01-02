@@ -892,6 +892,35 @@ def test_explicit_cpu_starts_without_gpu_flags_and_reuses_same_runtime(tmp_path)
     manager.stop()
 
 
+def test_vision_projector_is_explicit_and_part_of_server_identity(tmp_path):
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUFmodel")
+    projector = tmp_path / "projector.gguf"
+    projector.write_bytes(b"GGUFvision")
+    calls = []
+
+    def process_factory(args, **_options):
+        calls.append(args)
+        return FakeProcess(args)
+
+    manager = LlamaServerManager(
+        environment={"GEIST_LLAMA_RUNTIME_ROOT": str(_runtime_tree(tmp_path))},
+        process_factory=process_factory,
+        health_probe=lambda *_args: None,
+        port_factory=lambda: 43123,
+        device_service=StaticDeviceService(),
+    )
+    try:
+        manager.start(model, "test/model", backend="cpu")
+        assert "--mmproj" not in calls[0]
+        vision = manager.start(model, "test/model", backend="cpu", projector_path=projector)
+        assert calls[1][calls[1].index("--mmproj") + 1] == str(projector.resolve())
+        assert manager.start(model, "test/model", backend="cpu", projector_path=projector) is vision
+        assert len(calls) == 2
+    finally:
+        manager.stop()
+
+
 def test_explicit_multiple_gpus_pass_exact_device_list(tmp_path):
     runtime = _runtime_tree(tmp_path)
     model = tmp_path / "model.gguf"

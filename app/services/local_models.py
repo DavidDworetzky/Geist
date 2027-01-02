@@ -33,6 +33,7 @@ from huggingface_hub import hf_hub_url
 
 from agents import model_ids
 from agents.architectures.llama_server_process import llama_server_runtime_available
+from agents.model_catalog import QWEN3_VL_MODEL
 from app.runtime_config import default_data_dir
 from app.services import history_encoder
 
@@ -55,7 +56,7 @@ DIRECTORY_FORMATS = {"snapshot", "bundle"}
 
 @dataclass(frozen=True)
 class LocalModelShard:
-    """One pinned file inside a split GGUF artifact."""
+    """One pinned GGUF file in a split model or model/projector pair."""
 
     filename: str
     size_bytes: int
@@ -108,6 +109,57 @@ class LocalModelArtifact:
     primary_weight: str | None = None
     primary_weight_size_bytes: int | None = None
     primary_weight_sha256: str | None = None
+    supports_vision: bool = False
+    projector_filename: str | None = None
+
+
+# Explicit allowlist for the complete offline processor, template and weights.
+_QWEN3_VL_MLX_FILES = {
+    "added_tokens.json": (707, "c0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680"),
+    "chat_template.jinja": (
+        5292,
+        "3636d0f0bd6bef02654cdffdc447b79cb2cef8ab02cc75267345946291a489e4",
+    ),
+    "chat_template.json": (
+        5502,
+        "6f8a6a55027e3da5160105556cda5dd69f6423f1c32645f6730d32de7773d0c4",
+    ),
+    "config.json": (7137, "6e992843f82cbaf02e8eae2f1c803f8a56f70951fa8a1f30fc1bf8d9ec2d7ec3"),
+    "generation_config.json": (
+        269,
+        "1e241830b48b397cb0900101421df5450baddc7adf01e5fc86b5615865f3bae4",
+    ),
+    "merges.txt": (1_671_853, "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"),
+    "model.safetensors": (
+        1_782_040_921,
+        "4750d95a2162829e127a94e83ac350d498d02070aab216c4687da48804a06ffb",
+    ),
+    "model.safetensors.index.json": (
+        82_780,
+        "30ba24b1c93436450f2e202de402058ecea7417cf66785d4c73e52d1575e6d97",
+    ),
+    "preprocessor_config.json": (
+        782,
+        "93585062a80db5e8ca038efc7726a3e6411d9db948472d81d63c6303993be8c5",
+    ),
+    "special_tokens_map.json": (
+        613,
+        "76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd",
+    ),
+    "tokenizer.json": (
+        11_422_654,
+        "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+    ),
+    "tokenizer_config.json": (
+        5445,
+        "81ec7bb9530159b326c0bef1d0b6c33d392090524014ea3f0123a3c1eb9c2af5",
+    ),
+    "video_preprocessor_config.json": (
+        817,
+        "59c5c9eb52182eb14c06ffb10ca9effd29adce5f238a95de23ca14a38dbd2cb1",
+    ),
+    "vocab.json": (2_776_833, "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"),
+}
 
 
 # Official Qwen GGUF metadata verified for the pinned artifact.  Keeping this
@@ -616,6 +668,51 @@ CURATED_LOCAL_ARTIFACTS: tuple[LocalModelArtifact, ...] = (
             ),
         ),
     ),
+    LocalModelArtifact(
+        id="qwen3-vl-2b-instruct-q4-k-m",
+        model_id=QWEN3_VL_MODEL,
+        display_name="Qwen3-VL 2B Instruct Q4_K_M + Q8 vision projector (GGUF)",
+        format="gguf",
+        backend="llama_server",
+        repo_id="Qwen/Qwen3-VL-2B-Instruct-GGUF",
+        revision="52d6c8ffea26cc873ac5ad116f8631268d7eb503",
+        filename="Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+        sha256="089d75c52f4b7ffc56ba998ffc50aae89fcafc755f9e7208aacca281dca6c2ae",
+        projector_filename="mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf",
+        size_bytes=1_552_463_168,
+        quantization="Q4_K_M",
+        license="Apache-2.0",
+        supports_vision=True,
+        shards=(
+            LocalModelShard(
+                "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+                1_107_409_952,
+                "089d75c52f4b7ffc56ba998ffc50aae89fcafc755f9e7208aacca281dca6c2ae",
+            ),
+            LocalModelShard(
+                "mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf",
+                445_053_216,
+                "f9a68fabba69c3b81e153367b2c7521030b0fa8bb0de400c9599c8e6725f9c82",
+            ),
+        ),
+    ),
+    LocalModelArtifact(
+        id="qwen3-vl-2b-instruct-mlx-4bit",
+        model_id=QWEN3_VL_MODEL,
+        display_name="Qwen3-VL 2B Instruct 4-bit (MLX Vision)",
+        format="snapshot",
+        filename="snapshot",
+        backend="mlx_llama",
+        runtime="mlx_vlm",
+        validation_profile="qwen3_vl_mlx",
+        repo_id="mlx-community/Qwen3-VL-2B-Instruct-4bit",
+        revision="9c4f5209e57b31f4b9dfba735de3fb983739c9cc",
+        allow_patterns=tuple(_QWEN3_VL_MLX_FILES),
+        size_bytes=sum(size for size, _ in _QWEN3_VL_MLX_FILES.values()),
+        quantization="4-bit",
+        license="Apache-2.0",
+        supports_vision=True,
+    ),
 )
 
 
@@ -795,6 +892,9 @@ def _resolve_nemo_speech_library(
 def local_artifact_runtime_status(artifact: LocalModelArtifact) -> tuple[bool, str | None]:
     """Return runtime availability separately from platform compatibility."""
 
+    if artifact.runtime == "mlx_vlm":
+        ready = importlib.util.find_spec("mlx_vlm") is not None
+        return ready, None if ready else "Apple Silicon vision requires the local-mlx extra."
     if artifact.runtime == "mlx_audio":
         required_modules = ["mlx_audio"]
         if artifact.validation_profile == "kokoro_tts_mlx":
@@ -968,6 +1068,11 @@ class LocalModelManager:
             total_size += shard.size_bytes
         if shards[0].filename != artifact.filename:
             raise ValueError(f"Primary GGUF filename does not match first shard for {artifact.id}")
+        if artifact.supports_vision and (
+            artifact.projector_filename not in seen
+            or artifact.projector_filename == artifact.filename
+        ):
+            raise ValueError(f"Missing pinned GGUF vision projector for {artifact.id}")
         if artifact.size_bytes is not None and total_size != artifact.size_bytes:
             raise ValueError(
                 f"Combined GGUF shard size {total_size} does not match expected "
@@ -1286,6 +1391,18 @@ class LocalModelManager:
                 history_encoder.verify_files(path, cancel, digests=verify_weights)
             except CancelledError:
                 raise ModelDownloadCancelledError("Model download was cancelled") from None
+        elif artifact.validation_profile == "qwen3_vl_mlx":
+            # mlx-vlm loads every safetensors file it finds, including stale partials.
+            if any(item.name not in _QWEN3_VL_MLX_FILES for item in path.glob("*.safetensors")):
+                raise ValueError("Unexpected MLX vision weights")
+            for name, (size, digest) in _QWEN3_VL_MLX_FILES.items():
+                if cancel and cancel.is_set():
+                    raise ModelDownloadCancelledError("Model download was cancelled")
+                item = path / name
+                if item.is_symlink() or not item.is_file() or item.stat().st_size != size:
+                    raise ValueError(f"Missing or incomplete MLX vision file: {name}")
+                if verify_weights and _sha256_file(item) != digest:
+                    raise ValueError(f"MLX vision SHA-256 mismatch: {name}")
         elif artifact.validation_profile == "kokoro_tts_mlx":
             kokoro_required = (
                 "config.json",
@@ -2580,6 +2697,29 @@ def history_encoder_store() -> LocalModelManager:
 
 _default_manager: LocalModelManager | None = None
 _default_manager_lock = threading.Lock()
+
+
+def vision_artifact_ready(status: Mapping[str, Any]) -> bool:
+    """A model name alone does not establish an installed vision runtime."""
+    return (
+        status.get("source") == "curated"
+        and status.get("supports_vision") is True
+        and status.get("supported") is True
+        and status.get("runtime_ready") is True
+        and status.get("status") == "installed"
+    )
+
+
+def local_vision_ready(model_id: str, artifact_id: str | None = None) -> bool:
+    """Cheap preflight. The runner verifies file digests again before loading."""
+    manager = get_local_model_manager()
+    try:
+        artifact = manager.find_artifact(artifact_id or model_id)
+    except KeyError:
+        return False
+    if artifact.model_id.casefold() != model_id.casefold() or not artifact.supports_vision:
+        return False
+    return vision_artifact_ready(manager.status(artifact.id))
 
 
 def get_local_model_manager() -> LocalModelManager:

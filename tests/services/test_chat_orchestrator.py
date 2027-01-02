@@ -1479,13 +1479,15 @@ def test_disconnect_explicitly_closes_backend_even_if_iterator_is_retained():
     assert closed == [True]
 
 
-@pytest.mark.parametrize("ending", ["malformed", "disconnect", "cancel"])
+@pytest.mark.parametrize("ending", ["malformed", "disconnect", "cancel", "runner_stops"])
 def test_partial_streamed_prose_is_persisted_once_without_unvalidated_tools(ending):
     from agents.architectures.chat_template_tools import ToolResponseStream
 
     def responses(*args):
         parser = ToolResponseStream({"safe": "web.search"})
         yield ModelEvent.text_delta(parser.feed("Working. "))
+        if ending == "runner_stops":
+            return
         parser.feed("<tool_call>{bad}</tool_call>")
 
     controls = RunControlRegistry()
@@ -1514,6 +1516,9 @@ def test_partial_streamed_prose_is_persisted_once_without_unvalidated_tools(endi
             next(event for event in events if event.event == "error").payload["code"]
             == "malformed_tool_call"
         )
+    elif ending == "runner_stops":
+        assert controls.cancel(run_id, workspace_id=1)
+        assert [item.event for item in stream] == ["cancelled"]
     else:
         if ending == "cancel":
             assert controls.cancel(run_id, workspace_id=1)

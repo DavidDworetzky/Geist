@@ -2,6 +2,7 @@ import { useEffect, useReducer, useRef, useState } from 'react';
 import { UserSettings } from './useUserSettings';
 import {
   ActiveChatTurn,
+  ChatImageRequest,
   ChatTurnResult,
   CompleteTextResponse,
   ModelLoadStatus,
@@ -22,7 +23,7 @@ const AGENT_TYPE_MAPPING = {
 const DEFAULT_AGENT_TYPE = "LOCALAGENT";
 const MODEL_STATUS_POLL_DELAYS_MS = [1000, 2000, 5000] as const;
 
-const getAgentTypeFromSettings = (settings: UserSettings | null): string => {
+export const getAgentTypeFromSettings = (settings: UserSettings | null): string => {
   if (!settings) {
     return DEFAULT_AGENT_TYPE;
   }
@@ -289,6 +290,7 @@ export const chatStreamReducer = (
       };
     case 'FINAL': {
       const completedTurn: ChatTurnResult = {
+        image_ids: action.data.image_ids,
         run_id: action.data.run_id ?? state.activeTurn?.run_id ?? null,
         prompt: state.activeTurn?.prompt ?? action.prompt,
         message: normalizeMessage(action.data.message),
@@ -595,6 +597,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
       folder_id: number | null;
     },
     execution?: {
+      attachments?: ChatImageRequest;
       signal?: AbortSignal;
       agenticMode?: boolean;
       sideContext?: {
@@ -642,6 +645,7 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
           prompt,
           ...params,
           ...memorySettings,
+          ...execution?.attachments,
           ...(execution?.agenticMode === undefined ? {} : { agentic_mode: execution.agenticMode }),
         }),
         signal: abortController.signal,
@@ -650,6 +654,13 @@ const useCompleteText = (userSettings: UserSettings | null = null) => {
       if (!ownsStream()) return;
 
       if (!response.ok) {
+        if (execution?.attachments) {
+          const failure = await response.json().catch(() => null);
+          if (!ownsStream()) return;
+          throw new Error(typeof failure?.detail === 'string'
+            ? failure.detail
+            : 'Could not send screenshots. Check the images and your selected vision model.');
+        }
         throw new Error('Failed to complete text');
       }
 

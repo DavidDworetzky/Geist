@@ -1,16 +1,15 @@
+import { isSearchable, ProcessingInfo } from '../Utils/fileStatus';
 import React, { useState, useEffect } from 'react';
 import { acknowledgeModalBackdrop } from '../Utils/modalFeedback';
 import { createPortal } from 'react-dom';
 
-interface FileItem {
+interface FileItem extends ProcessingInfo {
   file_id: number;
   filename: string;
   original_filename: string;
   file_size: number;
   mime_type: string;
   upload_date: string;
-  is_processed: boolean;
-  processing_error?: string;
 }
 
 interface FileSelectionModalProps {
@@ -49,7 +48,7 @@ const FileSelectionModal: React.FC<FileSelectionModalProps> = ({
       }
 
       const data = await response.json();
-      const processedFiles = (data.files || []).filter((f: FileItem) => f.is_processed);
+      const processedFiles = (data.files || []).filter(isSearchable);
       setFiles(processedFiles);
       setFilteredFiles(processedFiles);
     } catch (err) {

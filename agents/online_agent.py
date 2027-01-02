@@ -671,6 +671,11 @@ class OnlineAgent(BaseAgent):
         payload = apply_zdr_payload_policy(payload, base_url=self.base_url)
 
         text_parts: list[str] = []
+        if any(message.images for message in messages):
+            from app.services.privacy_policy import is_openrouter_endpoint
+
+            if is_openrouter_endpoint(self.base_url):
+                payload.setdefault("provider", {})["allow_fallbacks"] = False
         call_parts: dict[int, dict[str, str]] = {}
         reasoning_details: list[dict[str, Any]] = []
         finish_reason: str | None = None
@@ -804,7 +809,25 @@ class OnlineAgent(BaseAgent):
                     }
                 )
             else:
-                result.append({"role": "user", "content": message.content or ""})
+                if message.images:
+                    parts: list[dict[str, Any]] = []
+                    for url in message.images:
+                        header, data = url.split(",", 1)
+                        parts.append(
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": header[5:].split(";")[0],
+                                    "data": data,
+                                },
+                            }
+                        )
+                    if message.content:
+                        parts.append({"type": "text", "text": message.content})
+                    result.append({"role": "user", "content": parts})
+                else:
+                    result.append({"role": "user", "content": message.content or ""})
         return ("\n\n".join(system_parts) or None), result
 
     def _stream_anthropic_model_turn(
@@ -885,6 +908,21 @@ class OnlineAgent(BaseAgent):
         cancellation: Event | None = None,
     ) -> Iterator[ModelEvent]:
         """Normalize provider-native tool calls into Geist's small Python contract."""
+        # An image is authorized for one destination. Do not replay it on a
+        # backup or include an upstream error body in logs or SSE.
+        if any(message.images for message in messages):
+            if cancellation is not None and cancellation.is_set():
+                return
+            try:
+                stream = (
+                    self._stream_anthropic_model_turn
+                    if self._is_anthropic()
+                    else self._stream_openai_model_turn
+                )
+                yield from stream(messages, tools, config)
+            except Exception:
+                raise NativeProviderError("Vision request failed", retryable=False) from None
+            return
         last_error: Exception | None = None
         for attempt in range(max(1, self.max_retries)):
             if cancellation is not None and cancellation.is_set():

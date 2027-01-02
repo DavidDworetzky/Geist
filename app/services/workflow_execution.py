@@ -228,106 +228,8 @@ class CustomProcessor(StepProcessor):
             raise Exception(f"Custom step '{step.step_name}' failed: {str(e)}") from e
 
 
-class LLMProcessor(StepProcessor):
-    """Processes LLM steps that use language models."""
-
-    def process(self, step: WorkflowStep, input_data: dict[str, Any]) -> dict[str, Any]:
-        """Process an LLM step."""
-        try:
-            command_config = {}
-            if step.command_str:
-                try:
-                    command_config = json.loads(step.command_str)
-                except json.JSONDecodeError:
-                    command_config = {"prompt": step.command_str}
-
-            data = input_data.get("data", input_data)
-
-            # For now, simulate LLM processing
-            prompt = command_config.get("prompt", "Process this data")
-
-            result = {
-                "original_data": data,
-                "llm_prompt": prompt,
-                "llm_response": f"Processed data based on prompt: {prompt}",
-                "mock_llm_output": True
-            }
-
-            return {
-                "data": result,
-                "step_name": step.step_name,
-                "llm_config": command_config
-            }
-        except Exception as e:
-            raise Exception(f"LLM step '{step.step_name}' failed: {str(e)}") from e
-
-
-class AgentProcessor(StepProcessor):
-    """Processes AGENT steps that run agent flows."""
-
-    def process(self, step: WorkflowStep, input_data: dict[str, Any]) -> dict[str, Any]:
-        """Process an agent step."""
-        try:
-            command_config = {}
-            if step.command_str:
-                try:
-                    command_config = json.loads(step.command_str)
-                except json.JSONDecodeError:
-                    command_config = {"agent": step.command_str}
-
-            data = input_data.get("data", input_data)
-
-            # Simulate agent processing
-            agent_name = command_config.get("agent", "default_agent")
-
-            result = {
-                "original_data": data,
-                "agent_name": agent_name,
-                "agent_response": f"Agent {agent_name} processed the data",
-                "mock_agent_output": True
-            }
-
-            return {
-                "data": result,
-                "step_name": step.step_name,
-                "agent_config": command_config
-            }
-        except Exception as e:
-            raise Exception(f"Agent step '{step.step_name}' failed: {str(e)}") from e
-
-
-class AdapterProcessor(StepProcessor):
-    """Processes ADAPTER steps that send data to external systems."""
-
-    def process(self, step: WorkflowStep, input_data: dict[str, Any]) -> dict[str, Any]:
-        """Process an adapter step."""
-        try:
-            command_config = {}
-            if step.command_str:
-                try:
-                    command_config = json.loads(step.command_str)
-                except json.JSONDecodeError:
-                    command_config = {"adapter": step.command_str}
-
-            data = input_data.get("data", input_data)
-
-            # Simulate adapter processing
-            adapter_name = command_config.get("adapter", "default_adapter")
-
-            result = {
-                "sent_data": data,
-                "adapter_name": adapter_name,
-                "adapter_response": f"Data sent to {adapter_name}",
-                "mock_adapter_output": True
-            }
-
-            return {
-                "data": result,
-                "step_name": step.step_name,
-                "adapter_config": command_config
-            }
-        except Exception as e:
-            raise Exception(f"Adapter step '{step.step_name}' failed: {str(e)}") from e
+class UnsupportedWorkflowError(ValueError):
+    """A draft that must be edited before a run can be started."""
 
 
 class WorkflowExecutor:
@@ -342,50 +244,44 @@ class WorkflowExecutor:
             WorkflowStepType.REDUCE: functional_processor,
             WorkflowStepType.EXPAND: functional_processor,
             WorkflowStepType.CUSTOM: CustomProcessor(),
-            WorkflowStepType.LLM: LLMProcessor(),
-            WorkflowStepType.AGENT: AgentProcessor(),
-            WorkflowStepType.ADAPTER: AdapterProcessor(),
         }
+
+    def validate(self, workflow: Workflow) -> None:
+        """Check every step before queue admission or any processor side effects."""
+        if not workflow.steps:
+            raise UnsupportedWorkflowError("Workflow has no steps to execute")
+        supported = {kind.value for kind in self.processors}
+        blocked = [
+            f"{step.step_name} ({step.step_type})"
+            for step in workflow.steps
+            if step.step_type not in supported
+        ]
+        if blocked:
+            raise UnsupportedWorkflowError(
+                "Execution is unavailable for " + ", ".join(blocked)
+                + ". Change or remove these steps before running."
+            )
 
     def execute_workflow(self, workflow: Workflow, user_id: int, input_data: dict[str, Any] | None = None) -> WorkflowRun:
         """Execute a workflow synchronously."""
-        # Create workflow run record
+        self.validate(workflow)
         run = create_workflow_run(workflow.workflow_id, user_id, input_data)
 
         try:
             # Sort steps by display position (simple ordering for now)
-            sorted_steps = sorted(workflow.steps, key=lambda s: (s.display_y, s.display_x))
+            sorted_steps = sorted(workflow.steps, key=lambda s: (s.display_y or 0, s.display_x or 0, s.step_id))
 
             # Execute each step in sequence
             current_data = input_data or {}
-            step_results = []
 
             for step in sorted_steps:
+                step_result = create_workflow_step_result(run.run_id, step.step_id, current_data)
                 try:
-                    # Create step result record
-                    step_result = create_workflow_step_result(run.run_id, step.step_id, current_data)
-
-                    # Get the appropriate processor
-                    step_type = WorkflowStepType(step.step_type)
-                    processor = self.processors.get(step_type)
-
-                    if not processor:
-                        raise Exception(f"No processor found for step type: {step.step_type}")
-
-                    # Process the step
-                    output_data = processor.process(step, current_data)
-
-                    # Update step result
+                    processor = self.processors[WorkflowStepType(step.step_type)]
+                    current_data = processor.process(step, current_data)
                     update_workflow_step_result(
-                        step_result.result_id,
-                        WorkflowRunStatus.COMPLETED,
-                        output_data
+                        step_result.result_id, WorkflowRunStatus.COMPLETED, current_data
                     )
-
-                    # Use this step's output as input for next step
-                    current_data = output_data
-                    step_results.append(step_result)
-
                 except Exception as e:
                     # Update step result with error
                     update_workflow_step_result(
@@ -395,14 +291,15 @@ class WorkflowExecutor:
                     )
                     raise
 
-            # Update workflow run as completed
-            update_workflow_run_status(
+            completed = update_workflow_run_status(
                 run.run_id,
                 WorkflowRunStatus.COMPLETED,
                 output_data=current_data
             )
 
-            return run
+            if completed is None:
+                raise RuntimeError('Workflow run disappeared before completion')
+            return completed
 
         except Exception as e:
             # Update workflow run as failed

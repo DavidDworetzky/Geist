@@ -5,6 +5,9 @@ import Chat from './Chat';
 import { installResizeObserverMock } from './testUtils/mockResizeObserver';
 
 const mockPrepareNewChat = jest.fn();
+const mockCompleteText = jest.fn();
+let mockMemoryEnabled = true;
+let mockAssignedId: number | null = null;
 const mockSetScope = jest.fn(async () => true);
 const mockSetChatFolder = jest.fn(async () => true);
 const mockRefreshChatSessions = jest.fn();
@@ -49,9 +52,10 @@ jest.mock('./Hooks/useGetChatSessions', () => ({
 
 jest.mock('./Hooks/useCompleteText', () => ({
   __esModule: true,
+  getAgentTypeFromSettings: jest.requireActual('./Hooks/useCompleteText').getAgentTypeFromSettings,
   default: () => ({
     prompt: null,
-    completeText: jest.fn(),
+    completeText: mockCompleteText,
     cancelGeneration: jest.fn(),
     resetChatSession: jest.fn(),
     loading: false,
@@ -59,7 +63,7 @@ jest.mock('./Hooks/useCompleteText', () => ({
     completedText: null,
     completedTurn: mockCompletedTurn,
     activeTurn: mockActiveTurn,
-    state_chat_id: null
+    state_chat_id: mockAssignedId
   })
 }));
 
@@ -132,7 +136,7 @@ jest.mock('./Hooks/useChatMemory', () => ({
   },
   default: () => ({
     settings: {
-      memory_enabled: true,
+      memory_enabled: mockMemoryEnabled,
       memory_mode: 'public',
       folder_id: null,
       effective_scope: 'public',
@@ -214,6 +218,9 @@ describe('Chat history panel', () => {
     window.localStorage.clear();
     jest.clearAllMocks();
     mockCompletedTurn = null;
+    mockMemoryEnabled = true;
+    mockAssignedId = null;
+    mockCompleteText.mockReset();
     mockActiveTurn = null;
     mockUserSettings = null;
     mockLocalRuntimeStatus = null;
@@ -225,8 +232,190 @@ describe('Chat history panel', () => {
   const originalScroll = HTMLElement.prototype.scrollIntoView;
   afterEach(() => {
     mockUseRealTranscript = false;
+    jest.restoreAllMocks();
     global.fetch = originalFetch;
     HTMLElement.prototype.scrollIntoView = originalScroll;
+  });
+
+  function openChat(path = '/chat') {
+    mockUseRealTranscript = true;
+    return render(<MemoryRouter initialEntries={[path]}>
+      <Link to="/chat/99">Other chat</Link>
+      <Routes>
+        <Route path="/chat" element={<Chat />} />
+        <Route path="/chat/:chatId" element={<Chat />} />
+      </Routes>
+    </MemoryRouter>);
+  }
+
+  function send(message: string) {
+    const input = screen.getByRole('textbox', { name: 'Message' });
+    fireEvent.change(input, { target: { value: message } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+  }
+
+  function pasteScreenshot() {
+    jest.spyOn(window, 'Image').mockImplementation(() => {
+      const image = document.createElement('img');
+      void Promise.resolve().then(() => image.dispatchEvent(new Event('load')));
+      return image;
+    });
+    fireEvent.paste(screen.getByRole('textbox', { name: 'Message' }), {
+      clipboardData: { files: [new File(['abc'], 'example.png', { type: 'image/png' })] },
+    });
+  }
+
+  const response = (body: unknown, ok = true) => ({ ok, json: async () => body } as Response);
+  const emptyHistory = { total_messages: 0, chat_history: [] };
+
+  it('blocks a text-only model before uploading any bytes and keeps the draft editable', async () => {
+    mockUserSettings = { default_agent_type: 'online' };
+    const request = jest.fn().mockResolvedValue(response({ detail: 'Select a vision model.' }, false));
+    global.fetch = request;
+    openChat();
+    pasteScreenshot();
+    expect(await screen.findByAltText('Screenshot 1')).toHaveAttribute('src', 'data:image/png;base64,YWJj');
+    fireEvent.click(screen.getByRole('button', { name: 'Enlarge screenshot 1' }));
+    expect(screen.getByRole('dialog', { name: 'Screenshot preview' })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Close preview' }));
+    expect(request).not.toHaveBeenCalled();
+    send('Read this');
+    expect(await screen.findByText('Select a vision model.')).toBeInTheDocument();
+    expect(request.mock.calls[0][0]).toBe('/agent/vision/preflight');
+    expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({
+      agent_type: 'HTTPAGENT', chat_id: null, image_ids: [], temporary_images: false,
+    });
+    expect(mockCompleteText).not.toHaveBeenCalled();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Read this');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove screenshot 1' }));
+    send('Text only');
+    await waitFor(() => expect(mockCompleteText).toHaveBeenCalledWith('Text only', null, expect.anything()));
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks before sharing a saved screenshot, preserves a declined draft and binds approval to the request', async () => {
+    mockUserSettings = { default_agent_type: 'online' };
+    const request = jest.fn().mockResolvedValueOnce(response({
+      total_messages: 1, chat_history: [{ user: 'Look', ai: 'OK', image_ids: ['pic1'] }],
+    })).mockResolvedValue(response({
+      consent_required: true, provider: 'OnlineAI', destination: 'api.example.test', model: 'vision',
+      image_consent: 'approved-destination',
+    }));
+    global.fetch = request;
+    mockCompleteText.mockImplementation(async (_prompt, _id, _settings, execution) => execution.onFinal({}));
+    openChat('/chat/42');
+    expect(await screen.findByAltText('Saved screenshot 1')).toHaveAttribute('src', '/agent/chat_sessions/42/images/pic1');
+    fireEvent.click(screen.getByRole('button', { name: 'Reuse screenshot 1' }));
+    send('Check again');
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent('OnlineAI (api.example.test)');
+    expect(mockCompleteText).not.toHaveBeenCalled();
+    fireEvent.keyDown(within(dialog).getByText('Keep editing'), { key: 'Escape' });
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Check again');
+    expect(screen.getByAltText('Screenshot 1')).toBeInTheDocument();
+    send('Check again');
+    fireEvent.click(await screen.findByRole('button', { name: 'Send screenshots' }));
+    await waitFor(() => expect(mockCompleteText).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(request.mock.calls[2][1].body)).toMatchObject({ chat_id: 42, image_ids: ['pic1'] });
+    expect(mockCompleteText.mock.calls[0][3].attachments).toEqual({
+      images: [], image_ids: ['pic1'], temporary_images: false, image_consent: 'approved-destination',
+    });
+    expect(screen.queryByAltText('Screenshot 1')).not.toBeInTheDocument();
+    expect(screen.getByAltText('Saved screenshot 1')).toBeInTheDocument();
+  });
+
+  it('keeps Incognito images only for follow-ups in the current chat', async () => {
+    mockUserSettings = { privacy_mode: 'local_only', default_agent_type: 'default' };
+    mockMemoryEnabled = false;
+    const request = jest.fn(async url => response(String(url).includes('/vision/')
+      ? { consent_required: false, image_consent: null }
+      : emptyHistory));
+    global.fetch = request;
+    mockCompleteText.mockImplementation(async (_prompt, _id, _settings, execution) => {
+      mockAssignedId = 42;
+      execution.onFinal({});
+    });
+    openChat();
+    pasteScreenshot();
+    expect(await screen.findByText(/Included in follow-ups/)).toBeInTheDocument();
+    expect(screen.getByText(/Saved text may still describe the image/)).toBeInTheDocument();
+    send('What is this?');
+    await waitFor(() => expect(mockCompleteText).toHaveBeenCalledTimes(1));
+    expect(mockCompleteText.mock.calls[0][3].attachments).toEqual({
+      images: ['data:image/png;base64,YWJj'], image_ids: [], image_consent: null, temporary_images: true,
+    });
+    await waitFor(() => expect(request).toHaveBeenCalledWith('/agent/chat_history/42/paginated?page=1&page_size=20'));
+    send('And the color?');
+    await waitFor(() => expect(mockCompleteText).toHaveBeenCalledTimes(2));
+    expect(mockCompleteText.mock.calls[1][3].attachments).toEqual(mockCompleteText.mock.calls[0][3].attachments);
+    expect(mockCompleteText.mock.calls[1][1]).toEqual(42);
+    expect(JSON.stringify(window.localStorage)).not.toContain('base64');
+    fireEvent.click(screen.getByText('Other chat'));
+    expect(screen.queryByAltText('Screenshot 1')).not.toBeInTheDocument();
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(4));
+  });
+
+  it('discards pending preflight on navigation, including late approvals', async () => {
+    let resolve!: (value: Response) => void;
+    const preflight = new Promise<Response>(done => { resolve = done; });
+    global.fetch = jest.fn().mockReturnValueOnce(preflight).mockResolvedValue(response(emptyHistory));
+    mockUserSettings = { default_agent_type: 'online' };
+    openChat();
+    pasteScreenshot();
+    await screen.findByAltText('Screenshot 1');
+    send('Review');
+    fireEvent.click(screen.getByText('Other chat'));
+    await act(async () => { resolve(response({ consent_required: false, image_consent: 'previous-chat' })); });
+    expect(mockCompleteText).not.toHaveBeenCalled();
+    expect(screen.queryByAltText('Screenshot 1')).not.toBeInTheDocument();
+  });
+
+  it('drops Incognito screenshots before switching back to regular mode', async () => {
+    mockUserSettings = { privacy_mode: 'local_only', default_agent_type: 'default' };
+    mockMemoryEnabled = false;
+    const view = () => <MemoryRouter initialEntries={['/chat']}><Chat /></MemoryRouter>;
+    const { rerender } = render(view());
+    pasteScreenshot();
+    await screen.findByAltText('Screenshot 1');
+    mockUserSettings = { privacy_mode: 'standard', default_agent_type: 'online' };
+    rerender(view());
+    expect(screen.queryByAltText('Screenshot 1')).not.toBeInTheDocument();
+    send('Leave it here');
+    await waitFor(() => expect(mockCompleteText).toHaveBeenCalledWith('Leave it here', null, expect.anything()));
+  });
+
+  it('rejects unsupported and excessive images before reading files', async () => {
+    global.fetch = jest.fn();
+    openChat();
+    const input = screen.getByRole('textbox', { name: 'Message' });
+    const file = new File(['abc'], 'image.png', { type: 'image/png' });
+    fireEvent.drop(input, { dataTransfer: { files: Array(5).fill(file) } });
+    expect(screen.getByRole('alert')).toHaveTextContent('up to four');
+    fireEvent.drop(input, { dataTransfer: { files: [new File(['abc'], 'image.svg', { type: 'image/svg+xml' })] } });
+    expect(screen.getByRole('alert')).toHaveTextContent('PNG or JPEG');
+    Object.defineProperty(file, 'size', { value: 8 * 1024 * 1024 + 1 });
+    fireEvent.drop(input, { dataTransfer: { files: [file] } });
+    expect(screen.getByRole('alert')).toHaveTextContent('8 MiB each');
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('requires confirmation to delete a chat and clears its cached title on success', async () => {
+    const confirm = jest.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    window.localStorage.setItem('geist.chatTitles', JSON.stringify({ 42: 'Example' }));
+    global.fetch = jest.fn().mockResolvedValue(response(emptyHistory));
+    openChat('/chat/42');
+    fireEvent.click(screen.getByRole('button', { name: 'Expand chat history' }));
+    const trigger = screen.getByRole('button', { name: 'Chat options for Example' });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete chat' }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('saved screenshots'));
+    expect(global.fetch).not.toHaveBeenCalledWith('/agent/chat_sessions/42', expect.anything());
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete chat' }));
+    await waitFor(() => expect(mockPrepareNewChat).toHaveBeenCalled());
+    expect(global.fetch).toHaveBeenCalledWith('/agent/chat_sessions/42', { method: 'DELETE' });
+    expect(window.localStorage.getItem('geist.chatTitles')).toBe('{}');
+    expect(mockRefreshChatSessions).toHaveBeenCalled();
   });
 
   async function openCitation(changed: boolean) {

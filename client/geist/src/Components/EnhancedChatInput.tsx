@@ -15,6 +15,7 @@ interface EnhancedChatInputProps {
   onChange: (value: string) => void;
   onSubmit: (message: string) => void;
   disabled?: boolean;
+  sendDisabled?: boolean;
   placeholder?: string;
   rows?: number;
   handleKeyDown?: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
@@ -74,6 +75,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   onChange,
   onSubmit,
   disabled = false,
+  sendDisabled = false,
   placeholder = 'Type your message...',
   rows = 3,
   handleKeyDown: externalHandleKeyDown,
@@ -258,7 +260,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
   };
 
   const handleSubmit = () => {
-    if (value.trim() && !disabled && !isRecording && !isProcessing) {
+    if (value.trim() && !disabled && !sendDisabled && !isRecording && !isProcessing) {
       onSubmit(value);
     }
   };
@@ -488,7 +490,7 @@ const EnhancedChatInput: React.FC<EnhancedChatInputProps> = ({
           {!live && <button
             type="button"
             onClick={handleSubmit}
-            disabled={disabled || isRecording || isProcessing || !value.trim()}
+            disabled={disabled || sendDisabled || isRecording || isProcessing || !value.trim()}
             className="send-button"
           >
             {submitLabel}
