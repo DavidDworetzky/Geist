@@ -453,6 +453,39 @@ def test_openrouter_deepseek_v4_pro_0813_metadata_is_explicit_and_server_backed(
     assert get_provider_endpoint(pro.provider) == "https://openrouter.ai/api/v1"
 
 
+def test_openrouter_mistral_5_nano_metadata_is_explicit_and_server_backed():
+    nano = get_model_spec("mistralai/mistral-5-nano")
+
+    assert nano is not None
+    assert nano.provider == "openrouter"
+    assert nano.backend == "openai_compatible"
+    assert nano.local is False
+    assert nano.family == "mistral"
+    assert nano.context_window == 1048576
+    assert nano.max_output_tokens == 262144
+    assert nano.parameter_count == "95.2B"
+    assert nano.activated_parameters == "6.7B"
+    assert nano.supports_vision is True
+    assert nano.supports_function_calling is True
+    assert nano.supports_reasoning is True
+    assert nano.supports_streaming is True
+    assert nano.recommended is True
+    assert nano.mandatory_reasoning_effort == "high"
+    assert nano.unsupported_parameters == ("n", "temperature")
+    assert nano.aliases == ("mistralai/mistral-5-nano-20261217",)
+    assert resolve_request_spec(nano.aliases[0]) is nano
+    assert nano.performance_note is not None
+    assert "OpenRouter ZDR" in nano.performance_note
+    assert get_provider_endpoint(nano.provider) == "https://openrouter.ai/api/v1"
+    assert infer_model_spec("mistralai/mistral-5-nano-preview") is nano
+    assert infer_model_spec("mistral-5-0-nano") is nano
+    hf_spec = infer_model_spec("mistralai/NemoChonk-Nano-95B-A7B-Preview")
+    assert hf_spec is not None
+    assert hf_spec.local is False
+    assert hf_spec.provider == "self-hosted"
+    assert hf_spec.parameter_count == "95B"
+
+
 def test_openrouter_particle1_metadata_is_explicit_and_server_backed():
     particle = get_model_spec("particle-ai/particle-1")
 
@@ -993,6 +1026,9 @@ def test_existing_llama_id_preserves_optimized_runner():
         "minimax/minimax-m4-20261203",
         "deepseek/deepseek-v4-pro-0813",
         "deepseek/deepseek-v4-pro-20260813",
+        "mistralai/mistral-5-nano",
+        "mistralai/mistral-5-nano-20261217",
+        "mistralai/mistral-5-nano-preview",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -1083,6 +1119,9 @@ def test_google_gemini_model_infers_compatible_endpoint(model_id):
         "minimax/minimax-m4-20261203",
         "deepseek/deepseek-v4-pro-0813",
         "deepseek/deepseek-v4-pro-20260813",
+        "mistralai/mistral-5-nano",
+        "mistralai/mistral-5-nano-20261217",
+        "mistralai/mistral-5-nano-preview",
         "fireworks/ember-1",
         "inception/mercury-3",
         "inclusionai/ling-3.1-flash",
@@ -1272,6 +1311,10 @@ def test_model_routes_serialize_string_backed_providers():
     )
     assert any(
         model.id == "deepseek/deepseek-v4-pro-0813"
+        for model in response.providers["openrouter"]
+    )
+    assert any(
+        model.id == "mistralai/mistral-5-nano"
         for model in response.providers["openrouter"]
     )
     assert any(model.id == "fireworks/ember-1" for model in response.providers["openrouter"])
