@@ -371,6 +371,21 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         performance_note="Uses the underlying Qwen architecture and generic runner.",
     ),
     ModelSpec(
+        "ggml-org/Qwen4-35B-A3B-GGUF",
+        "Qwen4 35B A3B (Local, GGUF)",
+        "qwen",
+        backend="llama_server",
+        context_window=1_048_576,
+        supports_reasoning=True,
+        supports_streaming=True,
+        parameter_count="35B",
+        activated_parameters="3B",
+        performance_note=(
+            "Text-only Q4_K_M download (~32.9 GB). Requires llama.cpp b13368 or newer "
+            "on Windows or Linux x64. Context capacity depends on available memory."
+        ),
+    ),
+    ModelSpec(
         "deepseek-ai/DeepSeek-V4.1-Flash-1214",
         "DeepSeek V4.1 Flash 1214 (Local, GGUF)",
         "deepseek",
@@ -850,11 +865,20 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
         ),
     ),
     ModelSpec(
-        "ibm-granite/granite-4.2-8b", "IBM Granite 4.2 8B", "granite",
-        provider="openrouter", backend="openai_compatible", context_window=131072,
-        max_output_tokens=117964, supports_function_calling=True,
-        supports_reasoning=True, supports_streaming=True, recommended=True,
-        parameter_count="8B", unsupported_parameters=("n",), local=False,
+        "ibm-granite/granite-4.2-8b",
+        "IBM Granite 4.2 8B",
+        "granite",
+        provider="openrouter",
+        backend="openai_compatible",
+        context_window=131072,
+        max_output_tokens=117964,
+        supports_function_calling=True,
+        supports_reasoning=True,
+        supports_streaming=True,
+        recommended=True,
+        parameter_count="8B",
+        unsupported_parameters=("n",),
+        local=False,
         performance_note=(
             "Low-cost IBM reasoning model with native tools and structured outputs. "
             "The current OpenRouter service has one CoreWeave BF16 endpoint; enforce "

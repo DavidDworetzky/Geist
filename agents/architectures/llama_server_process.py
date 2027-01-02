@@ -6,6 +6,7 @@ import atexit
 import logging
 import os
 import platform
+import re
 import secrets
 import socket
 import subprocess  # nosec B404 - argv-only lifecycle of the configured local inference server
@@ -14,6 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -210,10 +212,29 @@ def default_llama_runtime_root(
     return Path(__file__).resolve().parents[2] / "runtime" / "llama.cpp"
 
 
+@lru_cache(maxsize=16)
+def _llama_server_build(server: Path, modified_ns: int) -> int:
+    """Cache the configured binary's build until it is replaced."""
+    try:
+        result = subprocess.run(  # nosec B603 - trusted local runtime, fixed arguments
+            [str(server), "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=3,
+            check=True,
+            **process_options(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    match = re.search(rb"version: .*?\(build (\d+),", result.stdout)
+    return int(match[1]) if match else 0
+
+
 def llama_server_runtime_available(
     environment: Mapping[str, str] | None = None,
     *,
     system: str | None = None,
+    minimum_build: int = 0,
 ) -> bool:
     """Return whether the configured or packaged runtime has a usable server."""
 
@@ -230,10 +251,20 @@ def llama_server_runtime_available(
         order = ["vulkan", "cpu"] if acceleration == "auto" else [acceleration]
         candidates = [root / backend / _server_filename(platform_name) for backend in order]
 
-    return any(
-        candidate.is_file() and (platform_name == "windows" or os.access(candidate, os.X_OK))
-        for candidate in candidates
-    )
+    available = False
+    for candidate in candidates:
+        if not candidate.is_file() or (
+            platform_name != "windows" and not os.access(candidate, os.X_OK)
+        ):
+            continue
+        if minimum_build:
+            try:
+                if _llama_server_build(candidate, candidate.stat().st_mtime_ns) < minimum_build:
+                    return False
+            except OSError:
+                return False
+        available = True
+    return available
 
 
 def _free_loopback_port() -> int:
