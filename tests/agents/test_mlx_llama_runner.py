@@ -1091,3 +1091,65 @@ def test_mlx_runtime_imports_with_installed_setuptools():
     result = mx.add(mx.array([1.0, 2.0]), mx.array([3.0, 4.0]))
     assert result.tolist() == [4.0, 6.0]
 
+
+def test_muse_glimmer_mlx_sliding_window_kv_cache_parity():
+    mx = pytest.importorskip("mlx.core")
+    if getattr(mx, "__file__", None) is None:
+        pytest.skip("mlx.core is mocked in this test session")
+    pytest.importorskip("mlx_lm")
+    from mlx_lm.models.cache import KVCache, RotatingKVCache
+
+    from agents.architectures.muse_glimmer.config import ModelArgs
+    from agents.architectures.muse_glimmer.model import Model
+
+    args = ModelArgs.from_dict(
+        {
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "hidden_size": 64,
+                "num_hidden_layers": 4,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "vocab_size": 128,
+                "rms_norm_eps": 1e-5,
+                "post_norm_eps": 1e-8,
+                "qk_scale_factor": 3.87,
+                "output_multiplier": 0.19611613513818404,
+                "final_logit_softcapping": 20.0,
+                "sliding_window": 8,
+                "layer_types": [
+                    "sliding_attention",
+                    "sliding_attention",
+                    "sliding_attention",
+                    "full_attention",
+                ],
+                "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0.0],
+                "tie_word_embeddings": False,
+            },
+        }
+    )
+    model = Model(args)
+
+    tokens = mx.array([[1, 5, 12, 3, 9, 4, 7, 15, 2, 11, 6, 14, 8, 10, 13, 1]])
+    full_logits = model(tokens)
+    mx.eval(full_logits)
+    assert full_logits.shape == (1, 16, args.vocab_size)
+    assert float(mx.max(mx.abs(full_logits)).item()) <= args.final_logit_softcapping + 1e-4
+
+    cache = model.make_cache()
+    pieces = [model(tokens[:, :10], cache=cache)]
+    for idx in range(10, 16):
+        pieces.append(model(tokens[:, idx : idx + 1], cache=cache))
+    cached_logits = mx.concatenate(pieces, axis=1)
+    mx.eval(cached_logits)
+
+    assert isinstance(cache[0], RotatingKVCache)
+    assert cache[0].offset == 16
+    assert cache[0].state[0].shape[2] == args.sliding_window
+    assert isinstance(cache[3], KVCache) and not isinstance(cache[3], RotatingKVCache)
+    assert cache[3].offset == 16
+    # mlx-lm >= 0.32 returns the pre-allocated step buffer (256) from KVCache.state.
+    assert cache[3].state[0].shape[2] >= 16
+    assert float(mx.max(mx.abs(full_logits - cached_logits)).item()) < 1e-3

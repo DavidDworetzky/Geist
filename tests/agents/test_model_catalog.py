@@ -1302,6 +1302,10 @@ def test_model_routes_serialize_string_backed_providers():
         "muse-spark-1.2",
         "muse-spark-1.3",
     } <= {model.id for model in response.providers["meta"]}
+    assert {
+        "meta-models/Muse-Glimmer-1.5-30B",
+        "meta-models/Muse-Glimmer-30B",
+    } <= {model.id for model in response.providers["offline"]}
 
     internal_models = get_all_models()
     internal_provider_ids = {provider_to_string(provider) for provider in internal_models}
